@@ -112,7 +112,7 @@ atem agent stop <session>
   `--resume`, Codex's `resume`) asks first when the same kind of agent already
   runs in this folder.
 - **Answer an agent where you are**, in the terminal or in an Astation app: its
-  permission questions, what Claude and Codex ask you, and Claude's plans.
+  permission questions, what Claude and Codex ask you, and their plans.
   Messages and tasks for the agent wait meanwhile, so none of them can press "Yes"
   for you. After an answer in the terminal they go in within seconds with Claude
   Code, and after a permission of Codex's when it finishes its turn. If they still

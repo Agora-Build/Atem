@@ -457,6 +457,8 @@ impl CodexAdapter {
             // All of it (a poll reads at most 8 MiB): what a later poll
             // returned would be live.
             let items = reader.read_to_end();
+            // Nothing asked in it is open.
+            reader.take_signs();
             let open = items
                 .iter()
                 .rposition(|i| matches!(i, LogItem::TurnStarted { .. }))
@@ -715,6 +717,7 @@ impl AgentAdapter for CodexAdapter {
         let mut items = std::mem::take(&mut self.queued);
         if let Some(reader) = self.rollout.as_mut() {
             items.extend(reader.poll());
+            self.signs.extend(reader.take_signs());
         }
         for item in &items {
             match item {
@@ -856,6 +859,10 @@ impl Hook {
         match (self.event.as_str(), call, self.question.clone()) {
             ("Stop", ..) => Some(over(false)),
             ("Interrupt", ..) => Some(over(true)),
+            ("UserPromptSubmit", ..) => {
+                let text = self.prompt.clone()?;
+                Some(Sign::Prompt { text })
+            }
             ("PreToolUse", Some(call), Some(input)) => Some(Sign::Asked {
                 call,
                 turn: self.turn_id.clone(),

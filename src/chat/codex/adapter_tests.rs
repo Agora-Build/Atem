@@ -1272,10 +1272,10 @@ fn approvals_open_across_a_re_pin_keep_waiting() {
     a.set_open_approvals(1);
     assert!(tick(&mut a, &mut chat).events.is_empty());
     assert_eq!(chat.status().state, State::Waiting);
-    // the last one: working again
+    // the last one: no turn ran in this conversation yet
     a.set_open_approvals(0);
     assert_eq!(tick(&mut a, &mut chat).events, [AgentEvent::ToolFinished]);
-    assert_eq!(chat.status().state, State::Working);
+    assert_eq!(chat.status().state, State::Ready);
 }
 
 /// npm's `codex` as Codex's hooks see it: this process is the wrapper

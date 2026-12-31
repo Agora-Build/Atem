@@ -43,6 +43,7 @@ use crate::chat::approvals::{CODEX_TIMEOUT, ENV, shell_quote};
 use crate::config::write_keeping;
 
 pub mod adapter;
+pub mod plan;
 pub mod questions;
 pub mod rollout;
 
@@ -117,11 +118,10 @@ const QUESTION_ON_SCREEN: [&[&str]; 5] = [
     &["Would you like to send input to terminal"],
 ];
 
-/// The prompts Codex 0.173 shows after its turn ended, while it reads
-/// ready (from the binary, as above): "Implement this plan?" ("Yes,
-/// implement this plan", "No, stay in Plan mode") and the rate-limit
-/// prompt ("Approaching rate limits": "Switch to another model now" /
-/// "Keep current model").
+/// The prompts Codex shows after its turn ended, while it reads ready:
+/// "Implement this plan?" (`plan` knows the whole menu; its words alone hold
+/// prompts, whatever else changes) and 0.173's rate-limit prompt, from the
+/// binary, as above.
 const READY_QUESTION_ON_SCREEN: [&[&str]; 2] = [
     &["Yes, implement this plan", "stay in Plan mode"],
     &[

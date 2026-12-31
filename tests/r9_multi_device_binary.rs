@@ -1032,9 +1032,18 @@ fn codex_asks(fake: &Path, n: u32) {
 }
 
 fn codex_calls(fake: &Path, n: u32, call: Value) {
-    let tmp = fake.join(format!("tmp-request-{n}"));
-    std::fs::write(&tmp, call.to_string()).unwrap();
-    std::fs::rename(&tmp, fake.join(format!("request-{n}.json"))).unwrap();
+    codex_gets(fake, &format!("request-{n}.json"), &call.to_string());
+}
+
+/// Codex ends its turn with a plan, and asks what to do with it.
+fn codex_plans(fake: &Path, n: u32) {
+    codex_gets(fake, &format!("plan-{n}"), "# Write drink.txt\n\n1. Now.\n");
+}
+
+fn codex_gets(fake: &Path, name: &str, content: &str) {
+    let tmp = fake.join(format!("tmp-{name}"));
+    std::fs::write(&tmp, content).unwrap();
+    std::fs::rename(&tmp, fake.join(name)).unwrap();
 }
 
 fn events_of(fake: &Path) -> String {
@@ -1043,11 +1052,14 @@ fn events_of(fake: &Path) -> String {
 
 /// The keys the question `n` got, in Python's words.
 fn keys_of(fake: &Path, n: u32) -> Vec<String> {
+    after(fake, &format!("key {n} "))
+}
+
+/// The events that begin with `start`: their rest.
+fn after(fake: &Path, start: &str) -> Vec<String> {
     let events = events_of(fake);
-    let keys = events
-        .lines()
-        .filter_map(|l| l.strip_prefix(&format!("key {n} ")));
-    keys.map(str::to_string).collect()
+    let rests = events.lines().filter_map(|l| l.strip_prefix(start));
+    rests.map(str::to_string).collect()
 }
 
 impl Dev {
@@ -1294,6 +1306,131 @@ fn codexs_question_outlives_a_restart_of_the_runtime() {
         seen.iter().all(|v| v["op"] != "approval_request"),
         "{seen:?}"
     );
+}
+
+/// "Implement this plan?": its card comes after the turn's end, the status is
+/// `waiting` and a message waits. A yes is Codex's first entry. A no with words
+/// sends them ahead of what waits.
+#[test]
+fn codexs_plan_is_answered_from_an_app() {
+    let (rig, sid, fake, _terminal) = codex_rig(110);
+    let mut router = Router::new(&rig.astation);
+    let mut m = on(&mut router, &rig.log, "mac", &mac(), &sid);
+    let mut p = on(&mut router, &rig.log, "phone", &phone(), &sid);
+    codex_plans(&fake, 1);
+    let request = p.asked(&mut router);
+    let ap = approval_id(&request);
+    let ended = p.backlog.iter().any(|v| v["op"] == "complete");
+    assert!(ended, "the card comes after the turn's end");
+    assert_eq!(request["tool"], "plan");
+    assert_eq!(request["summary"], "# Write drink.txt");
+    assert_eq!(request["plan"], "# Write drink.txt\n\n1. Now.");
+    p.card(&mut router, &ap, "pending");
+    p.wait(&mut router, |v| {
+        v["op"] == "status" && v["state"] == "waiting"
+    });
+    let waits = p.prompt(&mut router, &sid, "Hurry");
+    p.wait(&mut router, |v| {
+        v["op"] == "status" && v["waiting"]["reason"] == "question"
+    });
+    m.asked(&mut router);
+    // Two at once: one of them.
+    let yes = json!({"decision": "allow_once"});
+    let given = p.answer(&mut router, &sid, &ap, yes.clone());
+    m.answer(&mut router, &sid, &ap, yes);
+    assert_eq!(m.refused(&mut router)["code"], "stale_target");
+    p.receipt(&mut router, &given, "completed");
+    assert_eq!(m.closed(&mut router, &ap), "answered_remote");
+    p.card(&mut router, &ap, "allowed");
+    p.receipt(&mut router, &waits, "completed");
+    agent_event(&fake, "steered turn-2 Hurry");
+    assert_eq!(after(&fake, "menu 1 "), ["'1'"]);
+    assert_eq!(
+        after(&fake, "prompt "),
+        ["turn-1 go", "turn-2 Implement the plan."]
+    );
+
+    codex_plans(&fake, 2);
+    let ap = approval_id(&p.asked(&mut router));
+    let waits = p.prompt(&mut router, &sid, "And hurry");
+    p.wait(&mut router, |v| {
+        v["op"] == "status" && v["waiting"]["reason"] == "question"
+    });
+    // It goes in as a prompt: none that runs something.
+    let no = |message: &str| json!({"decision": "deny", "message": message});
+    for command in ["/clear", " !rm -r x"] {
+        p.answer(&mut router, &sid, &ap, no(command));
+        assert_eq!(p.refused(&mut router)["code"], "invalid_request");
+    }
+    let given = p.answer(&mut router, &sid, &ap, no("Name it\nwater.txt"));
+    p.receipt(&mut router, &given, "completed");
+    p.card(&mut router, &ap, "denied");
+    let said = p.wait(&mut router, |v| {
+        v["op"] == "message" && v["role"] == "user" && v["turnId"] == "turn-3"
+    });
+    assert_eq!(said["parts"][0]["markdown"], "Name it\nwater.txt");
+    assert_eq!(said["origin"], "remote", "{said}");
+    p.receipt(&mut router, &waits, "completed");
+    agent_event(&fake, "steered turn-3 And hurry");
+    assert_eq!(after(&fake, "menu 2 "), [r"'\x1b'"]);
+
+    // A no alone: Codex is ready, and a runtime that starts meanwhile knows it.
+    codex_plans(&fake, 3);
+    let ap = approval_id(&p.asked(&mut router));
+    let given = p.answer(&mut router, &sid, &ap, json!({"decision": "deny"}));
+    p.receipt(&mut router, &given, "completed");
+    p.wait(&mut router, |v| {
+        v["op"] == "status" && v["state"] == "ready"
+    });
+    p.prompt(&mut router, &sid, "Go on");
+    agent_event(&fake, "prompt turn-4 Go on");
+}
+
+/// The plan answered in the terminal, and one whose card a new runtime opens
+/// again.
+#[test]
+fn codexs_plan_is_answered_in_the_terminal_or_after_a_restart() {
+    let (mut rig, sid, fake, mut terminal) = codex_rig(110);
+    let mut router = Router::new(&rig.astation);
+    let mut p = on(&mut router, &rig.log, "phone", &phone(), &sid);
+    codex_plans(&fake, 1);
+    let ap = approval_id(&p.asked(&mut router));
+    terminal.send(b"\x1b[B");
+    terminal.shows("› 2. Yes, clear");
+    std::thread::sleep(Duration::from_millis(500));
+    p.answer(&mut router, &sid, &ap, json!({"decision": "allow_once"}));
+    assert_eq!(p.refused(&mut router)["code"], "busy");
+    terminal.send(b"1");
+    assert_eq!(p.closed(&mut router, &ap), "answered_terminal");
+    p.card(&mut router, &ap, "answered_terminal");
+    agent_event(&fake, "prompt turn-2 Implement the plan.");
+
+    codex_plans(&fake, 2);
+    let ap = approval_id(&p.asked(&mut router));
+    terminal.send(b"\x1b");
+    assert_eq!(p.closed(&mut router, &ap), "interrupted");
+    p.wait(&mut router, |v| {
+        v["op"] == "status" && v["state"] == "ready"
+    });
+
+    p.prompt(&mut router, &sid, "Again");
+    agent_event(&fake, "prompt turn-3 Again");
+    codex_plans(&fake, 3);
+    let first = p.asked(&mut router);
+    terminal.detach();
+    drop(router);
+    rig.stop();
+    rig.start();
+    let mut router = Router::new(&rig.astation);
+    let mut p = on(&mut router, &rig.log, "phone", &phone(), &sid);
+    let again = p.asked(&mut router);
+    assert_eq!(again["approval_id"], first["approval_id"]);
+    assert_eq!(again["plan"], first["plan"]);
+    let ap = approval_id(&again);
+    let given = p.answer(&mut router, &sid, &ap, json!({"decision": "allow_once"}));
+    p.receipt(&mut router, &given, "completed");
+    agent_event(&fake, "prompt turn-4 Implement the plan.");
+    assert_eq!(after(&fake, "menu 3 "), ["'1'"]);
 }
 
 /// R9.10 takeover: the phone's plain acquire is `lease_held`; a confirmed

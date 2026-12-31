@@ -4438,6 +4438,14 @@ impl<J: Journal> SessionHost<J> {
                 self.refused.detail = Some(why);
                 return Err(ErrorCode::InvalidRequest);
             }
+            // What a no to Codex's plan says goes in as a prompt.
+            let prompt = (approval.request.tool == crate::chat::codex::plan::TOOL)
+                .then_some(answer.message.as_deref())
+                .flatten();
+            if let Some(Err(why)) = prompt.map(|p| crate::chat::session::clean_prompt(p, false)) {
+                self.refused.detail = Some(why);
+                return Err(ErrorCode::InvalidRequest);
+            }
             if approval.busy {
                 self.refused.detail = Some(DETAIL_ANSWERED_THERE);
                 return Err(ErrorCode::Busy);

@@ -1,16 +1,17 @@
-//! Codex's questions that stop it, on the cards of the apps (session-v1 §6a
-//! "Questions and plans").
+//! Codex's questions that stop it, and its "Implement this plan?", on the cards
+//! of the apps (session-v1 §6a "Questions and plans").
 //!
-//! No hook of Codex's answers its question. So the worker types the answer into
-//! Codex's own view, and looks at the screen before each key
-//! (`chat::codex::questions`): the question that is to be answered must stand
-//! there as the key before left it. If it doesn't within `SHOWN`, or somebody
-//! types at the terminal, nothing more is typed: the answer is refused (`Busy`)
-//! and the question gets a new card.
+//! No hook of Codex's answers them. So the worker types the answer into Codex's
+//! own view, and looks at the screen before each key
+//! (`chat::codex::{questions,plan}`): what is to be answered must stand there as
+//! the key before left it. If it doesn't within `SHOWN`, or somebody types at the
+//! terminal, nothing more is typed: the answer is refused (`Busy`) and the
+//! question gets a new card.
 //!
 //! Which call a question belongs to is known from Codex's hook before it is on
 //! the screen; what Codex was told, from the hook after it. The card goes by
-//! those, and closes with what Codex got, whoever answered.
+//! those, and closes with what Codex got, whoever answered. A plan is known from
+//! Codex's record, and what became of it from the next prompt.
 //!
 //! A card is out from when its question is on the screen. The worker keeps it
 //! while the runtime restarts (`again`).
@@ -21,8 +22,10 @@ use std::time::{Duration, Instant};
 
 use super::worker_approvals::{BOX_BACK, Event};
 use super::worker_protocol::ApplyOutcome;
-use crate::chat::approvals::{ASK, shown_answers, summary};
-use crate::chat::codex::questions::{Ask, Got, Sign, TOOL, View, look, same};
+use crate::chat::approvals::{ASK, PLAN, asked, shown_answers, summary};
+use crate::chat::codex::plan::{self, Menu, menu};
+use crate::chat::codex::questions::{Ask, Got, Sign, TOOL, View, look, plain, same};
+use crate::pty_session::paste_bytes;
 use crate::session_protocol::host::ApprovalInfo;
 use crate::session_protocol::wire::{ApprovalCloseReason, ApprovalDecision};
 use atem_client::session::questions::QuestionAnswer;
@@ -55,17 +58,31 @@ enum State {
     Alone,
 }
 
+/// What Codex asks.
+enum What {
+    /// `request_user_input`.
+    Question(Ask),
+    /// "Implement this plan?"
+    Plan,
+}
+
+/// How it stands on the screen.
+enum Shown {
+    Question(View),
+    Plan(Menu),
+}
+
 struct Question {
     request_id: String,
+    /// The call's id, or the plan's.
     call: String,
     turn: Option<String>,
-    ask: Ask,
+    what: What,
     info: ApprovalInfo,
     at_ms: i64,
     came: Instant,
     state: State,
-    /// How it stands on the screen.
-    view: Option<View>,
+    view: Option<Shown>,
     /// Somebody is answering, as the apps know it; and since when it is
     /// otherwise.
     busy: bool,
@@ -77,7 +94,11 @@ struct Question {
 /// What the person answered.
 enum Wanted {
     Answers(Vec<QuestionAnswer>),
+    /// The plan is to be implemented.
+    Yes,
     Escape,
+    /// No to the plan, and this message goes in next.
+    Message(String),
 }
 
 /// What the screen must show next.
@@ -89,6 +110,8 @@ enum Next {
     Marked,
     /// The words in the notes.
     Words,
+    /// The input box, empty.
+    Box,
     /// Nothing: Codex says what it got.
     Told,
 }
@@ -116,7 +139,104 @@ fn new_id() -> String {
     uuid::Uuid::new_v4().to_string()
 }
 
+impl What {
+    fn look(&self, screen: &str) -> Option<Shown> {
+        match self {
+            What::Question(ask) => look(screen, ask).map(Shown::Question),
+            What::Plan => menu(screen).map(Shown::Plan),
+        }
+    }
+
+    /// How many answers it takes.
+    fn count(&self) -> usize {
+        match self {
+            What::Question(ask) => ask.count(),
+            What::Plan => 1,
+        }
+    }
+}
+
+impl Shown {
+    /// The question `at` of `of`, as Codex first shows it.
+    fn untouched(&self, at: usize, of: usize) -> bool {
+        match self {
+            Shown::Question(view) => view.untouched(at, of),
+            Shown::Plan(menu) => menu.untouched(),
+        }
+    }
+
+    /// Escape is a no.
+    fn stops(&self) -> bool {
+        match self {
+            Shown::Question(view) => view.stops(),
+            Shown::Plan(menu) => menu.stops(),
+        }
+    }
+
+    fn view(&self) -> Option<&View> {
+        match self {
+            Shown::Question(view) => Some(view),
+            Shown::Plan(_) => None,
+        }
+    }
+}
+
 impl Question {
+    /// `None`: a card can't show it.
+    fn new(sign: Sign, now: Instant) -> Option<Question> {
+        let (call, turn, at_ms, what, tool, summary, questions, plan) = match sign {
+            Sign::Asked {
+                call,
+                turn,
+                input,
+                at_ms,
+            } => {
+                let ask = Ask::read(&input)?;
+                let (summary, card) = (summary(ASK, &input), ask.card.clone());
+                let what = What::Question(ask);
+                (call, turn, at_ms, what, TOOL, summary, Some(card), None)
+            }
+            Sign::Plan {
+                id,
+                turn,
+                text,
+                at_ms,
+            } => {
+                let input = serde_json::json!({ "plan": text });
+                let (_, plan) = asked(PLAN, &input)?;
+                let summary = summary(PLAN, &input);
+                let turn = Some(turn);
+                (id, turn, at_ms, What::Plan, plan::TOOL, summary, None, plan)
+            }
+            _ => return None,
+        };
+        Some(Question {
+            request_id: new_id(),
+            call,
+            turn,
+            what,
+            info: ApprovalInfo {
+                approval_id: Some(new_id()),
+                tool: tool.into(),
+                summary,
+                always_rules: Vec::new(),
+                questions,
+                plan,
+            },
+            at_ms,
+            came: now,
+            state: State::Coming,
+            view: None,
+            busy: false,
+            otherwise: None,
+            box_since: None,
+        })
+    }
+
+    fn is_plan(&self) -> bool {
+        matches!(self.what, What::Plan)
+    }
+
     fn closed(&self, reason: ApprovalCloseReason) -> Event {
         Event::Closed {
             request_id: self.request_id.clone(),
@@ -151,7 +271,7 @@ impl Question {
 
     fn untouched(&self) -> bool {
         let view = self.view.as_ref();
-        view.is_some_and(|v| v.untouched(0, self.ask.count()))
+        view.is_some_and(|v| v.untouched(0, self.what.count()))
     }
 
     /// Ended without the card's answer being the one.
@@ -164,50 +284,64 @@ impl Question {
 impl Asks {
     pub fn sign(&mut self, sign: Sign, now: Instant) -> Vec<Event> {
         match sign {
-            Sign::Asked {
-                call,
-                turn,
-                input,
-                at_ms,
-            } => {
-                let known = self.questions.iter().any(|q| q.call == call);
-                if let Some(ask) = Ask::read(&input).filter(|_| !known) {
-                    let info = ApprovalInfo {
-                        approval_id: Some(new_id()),
-                        tool: TOOL.into(),
-                        summary: summary(ASK, &input),
-                        always_rules: Vec::new(),
-                        questions: Some(ask.card.clone()),
-                        plan: None,
-                    };
-                    self.questions.push(Question {
-                        request_id: new_id(),
-                        call,
-                        turn,
-                        ask,
-                        info,
-                        at_ms,
-                        came: now,
-                        state: State::Coming,
-                        view: None,
-                        busy: false,
-                        otherwise: None,
-                        box_since: None,
-                    });
+            Sign::Asked { .. } | Sign::Plan { .. } => {
+                if let Some(new) = Question::new(sign, now)
+                    && !self.questions.iter().any(|q| q.call == new.call)
+                {
+                    self.questions.push(new);
                 }
                 Vec::new()
             }
             Sign::Got { call, response } => self.got(&call, &response),
-            Sign::TurnOver { turn, interrupted } => self.over(
-                |q| q.turn.is_none() || turn.is_none() || q.turn == turn,
-                if interrupted {
-                    ApprovalCloseReason::Interrupted
-                } else {
-                    ApprovalCloseReason::AnsweredTerminal
-                },
-            ),
-            Sign::Another => self.ended(),
+            Sign::Prompt { text } => self.prompted(&text),
+            Sign::TurnOver { turn, interrupted } => {
+                // A plan's menu comes only now.
+                for q in self.questions.iter_mut().filter(|q| q.is_plan()) {
+                    q.came = now;
+                }
+                self.over(
+                    |q| {
+                        (interrupted || !q.is_plan())
+                            && (q.turn.is_none() || turn.is_none() || q.turn == turn)
+                    },
+                    if interrupted {
+                        ApprovalCloseReason::Interrupted
+                    } else {
+                        ApprovalCloseReason::AnsweredTerminal
+                    },
+                )
+            }
+            Sign::Another => {
+                // "Yes, clear context and implement".
+                let mut events =
+                    self.over(Question::is_plan, ApprovalCloseReason::AnsweredTerminal);
+                events.extend(self.ended());
+                events
+            }
         }
+    }
+
+    /// A prompt went in: Codex doesn't ask about its plan any more.
+    fn prompted(&mut self, text: &str) -> Vec<Event> {
+        let given = self.typing.as_ref().is_some_and(|t| match &t.wanted {
+            Wanted::Yes => text == plan::YES,
+            Wanted::Message(message) => plain(message) == plain(text),
+            _ => false,
+        });
+        let mut events = Vec::new();
+        self.questions.retain(|q| {
+            if !q.is_plan() {
+                return true;
+            }
+            let typed = self.typing.take_if(|t| t.call == q.call);
+            events.extend(if given && typed.is_some_and(|t| t.next == Next::Told) {
+                Some(q.applied(ApplyOutcome::Ok))
+            } else {
+                q.ends(ApprovalCloseReason::AnsweredTerminal)
+            });
+            false
+        });
+        events
     }
 
     /// The agent ended, or its conversation.
@@ -252,7 +386,10 @@ impl Asks {
         };
         let q = self.questions.remove(at);
         let typed = self.typing.take_if(|t| t.call == call);
-        let got = q.ask.got(response);
+        let got = match &q.what {
+            What::Question(ask) => ask.got(response),
+            What::Plan => None,
+        };
         if let (Some(Got::Answers(got)), Some(typed)) = (&got, &typed)
             && let Wanted::Answers(wanted) = &typed.wanted
             && got
@@ -279,7 +416,8 @@ impl Asks {
         answers.into_iter().chain([closed]).collect()
     }
 
-    /// The terminal's screen changed. A question that comes on it gets its card.
+    /// The terminal's screen changed. A question that comes on it gets its card, a
+    /// plan with the next `step`s.
     pub fn on_screen(
         &mut self,
         screen: &str,
@@ -289,13 +427,13 @@ impl Asks {
     ) -> Vec<Event> {
         let mut events = Vec::new();
         for q in &mut self.questions {
-            q.view = look(screen, &q.ask);
+            q.view = q.what.look(screen);
             if input_box && q.view.is_none() {
                 q.box_since.get_or_insert(now);
             } else {
                 q.box_since = None;
             }
-            if q.state == State::Coming && q.view.is_some() {
+            if q.state == State::Coming && q.view.is_some() && !q.is_plan() {
                 q.state = State::Open;
                 events.extend(q.told(now_ms));
             }
@@ -317,12 +455,15 @@ impl Asks {
     }
 
     /// The app's answer to the card `request_id`. `None`: no question of Codex's.
+    /// `draft`: somebody typed a text in the terminal and didn't send it.
+    #[allow(clippy::too_many_arguments)]
     pub fn decide(
         &mut self,
         request_id: &str,
         decision: ApprovalDecision,
         message: Option<&str>,
         answers: Option<&[QuestionAnswer]>,
+        draft: bool,
         now: Instant,
         now_ms: i64,
     ) -> Option<Vec<Event>> {
@@ -335,20 +476,28 @@ impl Asks {
             text: Some(text.to_string()),
         };
         let wanted = match (decision, message, answers) {
-            (ApprovalDecision::Answer, _, Some(answers)) if answers.len() == q.ask.count() => {
+            (ApprovalDecision::AllowOnce, ..) if q.is_plan() => Wanted::Yes,
+            (ApprovalDecision::Deny, Some(words), _) if q.is_plan() => {
+                Wanted::Message(words.to_string())
+            }
+            (ApprovalDecision::Answer, _, Some(answers))
+                if !q.is_plan() && answers.len() == q.what.count() =>
+            {
                 Wanted::Answers(answers.to_vec())
             }
             // The words answer every question: Codex takes no answer without one.
             (ApprovalDecision::Deny, Some(words), _) => {
-                Wanted::Answers(vec![own(words); q.ask.count()])
+                Wanted::Answers(vec![own(words); q.what.count()])
             }
             (ApprovalDecision::Deny, None, _) => Wanted::Escape,
             _ => return Some(vec![q.applied(ApplyOutcome::NotDelivered)]),
         };
         let call = q.call.clone();
         let types = |at: Instant| now.duration_since(at) < PERSONS_KEY;
+        let types =
+            draft && matches!(wanted, Wanted::Message(_)) || self.persons_key.is_some_and(types);
         // Only the question on the screen is answered, one at a time.
-        if self.typing.is_some() || self.persons_key.is_some_and(types) {
+        if self.typing.is_some() || types {
             return Some(self.refuse(&call, now_ms));
         }
         q.state = State::Answered;
@@ -366,10 +515,17 @@ impl Asks {
     /// Somebody at the terminal is answering, or the screen isn't what it should
     /// be: the app's answer is refused, and the question gets a new card.
     fn refuse(&mut self, call: &str, now_ms: i64) -> Vec<Event> {
-        self.typing.take_if(|t| t.call == call);
-        let Some(q) = self.questions.iter_mut().find(|q| q.call == call) else {
+        let typed = self.typing.take_if(|t| t.call == call);
+        let Some(at) = self.questions.iter().position(|q| q.call == call) else {
             return Vec::new();
         };
+        let q = &mut self.questions[at];
+        // The plan was refused, and its message can't go in.
+        if q.view.is_none() && typed.is_some_and(|t| t.next == Next::Box) {
+            let outcome = q.applied(ApplyOutcome::NotDelivered);
+            self.questions.remove(at);
+            return vec![outcome];
+        }
         let mut events = vec![q.applied(ApplyOutcome::Busy)];
         q.request_id = new_id();
         q.info.approval_id = Some(new_id());
@@ -409,9 +565,24 @@ impl Asks {
         })
     }
 
-    /// Some time went by: the next key, and what to tell.
-    pub fn step(&mut self, now: Instant, now_ms: i64) -> (Option<Vec<u8>>, Vec<Event>) {
+    /// The same, also while Codex reads ready: its plan's menu comes.
+    pub fn holds_ready(&self, now: Instant) -> bool {
+        let mut plans = self.questions.iter().filter(|q| q.is_plan());
+        plans.any(|q| q.state == State::Coming && now.duration_since(q.came) < COMES)
+    }
+
+    /// Some time went by: the next key, and what to tell. `free`: a message can go
+    /// in, the input box stands there empty.
+    pub fn step(&mut self, free: bool, now: Instant, now_ms: i64) -> (Option<Vec<u8>>, Vec<Event>) {
         let mut events = Vec::new();
+        // The apps hear of the turn's end before they get its plan's card.
+        for q in self.questions.iter_mut().filter(|q| q.is_plan()) {
+            let rests = now.duration_since(q.came) >= RESTS;
+            if q.state == State::Coming && q.view.is_some() && rests {
+                q.state = State::Open;
+                events.extend(q.told(now_ms));
+            }
+        }
         let mut gone = None;
         for q in self.questions.iter_mut().filter(|q| q.state == State::Open) {
             let busy = !q.untouched();
@@ -425,18 +596,23 @@ impl Asks {
             if q.box_since
                 .is_some_and(|at| now.duration_since(at) >= BOX_BACK)
             {
-                gone = Some(q.call.clone());
+                gone = Some((q.call.clone(), q.is_plan()));
             }
         }
-        if let Some(call) = gone {
-            events.extend(self.over(|q| q.call == call, ApprovalCloseReason::AnsweredTerminal));
+        if let Some((call, plan)) = gone {
+            let reason = match plan {
+                // A no: a yes would have been a prompt.
+                true => ApprovalCloseReason::Interrupted,
+                false => ApprovalCloseReason::AnsweredTerminal,
+            };
+            events.extend(self.over(|q| q.call == call, reason));
         }
-        let (keys, more) = self.next_key(now, now_ms);
+        let (keys, more) = self.next_key(free, now, now_ms);
         events.extend(more);
         (keys, events)
     }
 
-    fn next_key(&mut self, now: Instant, now_ms: i64) -> (Option<Vec<u8>>, Vec<Event>) {
+    fn next_key(&mut self, free: bool, now: Instant, now_ms: i64) -> (Option<Vec<u8>>, Vec<Event>) {
         let Some(typing) = &mut self.typing else {
             return (None, Vec::new());
         };
@@ -445,23 +621,35 @@ impl Asks {
             return (None, Vec::new());
         };
         let waited = now.duration_since(typing.since);
-        let (at, of) = (typing.at, q.ask.count());
+        let (at, of) = (typing.at, q.what.count());
         let words = match &typing.wanted {
             Wanted::Answers(answers) => answers.get(at).and_then(|a| a.text.as_deref()),
-            Wanted::Escape => None,
+            _ => None,
         };
-        let view = q.view.as_ref();
-        let ready = view.is_some_and(|view| match typing.next {
-            Next::Question => view.untouched(at, of),
-            Next::Marked => view.takes_words(at),
-            Next::Words => view.holds(at, words.unwrap_or_default()),
+        let shown = q.view.as_ref();
+        let view = shown.and_then(Shown::view);
+        let ready = match typing.next {
+            Next::Question => shown.is_some_and(|shown| shown.untouched(at, of)),
+            Next::Marked => view.is_some_and(|view| view.takes_words(at)),
+            Next::Words => view.is_some_and(|view| view.holds(at, words.unwrap_or_default())),
+            Next::Box => free && shown.is_none(),
             Next::Told => false,
-        });
+        };
         let call = q.call.clone();
         if !ready {
             // The last key took the question from the screen.
-            let taken = typing.next == Next::Told && view.is_none();
-            let touched = !typing.begun && view.is_some();
+            let taken = typing.next == Next::Told && shown.is_none();
+            let touched = !typing.begun && shown.is_some();
+            // Nothing says a plan's no but the box in the menu's place.
+            if taken && matches!(typing.wanted, Wanted::Escape) && q.is_plan() {
+                if q.box_since.is_none() && waited < TOLD {
+                    return (None, Vec::new());
+                }
+                let done = q.applied(ApplyOutcome::Ok);
+                self.typing = None;
+                self.questions.retain(|q| q.call != call);
+                return (None, vec![done]);
+            }
             if taken && waited >= TOLD {
                 let unknown = q.applied(ApplyOutcome::Unknown);
                 q.state = State::Alone;
@@ -479,13 +667,25 @@ impl Asks {
                 Next::Question
             }
         };
+        let mut events = Vec::new();
         let (keys, next) = match (&typing.wanted, typing.next) {
-            (Wanted::Escape, _) if view.is_some_and(View::stops) => (ESCAPE.to_vec(), Next::Told),
-            (Wanted::Escape, _) => return (None, self.refuse(&call, now_ms)),
+            (Wanted::Yes, _) => (b"1".to_vec(), Next::Told),
+            (Wanted::Message(text), Next::Box) => {
+                let text = typeable(text);
+                events.push(Event::Typed {
+                    request_id: q.request_id.clone(),
+                    text: text.clone(),
+                    at_ms: now_ms,
+                });
+                (paste_bytes(&text), Next::Told)
+            }
+            (Wanted::Escape | Wanted::Message(_), _) if !shown.is_some_and(Shown::stops) => {
+                return (None, self.refuse(&call, now_ms));
+            }
+            (Wanted::Escape, _) => (ESCAPE.to_vec(), Next::Told),
+            (Wanted::Message(_), _) => (ESCAPE.to_vec(), Next::Box),
             (Wanted::Answers(_), Next::Marked) => {
-                // Nothing in them ends the paste.
-                let typed = |c: &char| !c.is_control() || matches!(c, '\n' | '\t');
-                let words: String = words.unwrap_or_default().chars().filter(typed).collect();
+                let words = typeable(words.unwrap_or_default());
                 (
                     format!("\x1b[200~{words}\x1b[201~").into_bytes(),
                     Next::Words,
@@ -504,8 +704,14 @@ impl Asks {
         typing.next = next;
         typing.since = now;
         typing.begun = true;
-        (Some(keys), Vec::new())
+        (Some(keys), events)
     }
+}
+
+/// `text` for a paste: nothing in it ends that.
+fn typeable(text: &str) -> String {
+    let typed = |c: &char| !c.is_control() || matches!(c, '\n' | '\t');
+    text.chars().filter(typed).collect()
 }
 
 #[cfg(test)]

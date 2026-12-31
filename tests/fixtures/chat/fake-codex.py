@@ -40,6 +40,9 @@
 #                  chosen by a key Atem didn't see
 #   resolve        the view is given up without an answer, as Codex does after
 #                  two minutes outside Plan mode
+#   plan-<n>       the running turn ends with this plan ("planned <n>"), and
+#                  Codex 0.180's "Implement this plan?" takes every key
+#                  ("menu <n> <key>")
 #   box            its composer is drawn as Codex 0.180.0 draws it, empty with
 #                  its hint; Up brings back what was sent or emptied with
 #                  Ctrl+C before. While the file says "stuck", Ctrl+C does
@@ -353,6 +356,63 @@ class View:
         return rest
 
 
+class Menu:
+    """What follows a plan (codex-cli 0.180.0)."""
+
+    CHOICES = [("Yes, implement this plan", "Switch to Default and start coding"),
+               ("Yes, clear context and implement", "Fresh thread with this plan"),
+               ("No, stay in Plan mode", "Continue planning with the model")]
+
+    def __init__(self, n):
+        self.n, self.marked = n, 0
+
+    def lines(self):
+        out = ["  Implement this plan?", "", ""]
+        for i, (name, about) in enumerate(self.CHOICES):
+            row = "%s %d. %s" % ("\u203a" if i == self.marked else " ", i + 1, name)
+            room = os.get_terminal_size(0).columns - 41
+            right = textwrap.wrap(about, room) if room > 10 else []
+            out += [row.ljust(39) + right[0] if right else row] + [" " * 39 + r for r in right[1:]]
+        return out + ["", "  enter select \u00b7 esc back"]
+
+    def choose(self, i):
+        global view
+        view = None
+        if i == 1:
+            new_session()
+            events.write("new %s\n" % session)
+        if i < 2:
+            submit("Implement the plan.")
+
+    def take(self, buf):
+        if buf.startswith(START):
+            e = buf.find(END)
+            return None if e < 0 else buf[e + len(END):]
+        if len(buf) > 1 and START.startswith(buf):
+            return None
+        step = {b"\x1b[A": -1, b"\x1b[B": 1}.get(buf[:3])
+        key, rest = (buf[:3], buf[3:]) if step else (buf[:1], buf[1:])
+        events.write("menu %d %r\n" % (self.n, key.decode("latin-1")))
+        if step:
+            self.marked = (self.marked + step) % 3
+        elif key == b"\x1b":
+            self.choose(2)
+        elif key == b"\r":
+            self.choose(self.marked)
+        elif key in (b"1", b"2", b"3"):
+            self.choose(int(key) - 1)
+        return rest
+
+
+def planned(n, text):
+    global turn, view
+    item(turn, {"type": "Plan", "id": "plan-%d" % n, "text": text})
+    fire("Stop", {"turn_id": turn, "stop_hook_active": False, "last_assistant_message": None})
+    record("event_msg", {"type": "task_complete", "turn_id": turn, "last_agent_message": None})
+    events.write("planned %d\n" % n)
+    turn, view = None, Menu(n)
+
+
 view = None
 
 
@@ -449,9 +509,9 @@ while True:
     if question != asking:
         asking = question
         if question:
-            view = open(os.path.join(ctl, "question")).read().strip()
-            os.write(1, VIEWS.get(view, VIEWS[""]).encode("utf-8"))
-            events.write(("question %s" % view).strip() + "\n")
+            which = open(os.path.join(ctl, "question")).read().strip()
+            os.write(1, VIEWS.get(which, VIEWS[""]).encode("utf-8"))
+            events.write(("question %s" % which).strip() + "\n")
         else:
             os.write(1, b"\x1b[2J\x1b[H")
             events.write("answered\n")
@@ -466,6 +526,9 @@ while True:
             else:
                 view = View(n, given["questions"])
                 events.write("asks %d\n" % n)
+        if turn and not view and name.startswith("plan-") and name not in requested:
+            requested.add(name)
+            planned(int(name[5:]), open(os.path.join(ctl, name)).read())
     mark, resolve = os.path.join(ctl, "mark"), os.path.join(ctl, "resolve")
     if view and os.path.exists(mark):
         view.marked[view.at] = int(open(mark).read()) - 1

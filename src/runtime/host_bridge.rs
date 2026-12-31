@@ -4621,6 +4621,8 @@ impl HostBridge {
                         card.answers = Some(answers);
                     }
                 }
+                // The broker's chat knows of it.
+                ApprovalEvent::Typed { .. } => {}
                 ApprovalEvent::RuleNotKept { request_id } => {
                     let Some(id) = self.approval_of(sid, &request_id) else {
                         continue;

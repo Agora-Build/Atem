@@ -164,6 +164,12 @@ pub enum Event {
         request_id: String,
         answers: Vec<QuestionAnswer>,
     },
+    /// The person's words went into the agent's input as a message.
+    Typed {
+        request_id: String,
+        text: String,
+        at_ms: i64,
+    },
 }
 
 /// What the agent did, as the worker learns it besides the hook files.

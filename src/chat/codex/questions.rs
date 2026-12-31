@@ -30,7 +30,7 @@ const NOTE: &str = "user_note: ";
 /// A paste of more characters stands in the notes as a placeholder.
 const LONG_PASTE: usize = 1000;
 
-/// What the adapter read of Codex's questions.
+/// What the adapter read of Codex's questions, its plans and what answers them.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Sign {
     /// Codex calls the tool. It isn't on the screen yet.
@@ -47,6 +47,16 @@ pub enum Sign {
         turn: Option<String>,
         interrupted: bool,
     },
+    /// The plan of a turn that is about to end; its menu comes after the turn
+    /// (`super::plan`).
+    Plan {
+        id: String,
+        turn: String,
+        text: String,
+        at_ms: i64,
+    },
+    /// A prompt or a message went in.
+    Prompt { text: String },
     /// Codex is in another conversation.
     Another,
 }

@@ -1457,6 +1457,14 @@ impl BrokerSession {
                 request_id,
                 answers,
             }),
+            WorkerMsg::ApprovalTyped {
+                request_id,
+                text,
+                at_ms,
+            } => {
+                let id = Some(request_id);
+                self.chat.delivered_write(&text, at_ms, Instant::now(), id);
+            }
             WorkerMsg::ApprovalAutoAllowed {
                 request_id,
                 rule_id,

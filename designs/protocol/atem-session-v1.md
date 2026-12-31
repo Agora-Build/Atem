@@ -648,9 +648,10 @@ lease (appendix §G).
   decision (Codex) the host offers one Atem session rule instead (below).
   Bounds §1.
 - **Questions and plans.** What the agent asks the person comes as an approval
-  too: Claude Code's `AskUserQuestion` and `ExitPlanMode`, and Codex's
-  `request_user_input` (more on it below). The card has one of two more fields,
-  never both and never `null`, and `always_rules: []`:
+  too: Claude Code's `AskUserQuestion` and `ExitPlanMode`, Codex's
+  `request_user_input` and its "Implement this plan?" (`tool: "plan"`), more on
+  both below. The card has one of two more fields, never both and never `null`,
+  and `always_rules: []`:
 
 | field | bounds |
 |---|---|
@@ -683,8 +684,8 @@ lease (appendix §G).
   the chosen options, from 0, rising. `text` is the person's own words: 1–2048
   bytes, no control character but `\n` and `\t`, left out when there are none.
   Without `multi_select` an answer is one option or a text; with it any options,
-  a text or both, but not nothing. A yes to a plan is `allow_once` and gives no
-  more rights than there were before the plan: the host sets Claude's mode
+  a text or both, but not nothing. A yes to a plan is `allow_once`. With Claude it
+  gives no more rights than there were before the plan: the host sets the mode
   `default` with it. Only when the last prompt that wasn't sent in plan mode was
   sent in a mode that asks less (`auto`, `acceptEdits`, `bypassPermissions`), it
   sets none, and Claude goes back to that mode by itself. (Known limit: no hook
@@ -706,6 +707,17 @@ lease (appendix §G).
     There an entry may be an option with words, or nothing.
   - Outside Plan mode Codex goes on without an answer after about 2 minutes. That
     is `timed_out`.
+- **Codex's plan** has its menu in the terminal after the turn, and Atem types the
+  answer there, as for the question (`busy` too). So:
+  - The card comes after the turn's `complete`. The status is `waiting` until it is
+    answered.
+  - `allow_once` is "Yes, implement this plan": Codex leaves Plan mode and starts a
+    turn with the message "Implement the plan."
+  - `deny` is "No, stay in Plan mode". Its `message` goes in as the next prompt,
+    before the messages that wait. A command or shell mode there (`/`, `!`) is
+    `invalid_request`.
+  - "Yes, clear context and implement" is for the terminal only. A yes there closes
+    the card with `answered_terminal`, a no with `interrupted`.
 - **Recipients.** `approval_request` and `approval_closed` go to every
   attachment subscribed by `list` with `control` (a view-only attachment
   gets neither); after each `sessions` snapshot the pending ones are sent
@@ -747,7 +759,7 @@ lease (appendix §G).
   the wait: 10 minutes, and the input box on the screen, or the prefix and `a`
   there (below). Until then it is answered from an app. A permission request of
   Codex's 300 s: it shows its dialog only afterwards. An answer in the last seconds
-  is `rejected`. A question of Codex's waits as long as Codex does.
+  is `rejected`. Codex's question and plan wait as long as Codex does.
 - **Closing without the remote answer** (`approval_closed`, the card goes
   away, push resolved): `answered_terminal` (answered in the agent's own
   prompt first, below), `interrupted` (Esc or a plain no there, or the hook was
@@ -788,7 +800,7 @@ lease (appendix §G).
   `outcome_unknown` ("the agent did not confirm the decision"), which frees
   its in-flight slot. A decision that could not be handed over (`rejected`)
   also releases the waiting prompt ("no decision").
-- **Restart of the runtime.** Claude's dialog and Codex's question don't depend
+- **Restart of the runtime.** Claude's dialog and what Codex asks don't depend
   on the runtime, so the request waits on in the session's worker. The new runtime
   opens it again as the same approval, with its `approval_id`, `created_at` and
   card. A card whose request ended meanwhile is `closed`. A permission request of

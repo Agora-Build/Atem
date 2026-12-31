@@ -1890,11 +1890,13 @@ impl Worker {
                 message,
                 answers,
             } => {
+                let draft = self.chat.has_unsent_input(self.input.input_count());
                 let typed = self.asks.decide(
                     &request_id,
                     decision,
                     message.as_deref(),
                     answers.as_deref(),
+                    draft,
                     Instant::now(),
                     now_ms(),
                 );
@@ -2533,8 +2535,9 @@ impl Worker {
         let why = self.held_why();
         // A question's approval may be a background agent's, whose dialog is
         // up while the main agent reads ready.
-        let any_prompt =
-            self.ready_question_on_screen || self.open_approvals.values().any(|asks| *asks);
+        let any_prompt = self.ready_question_on_screen
+            || self.asks.holds_ready(Instant::now())
+            || self.open_approvals.values().any(|asks| *asks);
         holds(
             why == Some(Held::Approval),
             why == Some(Held::Question),
@@ -2629,11 +2632,30 @@ impl Worker {
     /// Goes on typing the answer to Codex's question, and says what became of
     /// the questions (`worker_codex_asks`).
     fn follow_asks(&mut self) {
-        let (keys, events) = self.asks.step(Instant::now(), now_ms());
+        let free = self.asks.typing() && self.input_is_free();
+        let (keys, events) = self.asks.step(free, Instant::now(), now_ms());
         if let Some(keys) = keys {
             self.press(&keys);
         }
         self.tell_of_asks(events);
+    }
+
+    /// A message can go into the agent's input box: it stands there empty, and
+    /// nothing else takes the keys. A question or a plan that has a card doesn't
+    /// count: its own answer may be that message.
+    fn input_is_free(&self) -> bool {
+        let dialog = match &self.adapter {
+            Some(ChatAdapter::Codex(codex)) => codex.dialog_open(),
+            _ => false,
+        };
+        let empty = |seen: Seen| seen.input == Input::Empty;
+        !dialog
+            && !self.asks_on_screen()
+            && self.open_approvals.values().all(|asks| *asks)
+            && !self.chat.status().menu
+            && self.aside.is_none()
+            && !self.chat.has_unsent_input(self.input.input_count())
+            && self.input_box().is_some_and(empty)
     }
 
     fn asks_look(&mut self, screen: &str) -> Vec<ApprovalEvent> {
@@ -2733,6 +2755,15 @@ impl Worker {
                 | ApprovalEvent::RuleNotKept { .. }
                 | ApprovalEvent::Busy { .. }
                 | ApprovalEvent::Answers { .. } => {}
+                // The agent's records of it pair with it, here as at the broker.
+                ApprovalEvent::Typed {
+                    request_id,
+                    text,
+                    at_ms,
+                } => {
+                    let id = Some(request_id.clone());
+                    self.chat.delivered_write(text, *at_ms, Instant::now(), id);
+                }
             }
         }
         self.latch_dialogs();
@@ -2789,6 +2820,15 @@ impl Worker {
                 } => WorkerMsg::ApprovalAnswers {
                     request_id,
                     answers,
+                },
+                ApprovalEvent::Typed {
+                    request_id,
+                    text,
+                    at_ms,
+                } => WorkerMsg::ApprovalTyped {
+                    request_id,
+                    text,
+                    at_ms,
                 },
             };
             self.send(&message);

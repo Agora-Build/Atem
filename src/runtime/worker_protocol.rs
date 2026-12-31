@@ -894,6 +894,13 @@ pub enum WorkerMsg {
         request_id: String,
         answers: Vec<QuestionAnswer>,
     },
+    /// The person's words of an answer went into the agent's input as a message:
+    /// the chat's entry of it is theirs.
+    ApprovalTyped {
+        request_id: String,
+        text: String,
+        at_ms: i64,
+    },
     /// The worker answered a request allow itself: it matched the Atem
     /// session rule `rule_id` (r7.2). `tool`/`summary` redacted as on a
     /// card; no approval was opened.
@@ -1489,6 +1496,11 @@ mod tests {
                     options: vec![1],
                     text: None,
                 }],
+            },
+            WorkerMsg::ApprovalTyped {
+                request_id: "a1".into(),
+                text: "Name it water.txt".into(),
+                at_ms: 1_760_500_000_000,
             },
         ];
         for message in messages {

@@ -108,22 +108,32 @@ struct T {
     asks: Asks,
     codex: Codex,
     now: Instant,
+    /// What the screen shows.
+    screen: String,
     pressed: Vec<Vec<u8>>,
     events: Vec<Event>,
+    /// The card that is open: the last one told.
+    card: String,
 }
 
 const TICK: Duration = Duration::from_millis(20);
 
 impl T {
-    /// The question is on the screen, its card out.
-    fn new() -> T {
-        let mut t = T {
+    fn idle() -> T {
+        T {
             asks: Asks::default(),
             codex: Codex::default(),
             now: Instant::now(),
+            screen: String::new(),
             pressed: Vec::new(),
             events: Vec::new(),
-        };
+            card: String::new(),
+        }
+    }
+
+    /// The question is on the screen, its card out.
+    fn new() -> T {
+        let mut t = T::idle();
         t.sign(Sign::Asked {
             call: "call-1".into(),
             turn: Some("turn-1".into()),
@@ -141,6 +151,7 @@ impl T {
     }
 
     fn shows(&mut self, screen: &str) {
+        self.screen = screen.into();
         let events = self.asks.on_screen(screen, screen == BOX, self.now, 3_500);
         self.events.extend(events);
     }
@@ -152,7 +163,8 @@ impl T {
 
     fn step(&mut self) -> bool {
         self.now += TICK;
-        let (keys, events) = self.asks.step(self.now, 4_000);
+        let free = self.screen == BOX;
+        let (keys, events) = self.asks.step(free, self.now, 4_000);
         self.events.extend(events);
         if let Some(keys) = &keys {
             self.pressed.push(keys.clone());
@@ -171,14 +183,13 @@ impl T {
         }
     }
 
-    /// The card that is open: the last one told.
-    fn card(&self) -> String {
-        let ids = self.events.iter().rev();
-        let mut ids = ids.filter_map(|e| match e {
-            Event::Request { request_id, .. } => Some(request_id.clone()),
-            _ => None,
-        });
-        ids.next().unwrap()
+    fn card(&mut self) -> String {
+        for event in &self.events {
+            if let Event::Request { request_id, .. } = event {
+                self.card = request_id.clone();
+            }
+        }
+        self.card.clone()
     }
 
     fn answers(&mut self, answers: &[QuestionAnswer]) {
@@ -191,15 +202,25 @@ impl T {
         message: Option<&str>,
         answers: Option<&[QuestionAnswer]>,
     ) {
-        let card = self.card();
-        let events = self
-            .asks
-            .decide(&card, decision, message, answers, self.now, 4_000);
+        self.decides_beside(false, decision, message, answers);
+    }
+
+    /// `draft`: a text stands in the terminal's input box.
+    fn decides_beside(
+        &mut self,
+        draft: bool,
+        decision: ApprovalDecision,
+        message: Option<&str>,
+        answers: Option<&[QuestionAnswer]>,
+    ) {
+        let (card, now) = (self.card(), self.now);
+        let events = (self.asks).decide(&card, decision, message, answers, draft, now, 4_000);
         self.events.extend(events.unwrap());
     }
 
     /// What came of the cards, in words.
     fn heard(&mut self) -> Vec<String> {
+        self.card();
         let events = std::mem::take(&mut self.events).into_iter();
         let heard = events.map(|e| match e {
             Event::Request { waited_ms, .. } => format!("card {waited_ms}"),
@@ -207,6 +228,7 @@ impl T {
             Event::Closed { reason, .. } => format!("closed {reason:?}"),
             Event::Applied { outcome, .. } => format!("applied {outcome:?}"),
             Event::Answers { answers, .. } => format!("got {}", json!(answers)),
+            Event::Typed { text, .. } => format!("typed {text}"),
             other => panic!("{other:?}"),
         });
         heard.collect()
@@ -488,9 +510,180 @@ fn a_released_card_leaves_the_question() {
     t.events.extend(events);
     assert_eq!(t.heard(), ["card 2500", "closed Released"]);
     assert!(t.asks.holds(t.now) && t.asks.again(4_000).is_empty());
-    let late = t
-        .asks
-        .decide(&card, ApprovalDecision::Deny, None, None, t.now, 4_000);
+    let late = (t.asks).decide(
+        &card,
+        ApprovalDecision::Deny,
+        None,
+        None,
+        false,
+        t.now,
+        4_000,
+    );
     assert_eq!(late.unwrap().len(), 1);
     assert!(!t.asks.typing());
+}
+
+// ── The plan ──
+
+const MENU: &str = "\n  Implement this plan?\n\n\n› 1. Yes, implement this plan\n  \
+                    2. Yes, clear context and implement\n  3. No, stay in Plan mode\n\n  \
+                    enter select · esc back\n";
+
+fn plan() -> Sign {
+    Sign::Plan {
+        id: "plan-1".into(),
+        turn: "turn-1".into(),
+        text: "# Write it\n\n1. Now.\n".into(),
+        at_ms: 1_000,
+    }
+}
+
+fn over(interrupted: bool) -> Sign {
+    Sign::TurnOver {
+        turn: Some("turn-1".into()),
+        interrupted,
+    }
+}
+
+fn prompt(text: &str) -> Sign {
+    Sign::Prompt { text: text.into() }
+}
+
+/// The turn is over, the menu on the screen and the card out.
+fn planned() -> T {
+    let mut t = T::idle();
+    t.sign(plan());
+    t.sign(over(false));
+    assert!(t.events.is_empty() && t.asks.holds_ready(t.now));
+    t.shows(MENU);
+    assert!(!t.step() && t.events.is_empty());
+    t.runs(RESTS);
+    let Event::Request { info, .. } = &t.events[0] else {
+        panic!("{:?}", t.events)
+    };
+    assert_eq!(
+        (info.tool.as_str(), info.summary.as_str()),
+        ("plan", "# Write it")
+    );
+    assert_eq!(info.plan.as_deref(), Some("# Write it\n\n1. Now."));
+    assert!(info.questions.is_none() && !t.asks.holds_ready(t.now));
+    t
+}
+
+#[test]
+fn a_yes_to_the_plan_is_its_first_entry() {
+    let mut t = planned();
+    t.decides(ApprovalDecision::AllowOnce, None, None);
+    assert!(t.step());
+    t.shows(BOX);
+    // Longer than a no would take: only the prompt says yes.
+    t.runs(BOX_BACK + SOON);
+    assert_eq!(t.pressed, [b"1"]);
+    assert_eq!(t.heard(), ["card 3000"]);
+    t.sign(prompt(plan::YES));
+    assert_eq!(t.heard(), ["applied Ok"]);
+    assert!(!t.asks.typing() && t.asks.again(4_000).is_empty());
+}
+
+#[test]
+fn a_no_to_the_plan_is_escape() {
+    let mut t = planned();
+    t.decides(ApprovalDecision::Deny, None, None);
+    assert!(t.step() && !t.step());
+    assert_eq!(t.heard(), ["card 3000"]);
+    t.shows(BOX);
+    t.runs(TICK);
+    assert_eq!(t.pressed, [ESCAPE]);
+    assert_eq!(t.heard(), ["applied Ok"]);
+}
+
+/// The person's words go in as the next message, once the input box is back.
+#[test]
+fn a_no_with_words_sends_them() {
+    let mut t = planned();
+    t.decides(
+        ApprovalDecision::Deny,
+        Some("Name it\nwater.txt\x1b[201~"),
+        None,
+    );
+    assert!(t.step() && !t.step());
+    t.shows("");
+    assert!(!t.step());
+    t.shows(BOX);
+    assert!(t.step() && !t.step());
+    let paste = b"\x1b[200~Name it\nwater.txt[201~\x1b[201~\r";
+    assert_eq!(t.pressed, [ESCAPE, paste]);
+    let typed = "typed Name it\nwater.txt[201~";
+    assert_eq!(t.heard(), ["card 3000", typed]);
+    t.sign(prompt("Name it\nwater.txt[201~"));
+    assert_eq!(t.heard(), ["applied Ok"]);
+}
+
+/// A text of the person's in the input box: nothing goes in beside it.
+#[test]
+fn a_no_with_words_waits_for_no_draft() {
+    let mut t = planned();
+    let deny = ApprovalDecision::Deny;
+    t.decides_beside(true, deny, Some("Name it water.txt"), None);
+    t.runs(SOON);
+    assert!(t.pressed.is_empty());
+    assert_eq!(t.heard(), ["card 3000", "applied Busy", "card 3000"]);
+    // One that Atem didn't know of: the plan is refused, the words don't go.
+    t.decides(deny, Some("Name it water.txt"), None);
+    assert!(t.step());
+    t.shows("› A text of theirs");
+    t.runs(SHOWN + SOON);
+    assert_eq!(t.pressed, [ESCAPE]);
+    assert_eq!(t.heard(), ["applied NotDelivered"]);
+    assert!(t.asks.again(4_000).is_empty());
+}
+
+#[test]
+fn an_answer_to_the_plan_in_the_terminal_closes_its_card() {
+    let mut t = planned();
+    t.shows(&MENU.replace("› 1.", "  1.").replace("  2.", "› 2."));
+    t.runs(SOON);
+    assert_eq!(t.heard(), ["card 3000", "busy true"]);
+    t.decides(ApprovalDecision::AllowOnce, None, None);
+    t.runs(SOON);
+    assert!(t.pressed.is_empty());
+    assert_eq!(t.heard(), ["applied Busy", "card 3000", "busy true"]);
+
+    // A yes, and one with a new conversation.
+    for sign in [prompt(plan::YES), Sign::Another] {
+        let mut t = planned();
+        t.shows(BOX);
+        t.runs(SOON);
+        t.sign(sign);
+        t.events
+            .retain(|e| !matches!(e, Event::Busy { .. } | Event::Request { .. }));
+        assert_eq!(t.heard(), ["closed AnsweredTerminal"]);
+    }
+    // A no: nothing tells of it but the box.
+    let mut t = planned();
+    t.shows(BOX);
+    t.runs(BOX_BACK + SOON);
+    assert_eq!(t.heard(), ["card 3000", "busy true", "closed Interrupted"]);
+}
+
+/// Codex shows no menu when a message waits for the turn's end, nor after a turn
+/// that was stopped.
+#[test]
+fn a_plan_without_its_menu_has_no_card() {
+    let mut t = T::idle();
+    t.sign(plan());
+    t.sign(over(false));
+    t.sign(prompt("Go on"));
+    t.shows(BOX);
+    assert!(!t.asks.holds(t.now));
+    t.sign(plan());
+    t.sign(over(true));
+    assert!(!t.asks.holds(t.now));
+    // Its turn went on for long.
+    t.sign(plan());
+    t.runs(COMES);
+    assert!(!t.asks.holds(t.now));
+    t.sign(over(false));
+    assert!(t.asks.holds_ready(t.now));
+    assert!(t.heard().is_empty());
 }
