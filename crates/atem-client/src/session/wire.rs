@@ -1229,6 +1229,10 @@ pub const RULE_REVOKE_FIELD: &str = "approval_rule_revoke";
 /// `submit`.
 pub const FILES_FIELD: &str = "files";
 
+/// The signed statement of a `!` command, `{"statement", "signature"}`
+/// (session-v1 R9.19): a member of its prompt's payload, and so of its digest.
+pub const COMMAND_FIELD: &str = "command";
+
 /// `files` as a prompt carries it: a list of strings.
 pub fn file_ids(files: &Value) -> Option<Vec<String>> {
     let ids = files.as_array()?.iter();
@@ -1236,9 +1240,10 @@ pub fn file_ids(files: &Value) -> Option<Vec<String>> {
 }
 
 /// v1 payload shapes (§6): `prompt` is exactly `{"text": string}` (≤ 32 768
-/// bytes), or `{"text", "files"}` with the ids of uploaded files (their
-/// rules are the host's), `interrupt`/`stop` exactly `{}`, `approval` an `ApprovalAnswer`
-/// (r7), `approval_rule_revoke` exactly `{"rule_id"}` (r7.2), `model`
+/// bytes), with `files`, the ids of uploaded files, or `command`, two strings
+/// (their rules are the host's: [`super::files::check_file_ids`],
+/// [`super::commands::read_chat_command`]), `interrupt`/`stop` exactly `{}`,
+/// `approval` an `ApprovalAnswer` (r7), `approval_rule_revoke` exactly `{"rule_id"}` (r7.2), `model`
 /// exactly `{"model"}`, a model name (`session.model`). The canonical form
 /// is ≤ 64 KiB.
 fn validate_payload(kind: ReceiptKind, payload: &Value) -> Result<(), String> {
@@ -1252,12 +1257,24 @@ fn validate_payload(kind: ReceiptKind, payload: &Value) -> Result<(), String> {
                 files.is_none_or(|f| file_ids(f).is_some()),
                 "prompt files (must be strings)",
             )?;
-            let fields = 1 + usize::from(files.is_some());
+            let command = obj.and_then(|o| o.get(COMMAND_FIELD));
+            let signed = |c: &Value| {
+                let c = c.as_object().filter(|c| c.len() == 2);
+                let text = |key| c.and_then(|c| c.get(key)).is_some_and(Value::is_string);
+                text("statement") && text("signature")
+            };
+            check(
+                command.is_none_or(signed),
+                "prompt command (must be {\"statement\", \"signature\"})",
+            )?;
+            let fields = 1 + usize::from(files.is_some()) + usize::from(command.is_some());
             match obj.and_then(|o| o.get("text")) {
                 Some(Value::String(t)) if obj.is_some_and(|o| o.len() == fields) => {
                     check(t.len() <= MAX_PROMPT_BYTES, "prompt text size")
                 }
-                _ => Err("prompt payload must be {\"text\": string, \"files\"?}".into()),
+                _ => Err(
+                    "prompt payload must be {\"text\": string, \"files\"?, \"command\"?}".into(),
+                ),
             }
         }
         ReceiptKind::Interrupt | ReceiptKind::Stop => {

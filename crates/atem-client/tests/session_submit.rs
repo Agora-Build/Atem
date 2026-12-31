@@ -213,6 +213,42 @@ fn submit_vectors() -> Value {
     })
 }
 
+/// `command`, a `!` command's signed statement, decodes as exactly two strings
+/// beside a prompt; what they hold, and that nothing stands beside it, are the
+/// host's rules. The payload's digest covers it.
+#[test]
+fn a_prompts_command_is_two_strings() {
+    let decodes = |set: Value| {
+        let case = json!({"set": set, "unset": []});
+        let message = message_of(&case, &base()).to_string();
+        wire::decode(message.as_bytes()).is_ok()
+    };
+    let with = |command: Value| json!({"payload": {"text": "!ls", "command": command}});
+    let signed = json!({"statement": "", "signature": "no base64"});
+    assert!(decodes(with(signed.clone())));
+    let mut beside_files = with(signed.clone());
+    beside_files["payload"]["files"] = json!([file_id(1)]);
+    assert!(decodes(beside_files));
+    for command in [
+        Value::Null,
+        json!("x"),
+        json!([]),
+        json!({}),
+        json!({"statement": ""}),
+        json!({"statement": "", "signature": 1}),
+        json!({"statement": "", "signature": "", "more": ""}),
+    ] {
+        assert!(!decodes(with(command.clone())), "{command}");
+    }
+    let alone = json!({"payload": {"command": signed}});
+    assert!(!decodes(alone), "a prompt has its text");
+    let interrupt = json!({"kind": "interrupt", "payload": {"command": signed}});
+    assert!(!decodes(interrupt));
+    let digest = |payload: &Value| canonical::payload_digest(payload).unwrap();
+    let payload = &with(signed)["payload"];
+    assert_ne!(digest(payload), digest(&json!({"text": "!ls"})));
+}
+
 /// A case's session message.
 fn message_of(case: &Value, base: &Value) -> Value {
     let mut data: Map<String, Value> = base.as_object().unwrap().clone();

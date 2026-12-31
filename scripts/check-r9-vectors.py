@@ -12552,7 +12552,7 @@ def command_read(raw):
         (full(r"[0-9a-f]{32}", "channel_id"), "channel_id isn't 32 lowercase hex characters"),
         (len(fields[5]) == 8, "age_ms isn't 8 bytes"),
         (safe_int(c["age_ms"]), "age_ms is above 2^53-1"),
-        (c["kind"] in ("on", "run"), "kind isn't on or run"),
+        (c["kind"] in ("on", "run"), "kind isn't on, run or chat"),
     ]
     run_id = (is_uuid(c["run_id"], 4), "run_id isn't a lowercase UUID v4")
     if c["kind"] == "on":

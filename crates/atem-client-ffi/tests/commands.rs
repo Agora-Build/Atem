@@ -75,10 +75,11 @@ fn statement_of(fields: &Value) -> CommandStatement {
         channel_id: s(&fields["channel_id"]),
         age_ms: u(&fields["age_ms"]),
         run_id: s(&fields["run_id"]),
-        run: (fields["kind"] == "run").then(|| CommandRunStatement {
+        run: (fields["kind"] != "on").then(|| CommandRunStatement {
             session_id: s(&fields["session_id"]),
             process_gen: s(&fields["process_gen"]),
             text: s(&fields["text"]),
+            in_chat: fields["kind"] == "chat",
         }),
     }
 }

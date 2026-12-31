@@ -18,6 +18,8 @@
 use crate::chat::adapter::{AgentEvent, ApprovalCard, LogItem, Outcome, Part};
 use crate::chat::claude::transcript::without_tag_escape;
 use crate::chat::files::{self, FileRef};
+use atem_client::commands::is_chat_command;
+use atem_client::session::framing::is_blank;
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, VecDeque};
 use std::time::{Duration, Instant};
@@ -612,12 +614,6 @@ pub fn clean_prompt(text: &str, beside_files: bool) -> Result<&str, &'static str
     clean_text(text, beside_files)
 }
 
-/// A character that shows nothing at a text's start: the agents skip U+FEFF
-/// there as a space.
-fn is_blank(c: char) -> bool {
-    c.is_whitespace() || atem_client::session::framing::is_format(c)
-}
-
 /// A prompt whose first character that isn't blank is `/`: a command of the
 /// agent's own, which only a device may send (designs/agent-chat-api.md §3.7).
 pub fn is_command(text: &str) -> bool {
@@ -647,7 +643,7 @@ fn clean_text(text: &str, beside_files: bool) -> Result<&str, &'static str> {
         return Err("prompt is empty");
     }
     // Shell mode runs the command without a permission prompt.
-    if text.trim_start_matches(is_blank).starts_with('!') {
+    if is_chat_command(text) {
         return Err("shell commands (!) are not available from the chat");
     }
     Ok(text)

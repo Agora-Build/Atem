@@ -3,8 +3,8 @@
 //! hello parse and check, the carriage evaluation, §R9.6 authority
 //! (native, service, browser; scope and expiry), the welcome, and a small
 //! session-v1 host (registry, 15 s leases with Send acquire, prompt
-//! receipts that complete at once, receipt queries, files for a prompt kept
-//! in memory, `revoke_grant`, `membership`, `approval_seen` with the push
+//! receipts that complete at once, `!` commands judged by the crate's rules,
+//! receipt queries, files for a prompt kept in memory, `revoke_grant`, `membership`, `approval_seen` with the push
 //! outbox).
 //!
 //! Sans-I/O: [`HostConn::on_frame`] takes one transport frame and returns
@@ -19,12 +19,14 @@ use atem_client::canonical;
 use atem_client::channel::responder::{AwaitFinish, HostContext, InitLimiter, Responder};
 use atem_client::channel::wire::{self as chwire, Frame, Parsed};
 use atem_client::channel::{Channel, Principal};
+use atem_client::commands::{self, ChatSubmit, is_chat_command, verify_chat_command};
 use atem_client::membership::{Effect, HostNow, Membership};
 use atem_client::principal::{
     Authority, ClientKind, Denied, GRANT_ISSUED_AHEAD_MS, GRANT_MAX_LIFETIME_MS, JournalFull, Need,
     Refusal, RevokedGrants, SessionRef, admission_error,
 };
 use atem_client::push::{self, HintPlain, HostApproval, Outbox, SeenOutcome};
+use atem_client::session::commands::read_chat_command;
 use atem_client::session::files::{ChatFile, FileState, PIECE_BYTES, check_file_ids};
 use atem_client::session::r9::{
     self, Hello, PendingRecovery, R9_FEATURES, REVISION, SessionError, Welcome, code,
@@ -1516,6 +1518,42 @@ impl HostConn {
                     deliver,
                     ..
                 } => {
+                    let text = payload["text"].as_str().unwrap_or_default();
+                    if is_chat_command(text) || payload.get(wire::COMMAND_FIELD).is_some() {
+                        let scope = authority.scope.as_ref();
+                        if scope.is_some_and(|scope| !scope.may_command()) {
+                            let why = commands::CHAT_NEEDS_ALL_FIVE;
+                            return vec![wire_error(ErrorCode::Forbidden, Some(why))];
+                        }
+                        let own_device = authority.client_kind == ClientKind::Native;
+                        let signed =
+                            match read_chat_command(&payload, deliver.is_some(), own_device) {
+                                Ok(signed) => signed,
+                                Err(why) => {
+                                    return vec![wire_error(ErrorCode::InvalidRequest, Some(why))];
+                                }
+                            };
+                        let submit = ChatSubmit {
+                            request_id: &request_id,
+                            session_id: &binding.target.session_id,
+                            process_gen: &binding.target.process_gen,
+                            text,
+                        };
+                        let (list, who) = (&core.log, &authority.principal);
+                        let channel_id = &core.attachments[&self.id].channel_id;
+                        if let Some(signed) = signed
+                            && let Err(refusal) = verify_chat_command(
+                                list,
+                                who,
+                                &core.host_id,
+                                channel_id,
+                                &signed,
+                                &submit,
+                            )
+                        {
+                            return vec![refusal.to_error(Some(&id)).to_bytes()];
+                        }
+                    }
                     if let Some(files) = payload.get(wire::FILES_FIELD) {
                         let mut ids = wire::file_ids(files).unwrap_or_default();
                         if !check_file_ids(&ids) {
