@@ -1194,6 +1194,27 @@ fn a_draft_comes_back_after_a_stopped_send_anyway() {
     assert!(!empty, "{said:?}");
 }
 
+/// The runtime ends before the message that it said goes in beside a draft: the
+/// box is still empty, and the next runtime hears of it.
+#[test]
+fn a_message_lost_with_the_broker_holds_nothing() {
+    let mut t = Approving::boxed("ses-dddddddd5555");
+    t.types(1, b"!ls");
+    t.types(2, b"\x13");
+    assert_eq!(emptied(&mut t)["input_count"], 2);
+    t.broker.send(json!({"op": "beside_a_draft", "seq": 3}));
+    t.broker.stream.shutdown(std::net::Shutdown::Both).unwrap();
+    let socket = t.socket.clone();
+    t.broker = Broker::adopt(&socket).0;
+    let snapshot = t.broker.until(|m, _| m["op"] == "chat_snapshot").pop();
+    assert_eq!(snapshot.unwrap()["input_count"], 3);
+    let told = emptied(&mut t);
+    assert_eq!(
+        (&told["input_count"], &told["all"]),
+        (&json!(3), &json!(true))
+    );
+}
+
 /// A message that waits in the worker, until it is known what a command just
 /// typed does, isn't joined to what somebody types at the terminal meanwhile.
 #[test]

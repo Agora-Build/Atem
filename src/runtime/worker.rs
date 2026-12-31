@@ -1366,6 +1366,13 @@ impl Worker {
         self.consume = None;
         self.commands.broker_gone();
         self.next_asked = false;
+        if let Some(entered) = &mut self.entered
+            && entered.at.is_none()
+        {
+            // The message itself may not come any more.
+            let now = Some(Instant::now());
+            (entered.at, self.typed_at) = (now, now);
+        }
         if let Some(aside) = &mut self.aside {
             aside.broker_gone();
             for keys in &mut aside.keys {
