@@ -30,6 +30,7 @@ use super::session_model::SignInWatch;
 use super::typed::Typed;
 use super::worker_approvals::{Approvals, Event as ApprovalEvent};
 use super::worker_aside::{self, Aside, Do, Input, Seen};
+use super::worker_codex_asks::Asks;
 use super::worker_command::{CLEAR_KEYS, Close, Commands, Looked};
 use super::worker_protocol::{
     APPROVAL_HANDED, APPROVAL_IN_DIALOG, Activity, AsideStep, BrokerMsg, Draft, Held, MAX_LINE,
@@ -434,10 +435,17 @@ fn agent_command(
                 .as_ref()
                 .and_then(|a| a.dir())
                 .map(|d| (d.to_path_buf(), Agent::Codex));
+            // Its questions come to the apps, so Codex may ask them outside Plan
+            // mode too. First, so that the person's own arguments win.
+            let asks: &[&str] = match &adapter {
+                Some(_) => &crate::chat::codex::questions::MAY_ASK,
+                None => &[],
+            };
+            let asks: Vec<String> = asks.iter().map(|arg| arg.to_string()).collect();
             Launch {
                 binary: client.binary().to_string(),
                 // Atem's model provider last: a later `-c` wins.
-                args: [launch_args, proxy_args.unwrap_or_default().to_vec()].concat(),
+                args: [asks, launch_args, proxy_args.unwrap_or_default().to_vec()].concat(),
                 adapter: adapter.map(|a| ChatAdapter::Codex(Box::new(a))),
                 approvals,
                 notice,
@@ -750,6 +758,8 @@ struct Worker {
     open_approvals: std::collections::HashMap<String, bool>,
     /// The agent's waiting permission prompts (`worker_approvals`).
     approvals: Option<Approvals>,
+    /// Codex's questions, and the answer that is being typed to one.
+    asks: Asks,
     /// What the chat adapter saw that may end a waiting prompt.
     approval_evidence: Vec<super::worker_approvals::Evidence>,
     /// After input released waiting hooks (that input was consumed): input
@@ -1088,6 +1098,7 @@ pub async fn serve(spec: WorkerSpec, listener: UnixListener, options: WorkerOpti
         open_approvals: Default::default(),
         adapter,
         approvals: approvals.map(|(dir, agent)| Approvals::new(&dir, agent, agent_pid)),
+        asks: Asks::default(),
         approval_evidence: Vec::new(),
         consume: None,
         chat: ChatSession::new(uuid::Uuid::new_v4().to_string(), now_ms()),
@@ -1304,9 +1315,9 @@ impl Worker {
         if let Some(rules) = rules.filter(|r| !r.is_empty()) {
             self.send(&WorkerMsg::ApprovalRules { rules });
         }
-        // The dialogs Claude Code still shows: this broker opens them again.
-        let again = self.approvals.as_ref().map(Approvals::again);
-        self.send_approval_events(again.unwrap_or_default());
+        // The dialogs of Claude Code's and the questions of Codex's that are
+        // still up: this broker opens them again.
+        self.send_approval_events(self.approvals_again());
         if let Some(status) = self.exited.clone() {
             self.send(&WorkerMsg::Exited { status });
         }
@@ -1368,7 +1379,8 @@ impl Worker {
                         }
                     }
                 }
-                _ = tokio::time::sleep(ASIDE_POLL), if self.aside.is_some() => {}
+                _ = tokio::time::sleep(ASIDE_POLL),
+                    if self.aside.is_some() || self.asks.typing() => {}
                 _ = poll.tick() => {
                     self.poll_chat();
                     if self.aside.is_none() {
@@ -1384,6 +1396,7 @@ impl Worker {
                 }
             }
             self.follow_aside();
+            self.follow_asks();
             self.resync();
         }
     }
@@ -1528,6 +1541,11 @@ impl Worker {
                         }
                         self.question_on_screen = !boxed && question(&contents);
                         self.ready_question_on_screen = ready_question(&contents);
+                        if self.asks.comes(&contents) {
+                            self.poll_chat();
+                        }
+                        let asked = self.asks_look(&contents);
+                        self.tell_of_asks(asked);
                         self.claudes_dialog = (claude && self.asks_on_screen())
                             .then(|| crate::chat::claude::whose_dialog(&contents));
                         self.hold_prompts();
@@ -1687,6 +1705,8 @@ impl Worker {
             }
             self.send_approval_events(events);
         }
+        let asked = self.asks.ended();
+        self.tell_of_asks(asked);
         // The approvals are done with the session directory: the adapter
         // removes it.
         self.chat.on_process_exit(now_ms());
@@ -1803,6 +1823,11 @@ impl Worker {
         let mid_turn = matches!(&message, BrokerMsg::Paste { mid_turn: true, .. });
         let shell = matches!(&message, BrokerMsg::Paste { text, command: true, .. }
             if is_chat_command(text));
+        if (mid_turn || shell) && matches!(self.adapter, Some(ChatAdapter::Codex(_))) {
+            // Codex waits for its hook, then asks: a question that comes on the
+            // screen while the message is on its way is known now.
+            self.poll_chat();
+        }
         if let BrokerMsg::Paste { seq, .. } | BrokerMsg::Model { seq, .. } = &message
             && let (Some(why), all) = self.holds_now()
             && (all || mid_turn || shell)
@@ -1994,6 +2019,20 @@ impl Worker {
                 message,
                 answers,
             } => {
+                let draft = self.chat.has_unsent_input(self.input.input_count());
+                let typed = self.asks.decide(
+                    &request_id,
+                    decision,
+                    message.as_deref(),
+                    answers.as_deref(),
+                    draft,
+                    Instant::now(),
+                    now_ms(),
+                );
+                if let Some(events) = typed {
+                    self.tell_of_asks(events);
+                    return false;
+                }
                 let refused = match self.approvals.as_mut() {
                     Some(a) => a.decide(
                         &request_id,
@@ -2014,13 +2053,16 @@ impl Worker {
                 if let Some(a) = self.approvals.as_mut() {
                     a.release(&request_id);
                 }
+                let released = self.asks.release(&request_id);
+                self.tell_of_asks(released);
             }
             BrokerMsg::ApprovalsAnswered => {
-                let events = self
+                let mut events = self
                     .approvals
                     .as_mut()
                     .map(|a| a.answered_here())
                     .unwrap_or_default();
+                events.extend(self.asks.answered_here());
                 if let Some(ChatAdapter::Codex(codex)) = self.adapter.as_mut() {
                     codex.answered_here();
                 }
@@ -2131,6 +2173,10 @@ impl Worker {
     /// `interrupt`: the app's Stop.
     fn typed_at_the_terminal(&mut self, seq: u64, bytes: &[u8], interrupt: bool) {
         self.types(seq, bytes);
+        if !crate::pty_session::is_no_key(bytes) {
+            let events = self.asks.person_types(Instant::now(), now_ms());
+            self.tell_of_asks(events);
+        }
         let state = self.chat.status().state;
         let input_count = self.input.input_count();
         let counts = crate::pty_session::may_leave_a_draft(bytes);
@@ -2873,8 +2919,9 @@ impl Worker {
         let why = self.held_why();
         // A question's approval may be a background agent's, whose dialog is
         // up while the main agent reads ready.
-        let any_prompt =
-            self.ready_question_on_screen || self.open_approvals.values().any(|asks| *asks);
+        let any_prompt = self.ready_question_on_screen
+            || self.asks.holds_ready(Instant::now())
+            || self.open_approvals.values().any(|asks| *asks);
         holds(
             why == Some(Held::Approval),
             why == Some(Held::Question),
@@ -2899,13 +2946,14 @@ impl Worker {
         let waits = |asks| self.open_approvals.values().any(|a| *a == asks);
         let approval = self.dialog_on_screen
             || match &self.adapter {
-                Some(ChatAdapter::Codex(codex)) => codex.waiting(),
+                Some(ChatAdapter::Codex(codex)) => codex.dialog_open() || waits(false),
                 Some(ChatAdapter::Claude(_)) => waits(false),
                 None => false,
             };
         let question = self.question_on_screen
             || self.ready_question_on_screen
             || waits(true)
+            || self.asks.holds(Instant::now())
             || matches!(&self.adapter, Some(ChatAdapter::Claude(claude)) if claude.question_open());
         if approval {
             Some(Held::Approval)
@@ -2959,9 +3007,64 @@ impl Worker {
         running
     }
 
-    /// The approvals a new broker is told of (`Approvals::again`), by id.
-    fn waiting_approvals(&self) -> Vec<String> {
+    /// What a new broker opens again.
+    fn approvals_again(&self) -> Vec<ApprovalEvent> {
         let again = self.approvals.iter().flat_map(Approvals::again);
+        again.chain(self.asks.again(now_ms())).collect()
+    }
+
+    /// Goes on typing the answer to Codex's question, and says what became of
+    /// the questions (`worker_codex_asks`).
+    fn follow_asks(&mut self) {
+        let typing = self.asks.typing();
+        if typing {
+            // Codex's hook tells of a question before it stands on the screen.
+            self.poll_chat();
+        }
+        let free = typing && self.input_is_free();
+        let (keys, events) = self.asks.step(free, Instant::now(), now_ms());
+        if let Some(keys) = keys {
+            self.press(&keys);
+        }
+        self.tell_of_asks(events);
+    }
+
+    /// A message can go into the agent's input box: it stands there empty and not in
+    /// shell mode, no command is on its way, and nothing else takes the keys. A
+    /// question or a plan that has a card doesn't count: its own answer may be that
+    /// message.
+    fn input_is_free(&self) -> bool {
+        let dialog = match &self.adapter {
+            Some(ChatAdapter::Codex(codex)) => codex.dialog_open(),
+            _ => false,
+        };
+        let empty = |seen: Seen| seen.input == Input::Empty;
+        !dialog
+            && !self.asks_on_screen()
+            && !(self.commands).waits(Instant::now(), self.held_why().is_some())
+            && !self.clears_a_command()
+            && self.open_approvals.values().all(|asks| *asks)
+            && !self.chat.status().menu
+            && self.aside.is_none()
+            && !self.chat.has_unsent_input(self.input.input_count())
+            && self.input_box().is_some_and(empty)
+            && self.in_box() == Some(InBox::Empty)
+    }
+
+    fn asks_look(&mut self, screen: &str) -> Vec<ApprovalEvent> {
+        let boxed = self.box_on_screen;
+        self.asks.on_screen(screen, boxed, Instant::now(), now_ms())
+    }
+
+    fn tell_of_asks(&mut self, events: Vec<ApprovalEvent>) {
+        if !events.is_empty() {
+            self.send_approval_events(events);
+        }
+    }
+
+    /// `approvals_again`, by id.
+    fn waiting_approvals(&self) -> Vec<String> {
+        let again = self.approvals_again().into_iter();
         again
             .filter_map(|event| match event {
                 ApprovalEvent::Request { info, .. } => info.approval_id,
@@ -3029,7 +3132,10 @@ impl Worker {
                     request_id, info, ..
                 } => {
                     let asks = info.questions.is_some() || info.plan.is_some();
-                    self.open_approvals.insert(request_id.clone(), asks);
+                    // Codex doesn't wait for this one, and nothing else does.
+                    if info.tool != crate::chat::codex::async_questions::TOOL {
+                        self.open_approvals.insert(request_id.clone(), asks);
+                    }
                 }
                 ApprovalEvent::Closed { request_id, .. }
                 | ApprovalEvent::Applied { request_id, .. } => {
@@ -3042,7 +3148,18 @@ impl Worker {
                 ApprovalEvent::AutoAllowed { .. }
                 | ApprovalEvent::Rules(_)
                 | ApprovalEvent::RuleRevoked { .. }
-                | ApprovalEvent::RuleNotKept { .. } => {}
+                | ApprovalEvent::RuleNotKept { .. }
+                | ApprovalEvent::Busy { .. }
+                | ApprovalEvent::Answers { .. } => {}
+                // The agent's records of it pair with it, here as at the broker.
+                ApprovalEvent::Typed {
+                    request_id,
+                    text,
+                    at_ms,
+                } => {
+                    let id = Some(request_id.clone());
+                    self.chat.delivered_write(text, *at_ms, Instant::now(), id);
+                }
             }
         }
         self.latch_dialogs();
@@ -3090,6 +3207,25 @@ impl Worker {
                 ApprovalEvent::RuleNotKept { request_id } => {
                     WorkerMsg::ApprovalRuleNotKept { request_id }
                 }
+                ApprovalEvent::Busy { request_id, busy } => {
+                    WorkerMsg::ApprovalBusy { request_id, busy }
+                }
+                ApprovalEvent::Answers {
+                    request_id,
+                    answers,
+                } => WorkerMsg::ApprovalAnswers {
+                    request_id,
+                    answers,
+                },
+                ApprovalEvent::Typed {
+                    request_id,
+                    text,
+                    at_ms,
+                } => WorkerMsg::ApprovalTyped {
+                    request_id,
+                    text,
+                    at_ms,
+                },
             };
             self.send(&message);
         }
@@ -3209,10 +3345,19 @@ impl Worker {
         let events = adapter.poll_events();
         let mut log = adapter.poll_log();
         let capabilities = adapter.capabilities();
-        let hint = match self.adapter.as_mut() {
-            Some(ChatAdapter::Codex(codex)) => codex.take_answer_hint(),
-            _ => false,
+        let (hint, signs) = match self.adapter.as_mut() {
+            Some(ChatAdapter::Codex(codex)) => (codex.take_answer_hint(), codex.take_signs()),
+            _ => (false, Vec::new()),
         };
+        let mut asked = Vec::new();
+        let signed = !signs.is_empty();
+        for sign in signs {
+            asked.extend(self.asks.sign(sign, Instant::now(), now));
+        }
+        // The question may be on the screen already.
+        if signed {
+            asked.extend(self.asks_look(&self.parser.screen().contents()));
+        }
         if hint {
             self.answer_hint();
         }
@@ -3338,6 +3483,7 @@ impl Worker {
         self.set_activity(state);
         // A dialog answered now lets prompts through again.
         self.hold_prompts();
+        self.tell_of_asks(asked);
     }
 
     /// What the adapter's chat can't provide (`Capabilities::unavailable`).

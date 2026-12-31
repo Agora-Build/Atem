@@ -142,10 +142,11 @@ use super::wire::{
     ReceiptLease, ReceiptResult, ReceiptState, RuleRevoke, SessionMessage, SessionState, Target,
     TerminalRequest,
 };
+use crate::chat::codex;
 use crate::chat::history::valid_page_id;
 use atem_client::principal::{Authority, ScopeView};
 use atem_client::session::files::{ChatFile, FileState, check_file_ids};
-use atem_client::session::questions::Question;
+use atem_client::session::questions::{AnswerProblem, Question};
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 
@@ -180,6 +181,11 @@ pub const DETAIL_APPROVAL_CLOSED: &str = "the approval closed before the answer 
 pub const DETAIL_APPROVAL_CROSSED: &str = "the terminal answered too; which answer won is unknown";
 pub const DETAIL_APPROVAL_UNCONFIRMED: &str = "the agent did not confirm the decision";
 pub const DETAIL_DECISION_NOT_DELIVERED: &str = "could not hand the decision to the agent";
+/// An answer to a question of Codex's (`busy`, or `rejected` when it was accepted
+/// before): the worker would have to type it.
+pub const DETAIL_ANSWERED_THERE: &str = "somebody is answering in the terminal";
+/// The same, when keys typed for an answer weren't taken or stand there in part.
+pub const DETAIL_ANSWER_STUCK: &str = "an answer is stuck in the terminal; finish it there";
 pub const DETAIL_RULE_NOT_REVOKED: &str = "could not revoke the rule";
 pub const DETAIL_TRUST_CHANGED: &str = "host trust changed";
 pub const DETAIL_SESSION_CLOSED: &str = "session closed";
@@ -210,7 +216,8 @@ pub const DETAIL_TURN_DONE: &str = "done";
 /// (no turn of its own is known).
 pub const DETAIL_DELIVERED_WHILE_BUSY: &str = "delivered while busy";
 /// The refusals (`busy`) of what is never kept ([`WaitReason::refusal`]): a
-/// command, a `model` switch, a prompt without `deliver`.
+/// command, a `model` switch, a prompt without `deliver`, an answer to a question
+/// Codex doesn't wait for.
 pub const DETAIL_TASK_RUNNING: &str = "a task is running; send when it ends";
 pub const DETAIL_APPROVAL_WAITING: &str = "an approval is waiting; answer it, then send";
 /// Somebody typed in the terminal and didn't send it.
@@ -653,7 +660,7 @@ pub fn reconcile_turn(turn: &TurnIds, chat: &AdoptedChat<'_>, expired: bool) -> 
 /// file path (never full inputs such as file contents) and rule labels are
 /// stripped of secrets the same way; the host only checks the bounds.
 /// `always_rules` are the agent's own suggestions, offered as they are;
-/// `questions` or `plan` is what Claude Code asks (§6a "Questions and plans").
+/// `questions` or `plan` is what the agent asks (§6a "Questions and plans").
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct ApprovalInfo {
     /// Its id, when the worker keeps the prompt over a restart of the runtime
@@ -821,6 +828,9 @@ struct Approval {
     handed_off: Option<String>,
     /// Monotonic time by which the agent must confirm a handed-off answer.
     handoff_deadline: Option<u64>,
+    /// What is in the way of an answer ([`DETAIL_ANSWERED_THERE`],
+    /// [`DETAIL_ANSWER_STUCK`]).
+    busy: Option<&'static str>,
 }
 
 #[derive(Debug, Clone)]
@@ -1015,6 +1025,16 @@ impl WaitReason {
             WaitReason::Task if command => Some(DETAIL_TASK_RUNNING),
             WaitReason::Approval if command => Some(DETAIL_APPROVAL_WAITING),
             _ => None,
+        }
+    }
+
+    /// The same for an answer that goes in as a message. A task that runs is not
+    /// in its way: it asked.
+    fn refuses_an_answer(self) -> Option<&'static str> {
+        match self {
+            WaitReason::Typing => Some(DETAIL_UNSENT_INPUT),
+            WaitReason::Task => None,
+            other => other.refusal(true),
         }
     }
 }
@@ -4483,10 +4503,50 @@ impl<J: Journal> SessionHost<J> {
                 return Err(ErrorCode::StaleTarget);
             }
             // The card stays: nothing is recorded.
-            let card = &self.approvals[&answer.approval_id].request;
-            if let Err(why) = card.check(answer) {
+            let approval = &self.approvals[&answer.approval_id];
+            if let Err(why) = approval.request.check(answer) {
                 self.refused.detail = Some(why);
                 return Err(ErrorCode::InvalidRequest);
+            }
+            // Codex takes blanks for no answer.
+            let later = approval.request.tool == codex::async_questions::TOOL;
+            let codexs = later || approval.request.tool == codex::questions::TOOL;
+            let mut texts = answer
+                .answers
+                .iter()
+                .flatten()
+                .filter_map(|a| a.text.as_deref());
+            if codexs && texts.any(codex::questions::is_blank) {
+                self.refused.detail = Some(AnswerProblem::TextEmpty.detail());
+                return Err(ErrorCode::InvalidRequest);
+            }
+            // What a no to Codex's plan says goes in as a prompt.
+            let prompt = (approval.request.tool == codex::plan::TOOL)
+                .then_some(answer.message.as_deref())
+                .flatten();
+            if let Some(Err(why)) = prompt.map(|p| crate::chat::session::clean_prompt(p, false)) {
+                self.refused.detail = Some(why);
+                return Err(ErrorCode::InvalidRequest);
+            }
+            // No answer goes behind a stuck one, but an Escape may end the question:
+            // the worker sees whether it would.
+            let blank = answer
+                .message
+                .as_deref()
+                .is_none_or(codex::questions::is_blank);
+            let escape = answer.decision == wire::ApprovalDecision::Deny && blank;
+            let ends = |why: &&str| escape && *why == DETAIL_ANSWER_STUCK;
+            if let Some(busy) = approval.busy.filter(|why| !ends(why)) {
+                self.refused.detail = Some(busy);
+                return Err(ErrorCode::Busy);
+            }
+            // An answer to a question Codex doesn't wait for goes in as a
+            // message, but isn't kept as one: what is in its way now refuses it.
+            let message = later && (answer.answers.is_some() || answer.message.is_some());
+            let reason = self.sessions[&sid].reason.filter(|_| message);
+            if let Some(detail) = reason.and_then(WaitReason::refuses_an_answer) {
+                self.refused.detail = Some(detail);
+                return Err(ErrorCode::Busy);
             }
         }
         if kind == ReceiptKind::ApprovalRuleRevoke {
@@ -5262,6 +5322,7 @@ impl<J: Journal> SessionHost<J> {
                 order: self.approvals_opened,
                 handed_off: None,
                 handoff_deadline: None,
+                busy: None,
             },
         );
         for att in self.approval_viewers() {
@@ -5269,6 +5330,14 @@ impl<J: Journal> SessionHost<J> {
         }
         self.out.push(Effect::PushApproval { request });
         Ok(approval_id)
+    }
+
+    /// What is in the way of an answer to `approval_id`: one is refused meanwhile
+    /// (`busy`, with this `detail`), and it stays pending.
+    pub fn approval_busy(&mut self, approval_id: &str, busy: Option<&'static str>) {
+        if let Some(a) = self.approvals.get_mut(approval_id) {
+            a.busy = busy;
+        }
     }
 
     /// The runtime saw the approval end without the remote answer: answered
@@ -5339,6 +5408,16 @@ impl<J: Journal> SessionHost<J> {
             .into_iter()
             .map(|a| a.request.approval_id.clone())
             .collect()
+    }
+
+    /// Whether an approval of `session_id` is pending that its agent waits for. A
+    /// question Codex doesn't wait for leaves it at work, or ready.
+    pub fn waits_for_an_answer(&self, session_id: &str) -> bool {
+        self.approvals.values().any(|a| {
+            a.request.session_id == session_id
+                && a.handed_off.is_none()
+                && a.request.tool != codex::async_questions::TOOL
+        })
     }
 
     /// The answer names an approval pending for exactly this target's

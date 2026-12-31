@@ -1629,6 +1629,9 @@ impl Approving {
         t.screen_shows("Ask Codex");
         t.paste_claude(1, "hello");
         assert!(within(10, || t.did("prompt turn-1 hello")));
+        // It may be ready for a moment before its first turn, too.
+        t.broker
+            .until(|m, _| m["op"] == "activity" && m["state"] == "working");
         t.tell("complete", "");
         t.broker
             .until(|m, _| m["op"] == "activity" && m["state"] == "ready");
@@ -1642,6 +1645,19 @@ impl Approving {
 
     fn untell(&self, name: &str) {
         std::fs::remove_file(self.fake(name)).unwrap();
+    }
+
+    /// The running turn of Codex asks `questions`: the card's request.
+    fn asks(&mut self, name: &str, questions: Value) -> Value {
+        self.tell("asks", &json!({"questions": questions}).to_string());
+        std::fs::rename(self.fake("asks"), self.fake(name)).unwrap();
+        self.card()
+    }
+
+    /// The next card's request.
+    fn card(&mut self) -> Value {
+        let seen = self.broker.until(|m, _| m["op"] == "approval_request");
+        seen.last().unwrap()["request_id"].clone()
     }
 
     /// A `!` command of the chat.
@@ -1922,6 +1938,79 @@ fn a_command_that_codex_records_nothing_of_ends() {
     t.bang(3, "!sleep 8");
     assert_eq!(t.said(3), SENT);
     assert_eq!(t.command_over(), "done");
+}
+
+/// A command goes into no question of Codex's: not into the one it waits for, nor
+/// into the other kind while somebody has it open at the terminal.
+#[test]
+fn a_command_goes_into_no_question_of_codex() {
+    let asks = "the agent is asking a question in the terminal; answer it there; not written";
+    let mut t = Approving::boxed_codex("ses-cccccccc7766");
+    t.paste_claude(2, "go on");
+    let drink = json!([{"title": "Which drink?", "options": ["Tea", "Coffee"]}]);
+    t.asks("later-1.json", drink);
+    t.types(3, b"\x1b[1;2D");
+    t.screen_shows("main prompt");
+    t.bang(4, "!touch it");
+    assert_eq!(t.said(4), asks);
+    t.types(5, b"\x1b[1;2C");
+    assert!(within(10, || t.did(r"open '\x1b[1;2C'")));
+    let events = t.events();
+    assert_eq!(events.matches("open ").count(), 1, "{events}");
+    t.tell("complete", "");
+    t.broker
+        .until(|m, _| m["op"] == "activity" && m["state"] == "ready");
+    t.bang(6, "!touch it");
+    assert_eq!(t.said(6), SENT);
+    assert_eq!(t.command_over(), "done");
+
+    t.paste_claude(7, "more");
+    let options =
+        json!([{"label": "Red", "description": "r"}, {"label": "Blue", "description": "b"}]);
+    let one =
+        json!({"id": "which", "header": "Which", "question": "Which one?", "options": options});
+    t.asks("request-2.json", json!([one]));
+    t.bang(8, "!1");
+    assert_eq!(t.said(8), asks);
+    std::thread::sleep(Duration::from_millis(300));
+    let events = t.events();
+    let keys: Vec<&str> = events.lines().filter(|l| l.starts_with("key 2")).collect();
+    assert_eq!(keys, [r"key 2 '\x1b[24~'"], "{events}");
+}
+
+/// The answer to a question Codex doesn't wait for goes in as a message: never
+/// behind the `!` of a command that is being typed, where it would run.
+#[test]
+fn an_answer_never_joins_a_command() {
+    let mut t = Approving::boxed_codex("ses-cccccccc7776");
+    t.paste_claude(2, "go on");
+    let drink = json!([{"title": "Which drink?", "options": ["Tea", "Coffee"]}]);
+    let first = t.asks("later-1.json", drink);
+    let tea = |card: &Value| {
+        json!({"op": "approval_decision", "request_id": card, "decision": "answer",
+            "answers": [{"options": [0]}]})
+    };
+    t.tell("complete", "");
+    t.broker
+        .until(|m, _| m["op"] == "activity" && m["state"] == "ready");
+    // Codex hangs: the `!` is typed, and its box looks empty still.
+    t.tell("hold", "");
+    t.bang(3, "!touch it");
+    t.broker.send(tea(&first));
+    let seen = t.broker.until(|m, _| m["op"] == "approval_applied");
+    t.untell("hold");
+    // It found no box to go into, and the question comes again.
+    let last = seen.last().unwrap();
+    assert_ne!(last["outcome"], "ok", "{last}");
+    let again = t.card();
+    assert_eq!(t.said(3), SENT);
+    assert_eq!(t.command_over(), "done");
+    t.broker.send(tea(&again));
+    let answer = "prompt turn-4 <send_user_message_question_reply>";
+    assert!(within(10, || t.did(answer)), "{}", t.events());
+    let events = t.events();
+    let ran: Vec<&str> = events.lines().filter(|l| l.starts_with("shell ")).collect();
+    assert_eq!(ran, ["shell turn-3 !touch it"]);
 }
 
 /// Codex took it for a message, and its record says so: it never ran.

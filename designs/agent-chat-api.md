@@ -465,20 +465,18 @@ counted; `20 messages wait already`; `other messages wait` for a prompt without
 `deliver` or a command while any wait), `paused`
 (authorization expired), `unauthorized`. In chat form they arrive as `error{requestId, code, text}`.
 
-While Codex shows its "Implement this plan?" prompt or its rate-limit
-prompt ("Approaching rate limits"), which it draws after a turn has
-ended, as it reads `ready`, any prompt's or `model` switch's Enter would
-pick the highlighted answer (on the plan prompt, start coding). So every
-prompt without `deliver` (session-v1 or chat-v1) and every
-`model` switch is refused `busy` at admission, nothing recorded and the
-lease untouched, with `the agent is asking a question in the terminal;
-answer it there, then send`; one already on its way is held at the
-terminal and comes back `rejected`. Keep the text in the composer. Atem's
-reading, for Astation's agreement; the strings come from the Codex 0.173
-binary, not a captured screen. Codex's other questions (its
-`request_user_input` view, its permissions, network-access and
-send-input-to-terminal prompts) and Claude's show only during a turn and
-refuse only commands (sections 3.7 and 3.8).
+Codex asks some things while it reads `ready`: "Implement this plan?" and
+its rate-limit prompt ("Approaching rate limits") after a turn has ended,
+and a question it doesn't wait for (section 5.6) when somebody opens it in
+the terminal. Any prompt's or `model` switch's Enter would answer it (on the
+plan prompt, start coding). So every prompt without `deliver` (session-v1 or
+chat-v1) and every `model` switch is refused `busy` at admission, nothing
+recorded and the lease untouched, with `the agent is asking a question in
+the terminal; answer it there, then send`; one already on its way is held at
+the terminal and comes back `rejected`. Keep the text in the composer.
+Codex's other questions (its `request_user_input` view, its permissions,
+network-access and send-input-to-terminal prompts) and Claude's show only
+during a turn and refuse only commands (sections 3.7 and 3.8).
 
 ### 3.5 Unsure? Query, do not resend
 
@@ -771,20 +769,30 @@ notification may linger, and a tap on it then returns `stale_target`.
 
 ### 5.6 Questions and plans
 
-When Claude asks the person something (`AskUserQuestion`) or shows its plan
-(`ExitPlanMode`), the card carries it: `questions` or `plan` (session-v1 §6a
-"Questions and plans" has the fields, their bounds and the answer's form). Show
-a question's options as choices, with a text field for the person's own words if
-the principal holds `prompt`; show a plan as Markdown.
+When the agent asks the person something (Claude's `AskUserQuestion`, Codex's
+`request_user_input` and `request_user_input_async`) or shows its plan (Claude's
+`ExitPlanMode`, Codex's "Implement this plan?", after the turn's `complete`), the
+card carries it: `questions` or `plan` (session-v1 §6a "Questions and plans" has
+the fields, their bounds, the answer's form, and what differs with Codex). Show a
+question's options as choices, with a text field for the person's own words if the
+principal holds `prompt`; show a plan as Markdown.
 
 - A question: `"approval":{"approval_id":"…","decision":"answer",
   "answers":[{"options":[1]}]}`, one entry for each question, in order. Several
   options only with `multi_select`. `allow_once` is refused `invalid_request`.
 - A plan: `allow_once` is the yes; what the person wants changed goes as the
-  `message` of a `deny`, and Claude plans again.
+  `message` of a `deny`, and the agent plans again.
 - `deny` without a `message`: the person doesn't answer.
 - `invalid_request` leaves the card pending, its `detail` says what doesn't fit.
-- The final card's state is `answered` with the `answers`, `allowed` or `denied`.
+- `busy` leaves it pending too: somebody is answering in the terminal, an answer
+  is stuck there, or the answer would be a message and one can't go in now. With a
+  stuck answer (`an answer is stuck in the terminal; finish it there`) a `deny`
+  without a `message` and Stop still work: offer them.
+- Codex works on, or is ready, while a card with `request_user_input_async` is
+  pending: the status isn't `waiting`, there may be several, and messages go in. The
+  answer shows as the user's message.
+- The final card's state is `answered` with the `answers`, `allowed` or `denied`;
+  with Codex also `answered_terminal` with the `answers`.
 
 ## 6. Per-agent differences
 
@@ -797,10 +805,10 @@ the principal holds `prompt`; show a plan as Markdown.
 | Status before first prompt | `ready` after SessionStart | `unknown` until the first prompt typed in the terminal |
 | First remote prompt | allowed when `ready` | refused until a first prompt was typed locally (the "type a first prompt" text) |
 | Always allow | agent's `permission_suggestions` as `always_rules` | an Atem session rule, shell commands only (section 5.5) |
-| Approval `waiting` | from Notification and open approvals | only from approvals this session has open (no native event) |
+| Approval `waiting` | from Notification and open approvals | only from approvals this session has open (no native event), but for a question it doesn't wait for |
 | A message written during a turn (sent with `deliver: "queue"`, or typed in the terminal) | queued: during a tool, a message **in the running turn** (answered in the same reply); during text, **a turn of its own** once the turn ends (for a sent one the status stays `working` across that end; those queued together may come back as one entry, shown as one message each) | steered **into the running turn** (answered in the same reply) |
-| What makes a message wait while the agent works (reason `question`: an Enter would answer it) | `AskUserQuestion`/`ExitPlanMode` (hooks and screen) | `request_user_input`, "Implement this plan?", the rate-limit model switch, the permissions and network-access requests, sending input to a terminal (screen only, 0.173's UI strings) |
-| An approval waits, its card pending | at most 24 h, also over a restart of the runtime | 300 s |
+| What makes a message wait while the agent works (reason `question`: an Enter would answer it) | `AskUserQuestion`/`ExitPlanMode` (hooks and screen) | `request_user_input` (hooks and screen), "Implement this plan?" (rollout and screen), a question it doesn't wait for while it is open in the terminal, the rate-limit model switch, the permissions and network-access requests, sending input to a terminal (screen only, by the UI strings of its program) |
+| An approval waits, its card pending | at most 24 h, also over a restart of the runtime | a permission 300 s; a question or a plan as long as Codex waits; a question it doesn't wait for stays for 24 h; both also over a restart |
 
 A message written during a turn shows as the user's, `origin: "remote"` with
 the submit's `requestId` (`"local"` when typed in the terminal), where

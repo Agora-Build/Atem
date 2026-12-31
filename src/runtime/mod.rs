@@ -44,6 +44,8 @@ pub mod worker;
 pub mod worker_approvals;
 pub mod worker_chat;
 pub mod worker_aside;
+pub mod worker_codex_asks;
+pub mod worker_codex_async;
 pub mod worker_command;
 pub mod worker_creds;
 pub mod worker_protocol;

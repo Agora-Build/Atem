@@ -66,7 +66,9 @@ use super::delegated::sync::Clocks;
 use super::session_group::{Groups, LocalGroups, SessionRepos};
 use super::session_model;
 use super::worker_approvals::Event as ApprovalEvent;
-use super::worker_protocol::{Activity as WorkerActivity, ApplyOutcome, HeldRule, RuleGrant};
+use super::worker_protocol::{
+    Activity as WorkerActivity, ApplyOutcome, HeldRule, InTheWay, RuleGrant,
+};
 use crate::app::App;
 use crate::chat::adapter::{ApprovalCard, ApprovalCardState};
 use crate::chat::approvals::shown_answers;
@@ -4636,10 +4638,38 @@ impl HostBridge {
                                 None => Vec::new(),
                             }
                         }
+                        // Not typed, or not to its end: its new card follows.
+                        ApplyOutcome::Busy(why) => {
+                            self.card_state(&id, ApprovalCardState::Closed, cx);
+                            let receipt = self.approvals.get(&id).and_then(|a| a.receipt.clone());
+                            let refused = DispatchReport::Refused {
+                                detail: why.detail().into(),
+                            };
+                            receipt
+                                .map(|rid| self.host.dispatch_report(&rid, refused))
+                                .unwrap_or_default()
+                        }
                     };
                     self.exec(effects, cx);
                     self.approvals.remove(&id);
                 }
+                ApprovalEvent::Busy { request_id, busy } => {
+                    if let Some(id) = self.approval_of(sid, &request_id) {
+                        (self.host).approval_busy(&id, busy.map(InTheWay::detail));
+                    }
+                }
+                ApprovalEvent::Answers {
+                    request_id,
+                    answers,
+                } => {
+                    let id = self.approval_of(sid, &request_id);
+                    let open = id.and_then(|id| self.approvals.get_mut(&id));
+                    if let Some(card) = open.and_then(|open| open.card.as_mut()) {
+                        card.answers = Some(answers);
+                    }
+                }
+                // The broker's chat knows of it.
+                ApprovalEvent::Typed { .. } => {}
                 ApprovalEvent::RuleNotKept { request_id } => {
                     let Some(id) = self.approval_of(sid, &request_id) else {
                         continue;
@@ -4923,7 +4953,9 @@ impl HostBridge {
     fn approval_opened(&mut self, request: ApprovalRequest, cx: &mut Cx) {
         let sid = request.session_id.clone();
         let codex = session_of(cx, &sid).is_some_and(|s| s.provider == Provider::Codex.as_str());
-        let timeout = if codex {
+        // Codex's questions wait on, as Claude's do.
+        let asks = request.questions.is_some() || request.plan.is_some();
+        let timeout = if codex && !asks {
             crate::chat::approvals::CODEX_TIMEOUT
         } else {
             crate::chat::approvals::CLAUDE_TIMEOUT
@@ -5016,7 +5048,10 @@ impl HostBridge {
             return;
         }
         card.state = state;
-        if state != ApprovalCardState::Answered {
+        if !matches!(
+            state,
+            ApprovalCardState::Answered | ApprovalCardState::AnsweredTerminal
+        ) {
             card.answers = None;
         }
         let Some(sid) = self.approvals.get(approval_id).map(|a| a.sid.clone()) else {

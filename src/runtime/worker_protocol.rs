@@ -10,6 +10,7 @@
 
 use crate::chat::adapter::{AgentEvent, LogItem};
 use crate::runtime::protocol::LaunchEnv;
+use crate::session_protocol::host::{DETAIL_ANSWER_STUCK, DETAIL_ANSWERED_THERE};
 use crate::session_protocol::wire::{
     AlwaysRule, ApprovalCloseReason, ApprovalDecision, MAX_APPROVAL_MESSAGE_BYTES,
 };
@@ -906,6 +907,25 @@ pub enum WorkerMsg {
         request_id: String,
         outcome: ApplyOutcome,
     },
+    /// Something is in the way of an answer to this question, or no longer is: an
+    /// app's is refused meanwhile (Codex, whose questions the worker answers by
+    /// typing).
+    ApprovalBusy {
+        request_id: String,
+        busy: Option<InTheWay>,
+    },
+    /// What the terminal answered to a question, before its `approval_closed`.
+    ApprovalAnswers {
+        request_id: String,
+        answers: Vec<QuestionAnswer>,
+    },
+    /// The person's words of an answer went into the agent's input as a message:
+    /// the chat's entry of it is theirs.
+    ApprovalTyped {
+        request_id: String,
+        text: String,
+        at_ms: i64,
+    },
     /// The worker answered a request allow itself: it matched the Atem
     /// session rule `rule_id` (r7.2). `tool`/`summary` redacted as on a
     /// card; no approval was opened.
@@ -954,6 +974,31 @@ pub enum ApplyOutcome {
     /// Never handed over: unknown or closed request, a rule that wasn't
     /// offered, or the file couldn't be written (nothing reached the agent).
     NotDelivered,
+    /// Something is in the way: not typed, or not to its end. The question gets
+    /// a new card.
+    Busy(InTheWay),
+}
+
+/// What is in the way of an answer that the worker would type.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum InTheWay {
+    /// Somebody at the terminal is answering, or the screen isn't clearly the
+    /// question.
+    Somebody,
+    /// An app's answer was typed in part: Codex didn't take its last key, or what
+    /// it left still stands there.
+    Stuck,
+}
+
+impl InTheWay {
+    /// What the app hears.
+    pub fn detail(self) -> &'static str {
+        match self {
+            InTheWay::Somebody => DETAIL_ANSWERED_THERE,
+            InTheWay::Stuck => DETAIL_ANSWER_STUCK,
+        }
+    }
 }
 
 impl WorkerMsg {
@@ -1488,6 +1533,22 @@ mod tests {
             WorkerMsg::ApprovalApplied {
                 request_id: "a1".into(),
                 outcome: ApplyOutcome::Unknown,
+            },
+            WorkerMsg::ApprovalBusy {
+                request_id: "a1".into(),
+                busy: Some(InTheWay::Stuck),
+            },
+            WorkerMsg::ApprovalAnswers {
+                request_id: "a1".into(),
+                answers: vec![QuestionAnswer {
+                    options: vec![1],
+                    text: None,
+                }],
+            },
+            WorkerMsg::ApprovalTyped {
+                request_id: "a1".into(),
+                text: "Name it water.txt".into(),
+                at_ms: 1_760_500_000_000,
             },
         ];
         for message in messages {

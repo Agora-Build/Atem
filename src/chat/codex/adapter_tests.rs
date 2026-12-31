@@ -6,6 +6,7 @@ use super::*;
 use crate::chat::adapter::{Outcome, Part};
 use crate::chat::hook_events::MAX_EVENT;
 use crate::chat::session::{ChatSession, Origin, Out, State};
+use serde_json::json;
 use std::fs;
 use std::process::{Command, Stdio};
 use std::time::{Duration, SystemTime};
@@ -483,6 +484,62 @@ fn resume_reads_the_conversation_as_history_then_goes_on_live() {
     f.fire(&a, "33-SessionEnd.json");
     assert!(tick(&mut a, &mut chat).outs.is_empty());
     assert_eq!(chat.status().state, State::Ready);
+}
+
+/// The answer to a question Codex doesn't wait for: Codex's text of it names the
+/// question, the chat shows it as an answer, the same from the hook and from the
+/// record. What a resumed conversation asked is not asked again.
+#[test]
+fn an_answer_in_codexs_form_is_shown_as_one() {
+    const REPLY: &str = "<send_user_message_question_reply>\n[{\"answer\": \"Tea\", \"question\": \"Which?\", \"questionItemId\": \"q\"}]\n</send_user_message_question_reply>";
+    let f = fx();
+    let line = |n: u64, item: Value| {
+        let payload = json!({"type": "item_completed", "turn_id": "<turn-6>", "item": item});
+        format!(
+            "{}\n",
+            json!({"timestamp": "2026-12-31T00:00:00.000Z", "ordinal": n, "type": "event_msg", "payload": payload})
+        )
+    };
+    let asks = json!({"type": "AgentMessage", "id": "call-1", "delivery": "async",
+        "content": [{"type": "Text", "text": "Which?\n- Tea\n- Coffee"}],
+        "questions": [{"title": "Which?", "options": ["Tea", "Coffee"]}]});
+    let said = json!({"type": "UserMessage", "id": "said-1", "content": [{"type": "text", "text": REPLY}]});
+    let append = |lines: String| {
+        use std::io::Write as _;
+        let mut file = fs::OpenOptions::new().append(true).open(&f.a).unwrap();
+        file.write_all(lines.as_bytes()).unwrap();
+    };
+    let is_question = |sign: &Sign| matches!(sign, Sign::Later { .. });
+    let is_reply = |sign: &Sign| matches!(sign, Sign::Prompt { text } if text == REPLY);
+
+    let mut a = f.adapter();
+    let mut chat = ChatSession::new(GEN.into(), 0);
+    rollout_upto(&f.a, A, 77);
+    append(line(78, asks.clone()));
+    f.fire(&a, "29-SessionStart-resume.json");
+    let t = tick(&mut a, &mut chat);
+    assert!(!t.log.is_empty() && !a.take_signs().iter().any(is_question));
+
+    let mut hook: Value = serde_json::from_str(&f.hook("30-UserPromptSubmit.json")).unwrap();
+    hook["prompt"] = json!(REPLY);
+    f.fire_body(&a, &hook.to_string(), "30-UserPromptSubmit.json");
+    let mut later = asks;
+    later["id"] = json!("call-2");
+    append(line(79, later) + &line(80, said));
+    let t = tick(&mut a, &mut chat);
+    let shown = "> Which?\n\nTea";
+    let prompt =
+        |e: &AgentEvent| matches!(e, AgentEvent::PromptSubmitted { text, .. } if text == shown);
+    assert!(t.events.iter().any(prompt), "{:?}", t.events);
+    let user = |i: &LogItem| matches!(i, LogItem::UserMessage { text, .. } if text == shown);
+    assert!(t.log.iter().any(user), "{:?}", t.log);
+    let signs = a.take_signs();
+    assert_eq!(signs.iter().filter(|s| is_reply(s)).count(), 2, "{signs:?}");
+    assert_eq!(
+        signs.iter().filter(|s| is_question(s)).count(),
+        1,
+        "{signs:?}"
+    );
 }
 
 #[test]
@@ -1275,10 +1332,10 @@ fn approvals_open_across_a_re_pin_keep_waiting() {
     a.set_open_approvals(1);
     assert!(tick(&mut a, &mut chat).events.is_empty());
     assert_eq!(chat.status().state, State::Waiting);
-    // the last one: working again
+    // the last one: no turn ran in this conversation yet
     a.set_open_approvals(0);
     assert_eq!(tick(&mut a, &mut chat).events, [AgentEvent::ToolFinished]);
-    assert_eq!(chat.status().state, State::Working);
+    assert_eq!(chat.status().state, State::Ready);
 }
 
 /// npm's `codex` as Codex's hooks see it: this process is the wrapper

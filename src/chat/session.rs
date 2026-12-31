@@ -1539,6 +1539,8 @@ impl ChatSession {
             AgentEvent::WaitingForPermission { outlasts_turn, .. } => {
                 if self.live() {
                     self.wait_held |= outlasts_turn;
+                    // One that comes when the turn is over (Codex's plan).
+                    self.held_past_turn |= outlasts_turn && self.status.state == State::Ready;
                     self.set_status(State::Waiting, Some(WAITING_DETAIL), now_ms, &mut out);
                 }
             }

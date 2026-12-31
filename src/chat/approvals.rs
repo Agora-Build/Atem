@@ -202,7 +202,7 @@ pub const PLAN: &str = "ExitPlanMode";
 /// questions with the same text (Claude's answers are keyed by it) or options
 /// with the same label (an answer names it alone), an empty text that may not
 /// be, another type. An option's other fields are left out.
-fn asked(tool: &str, input: &Value) -> Option<(Option<Vec<Question>>, Option<String>)> {
+pub fn asked(tool: &str, input: &Value) -> Option<(Option<Vec<Question>>, Option<String>)> {
     // Never an empty text: what is left of it would be nothing to choose.
     let filled = |t: String| (!t.is_empty()).then_some(t);
     if tool == PLAN {

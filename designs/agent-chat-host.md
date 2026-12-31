@@ -638,7 +638,9 @@ the session host at every change (`SessionHost::set_wait_reason`). What is never
 kept is refused `busy` for some of them, each with its text
 (`WaitReason::refusal`): a command during a `task`, an `approval`, a `question`
 and a `menu`; a prompt without `deliver` and a `model` switch only while a menu
-is open or a question shows with the agent ready (`WaitReason::ReadyQuestion`).
+is open or a question shows with the agent ready (`WaitReason::ReadyQuestion`); an
+answer to a question Codex doesn't wait for as a command, but not during a `task`,
+and while `typing` too (`WaitReason::refuses_an_answer`).
 Host work and other agents' messages wait for them too, and while any chat
 message waits. Only a rollback task goes before the messages.
 
@@ -650,16 +652,19 @@ message waits. Only a rollback task goes before the messages.
   control (`rollback_next`).
 - `question` is what an Enter would answer: Claude's
   `AskUserQuestion`/`ExitPlanMode` from its PreToolUse to its end, while its card
-  waits, or its selector on the screen (`chat::claude::question_on_screen`); Codex 0.173's
-  `request_user_input` view, its permissions and network-access requests and its
-  prompt to send input to a terminal (`chat::codex::question_on_screen`), which
-  show only during a turn and count only then; and its "Implement this plan?" and
-  rate-limit prompts, which show after a turn has ended, while Codex reads
-  `ready`, and always count (`chat::codex::ready_question_on_screen`, each
-  pattern needing all of its strings: "Yes, implement this plan" and "stay in
-  Plan mode"; "Approaching rate limits", "Switch to another model now" and "Keep
-  current model"). Codex's strings are from its binary, not a captured screen;
-  its hooks and rollout don't record these prompts.
+  waits, or its selector on the screen (`chat::claude::question_on_screen`);
+  Codex's `request_user_input`, from its hook to its end ("Codex's questions
+  and plans" below) and by its view on the screen; Codex 0.173's permissions and
+  network-access requests and its prompt to send input to a terminal
+  (`chat::codex::question_on_screen`), which show only during a turn and count only
+  then; and what shows while Codex reads `ready`, and always counts
+  (`chat::codex::ready_question_on_screen`): its "Implement this plan?" and
+  rate-limit prompts, each pattern needing all of its strings ("Yes, implement this
+  plan" and "stay in Plan mode"; "Approaching rate limits", "Switch to another model
+  now" and "Keep current model"), and a question it doesn't wait for, opened in the
+  terminal. The strings of the rate limits, permissions, network access and input to
+  a terminal are from Codex's binary, not a captured screen, and its hooks and
+  rollout don't record these prompts.
 - `agent` also while a command, a `model` switch or a menu's Escape is on its way
   to the terminal.
 
@@ -1395,3 +1400,94 @@ and a failure is a session notice (Codex starts anyway).
   prompt with the same text typed just before is a local turn. A
   whole-second time counts up to the end of its second. This applies to
   Claude as well.
+
+### Codex's questions and plans
+
+The wire is [session-v1 §6a](protocol/atem-session-v1.md), "Codex's question", "A
+question Codex doesn't wait for" and "Codex's plan". No hook of Codex's answers them,
+so the session's worker types the answer.
+
+- **Codex may ask.** With the hooks on, a launch adds
+  `-c features.default_mode_request_user_input=true`, since Codex refuses its own
+  `request_user_input` outside Plan mode without it, and
+  `-c suppress_unstable_features_warning=true`, since Codex warns of such a feature
+  at every start (it then warns of none in that session). They come before the
+  person's own arguments, which win. They win over the same settings in the
+  person's `config.toml`, which isn't touched.
+- **What is asked and answered** comes from the hooks: `PreToolUse` has the call and
+  its questions, `PostToolUse` what Codex got. The card opens with the question on
+  the screen and ends with what Codex got, whoever answered; or with the turn, the
+  process, or the input box back on the screen for 2 s. The hooks are read again
+  before each key, so the answer to a question Codex doesn't wait for never goes
+  into one that has just come. Codex asks one at a time: a new call takes the place
+  of one that never came on the screen, and a new plan that of the one before.
+- **The screen** (`chat::codex::questions::look`) shows which question of the call
+  stands there, which option is marked and what the notes hold. It is compared
+  without spaces and line breaks, so it reads the same in a narrow terminal, and of
+  emoji beside each other by the first one: Codex draws a joined emoji as one
+  character, the terminal's model as several. A view that isn't clearly the question
+  counts as somebody answering, also one that may be either of two, because a
+  question's own text looks like the heading of another.
+- **Typing** (`worker_codex_asks`) is one key at a time, each only when the screen
+  shows what the key before had to do, at most 2 s later: the digit of an option;
+  for own words Up (to "None of the above"), the paste, then Enter, with the words
+  read back from the notes first. Any key of the person's stops it, not the mouse
+  or the window's focus. A paste over 1000 characters shows as "[Pasted Content …
+  chars]", which counts too. The notes show their last six rows: the end of the
+  words counts when it is long enough, or begins with a line of theirs.
+- **A key that did nothing** may be taken later. No other answer is typed behind it:
+  the question takes none until something else stands there, and that is the question
+  as Codex first shows it, or the person's own doing. Only an Escape (Don't Answer)
+  goes in before that, once Codex took the key and no notes stand there: it ends the
+  turn whatever is left. When Codex really ignored the key, the question is answered
+  in the terminal, or ended with Stop. Words that don't read back are taken
+  out again if the person pressed no key: with Tab, only while the view says that it
+  clears the notes, then Down to the first option. Not with Escape, which ends the
+  turn when the notes are gone.
+- **It waits.** Outside Plan mode Codex gives its question up after 2 minutes: the
+  heading counts the last minute down ("auto-resolves in 57s"), and `PostToolUse`
+  then has no answers (`{"answers":{}}`), which closes the card as `timed_out`. Any
+  key stops the countdown, and F12 does nothing else, among the options or in the
+  notes. So the worker presses it once when the card opens and the person's last key
+  is 500 ms old (a long paste comes in several writes), also when the runtime is
+  away. Not in Plan mode, which has no countdown (`collaboration_mode_kind` of the
+  rollout's `task_started`), nor for a question that no card can show. When the host
+  can't offer the card and gives it back, the key was pressed already: that question
+  too waits at the terminal without an end. Somebody can bind F12 in Codex's own
+  keymap; then the key does that, once for each question.
+- **Prompts** wait from the hook on, at most 5 s for a question that never comes
+  (a call Codex refuses has no `PostToolUse`), and while its view is on the screen.
+- **The plan** is the rollout's item `Plan`; its menu
+  (`chat::codex::plan::menu`) comes about 50 ms after the turn's end. The card opens
+  once it has stood there for 200 ms, so the apps have the `complete` by then. A yes
+  is `1`, a no Escape. What was answered shows the next prompt ("Implement the
+  plan." is a yes, a new conversation too), or the input box alone for 2 s (a no).
+  The words of a no are pasted when the box is back and empty; with a text of the
+  person's in it, the answer is refused before (`busy`). Codex shows no menu when a
+  message of its own queue goes next: then no card comes, and prompts wait 5 s.
+- **A question Codex doesn't wait for** (`chat::codex::async_questions`,
+  `worker_codex_async`) is in the rollout too: an `AgentMessage` with `delivery:
+  "async"` and its `questions`. Its cards open at once, and hold nothing. An answer
+  is the message Codex's own terminal and desktop program send,
+
+  ```
+  <send_user_message_question_reply>
+  [{"answer": "Coffee", "question": "Which drink …?", "questionItemId": "[\"request_user_input_async\",\"<item>\",0]"}]
+  </send_user_message_question_reply>
+  ```
+
+  pasted when the input box stands there empty, no `!` command is being typed into
+  it, and no key was pressed in the terminal for 500 ms, at most 2 s later. Its texts are JSON with `<` escaped, so
+  none of them ends the tag, and in the question's also `$` and `@`, as Codex
+  does. The adapter gives such a message to the chat as question and answer,
+  whoever sent it; in the prompt hook or the rollout it says too that a question
+  was answered in the terminal.
+- **That question open in the terminal** (Shift+Left there) has the place of the
+  input box and takes a paste as its answer. The line that names its keys ("skip",
+  "main prompt", "prev question") tells it, or the heading "Queued follow-up inputs"
+  without an input box below. Then every prompt is held, and an answer.
+
+The words and keys of the view and the menu, and the message with an answer, are from
+captures of Codex 0.180.0. Only from its source: the paging of a long question, Tab
+and Down after words that don't read back, how it draws a joined emoji, and the look
+of a question that is open in the terminal.

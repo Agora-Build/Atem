@@ -43,6 +43,9 @@ use crate::chat::approvals::{CODEX_TIMEOUT, ENV, shell_quote};
 use crate::config::write_keeping;
 
 pub mod adapter;
+pub mod async_questions;
+pub mod plan;
+pub mod questions;
 pub mod rollout;
 
 /// How our entries' commands start (their mark).
@@ -100,28 +103,26 @@ pub fn dialog_on_screen(text: &str) -> bool {
     DIALOG_ON_SCREEN.iter().any(|line| text.contains(line))
 }
 
-/// What Codex 0.173 draws when it asks the user something an Enter would
-/// answer (its UI strings, read from the binary; Atem's reading, not a
-/// captured screen), shown during a turn: `request_user_input`'s question
-/// view ("None of the above", "Optionally, add details in notes (tab)"),
-/// the permissions request ("Would you like to grant these permissions?"),
-/// the network-access request ("Do you want to approve network access
-/// to") and the prompt to send input to a terminal ("Would you like to
-/// send input to terminal"). Codex 0.163 has the approval dialogs only.
-/// Its hooks and rollout as captured record none of these, so the screen
-/// is the only sign.
-const QUESTION_ON_SCREEN: [&[&str]; 4] = [
+/// What Codex draws when it asks the user something an Enter would answer, shown
+/// during a turn: `request_user_input`'s question view (`questions::on_screen`
+/// knows 0.180's) and the question after it when some have no answer ("Submit
+/// with unanswered questions?", from its source); and as 0.173's UI strings, read
+/// from the binary, not a captured screen, say: the permissions request, the
+/// network-access request and the prompt to send input to a terminal. Its hooks
+/// and rollout as captured record none of those three, so the screen is the only
+/// sign.
+const QUESTION_ON_SCREEN: [&[&str]; 5] = [
     &["None of the above", "add details in notes"],
+    &["Submit with unanswered questions?", "1. Proceed"],
     &["Would you like to grant these permissions?"],
     &["Do you want to approve network access to"],
     &["Would you like to send input to terminal"],
 ];
 
-/// The prompts Codex 0.173 shows after its turn ended, while it reads
-/// ready (from the binary, as above): "Implement this plan?" ("Yes,
-/// implement this plan", "No, stay in Plan mode") and the rate-limit
-/// prompt ("Approaching rate limits": "Switch to another model now" /
-/// "Keep current model").
+/// The prompts Codex shows after its turn ended, while it reads ready:
+/// "Implement this plan?" (`plan` knows the whole menu; its words alone hold
+/// prompts, whatever else changes) and 0.173's rate-limit prompt, from the
+/// binary, as above.
 const READY_QUESTION_ON_SCREEN: [&[&str]; 2] = [
     &["Yes, implement this plan", "stay in Plan mode"],
     &[
@@ -142,15 +143,15 @@ fn shows(patterns: &[&[&str]], text: &str) -> bool {
 /// implement its plan, or switch models): a mid-turn message's Enter would pick
 /// an answer, so it is held. It only ever adds a hold.
 pub fn question_on_screen(text: &str) -> bool {
-    shows(&QUESTION_ON_SCREEN, text) || ready_question_on_screen(text)
+    questions::on_screen(text) || shows(&QUESTION_ON_SCREEN, text) || ready_question_on_screen(text)
 }
 
 /// The screen shows a prompt Codex asks while it reads ready (its plan or
-/// rate-limit prompt): any chat prompt's or `model` switch's Enter would
-/// pick an answer (on the plan prompt, start coding), so every one is held,
-/// as during an approval dialog.
+/// rate-limit prompt, or a question it doesn't wait for, opened by the person):
+/// any chat prompt's or `model` switch's Enter would pick an answer (on the plan
+/// prompt, start coding), so every one is held, as during an approval dialog.
 pub fn ready_question_on_screen(text: &str) -> bool {
-    shows(&READY_QUESTION_ON_SCREEN, text)
+    shows(&READY_QUESTION_ON_SCREEN, text) || async_questions::open_on_screen(text)
 }
 
 /// The keys Codex names under a menu, each a part of its own of the footer

@@ -9,9 +9,11 @@
 //!   working: also a compaction's, which has no prompt);
 //! - `event_msg item_completed{turn_id, item}`: `UserMessage` →
 //!   `LogItem::UserMessage`, `AgentMessage` (either phase, empty text
-//!   skipped) → a text part, `CommandExecution` → a tool part, or, from the
-//!   source `user_shell`, a person's `!` command and what it printed; every
-//!   other item (`Reasoning`, `ContextCompaction`, …) is skipped;
+//!   skipped) → a text part, and a `Sign::Later` when it asks something with
+//!   choices (`take_signs`), `CommandExecution` → a tool part, or, from the
+//!   source `user_shell`, a person's `!` command and what it printed, `Plan` →
+//!   a `Sign::Plan`; every other item (`Reasoning`, `ContextCompaction`, …) is
+//!   skipped;
 //! - `event_msg task_complete{turn_id}` → `TurnEnded` done, `turn_aborted`
 //!   → `TurnEnded` interrupted.
 //!
@@ -32,6 +34,8 @@ use serde_json::Value;
 
 use crate::chat::adapter::{LogItem, Outcome, Part};
 use crate::chat::claude::transcript::{parse_rfc3339_ms, summarize_tool};
+use crate::chat::codex::async_questions::{self, AsyncQuestion};
+use crate::chat::codex::questions::Sign;
 use crate::chat::shell;
 
 const SEEN_CAP: usize = 10_000;
@@ -59,6 +63,8 @@ pub struct RolloutReader {
     skipping: bool,
     max_read: u64,
     max_line: usize,
+    /// What the records read since `take_signs` say of Codex's questions.
+    signs: Vec<Sign>,
 }
 
 impl RolloutReader {
@@ -75,7 +81,13 @@ impl RolloutReader {
             skipping: false,
             max_read: MAX_READ,
             max_line: MAX_LINE,
+            signs: Vec::new(),
         }
+    }
+
+    /// The questions, plans and prompts read since the last call.
+    pub fn take_signs(&mut self) -> Vec<Sign> {
+        std::mem::take(&mut self.signs)
     }
 
     pub fn path(&self) -> &Path {
@@ -259,6 +271,10 @@ impl RolloutReader {
                     self.nested.insert(turn_id.to_string());
                     return;
                 }
+                let mode = payload.get("collaboration_mode_kind");
+                self.signs.push(Sign::Turn {
+                    plan_mode: mode.and_then(Value::as_str) == Some("plan"),
+                });
                 self.active = Some(turn_id.to_string());
                 out.push(LogItem::TurnStarted {
                     turn_id: turn_id.to_string(),
@@ -300,7 +316,10 @@ impl RolloutReader {
             return;
         };
         let item = item.unwrap();
-        if !matches!(kind, "UserMessage" | "AgentMessage" | "CommandExecution") {
+        if !matches!(
+            kind,
+            "UserMessage" | "AgentMessage" | "CommandExecution" | "Plan"
+        ) {
             return;
         }
         let Some(id) = item.get("id").and_then(Value::as_str) else {
@@ -321,14 +340,31 @@ impl RolloutReader {
                 if texts.is_empty() {
                     return; // e.g. an image only: nothing to show as text
                 }
+                let text = texts.join("\n");
+                self.signs.push(Sign::Prompt { text: text.clone() });
                 out.push(LogItem::UserMessage {
                     id: id.to_string(),
                     turn_id,
-                    text: texts.join("\n"),
+                    text: async_questions::shown(text),
                     created_at_ms: ts,
                 });
             }
+            // Its card shows it, once Codex asks what to do with it.
+            "Plan" => {
+                let text = item.get("text").and_then(Value::as_str).unwrap_or_default();
+                self.signs.push(Sign::Plan {
+                    id: id.to_string(),
+                    turn: turn_id,
+                    text: text.to_string(),
+                    at_ms: ts,
+                });
+            }
             "AgentMessage" => {
+                let questions = AsyncQuestion::read(item);
+                if !questions.is_empty() {
+                    let at_ms = ts;
+                    self.signs.push(Sign::Later { questions, at_ms });
+                }
                 let texts: Vec<&str> = texts(item).into_iter().filter(|t| !t.is_empty()).collect();
                 let multi = texts.len() > 1;
                 for (i, text) in texts.into_iter().enumerate() {
