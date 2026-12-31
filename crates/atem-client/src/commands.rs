@@ -41,7 +41,6 @@ use crate::identity::{
 use crate::keys::{Alg, PublicKey, normalize_signature};
 use crate::membership::entry::id_ok;
 use crate::membership::{MemberStatus, Membership, Role};
-use crate::session::framing::is_blank;
 use crate::session::r9::{SessionError, code};
 use crate::session::wire::{is_session_id, is_uuid_v4};
 
@@ -286,12 +285,12 @@ pub const CHAT_NO_FILES: &str = "a ! command takes no files";
 /// `deliver` beside it.
 pub const CHAT_NEVER_WAITS: &str = "a ! command never waits";
 
-/// Whether a prompt's text is a `!` command: its first character that isn't
-/// blank ([`is_blank`]) is `!`. It may still break [`check_chat_text`]: an agent
-/// takes ` !ls` for an ordinary message and may run it by itself, so such a text
-/// is refused and never passed on.
+/// Whether a prompt's text is a `!` command: the first character that a person
+/// sees of it (not [`is_blank_like`]) is `!`. It may still break
+/// [`check_chat_text`]: an agent takes ` !ls` for an ordinary message and may
+/// run it by itself, so such a text is refused and never passed on.
 pub fn is_chat_command(text: &str) -> bool {
-    text.trim_start_matches(is_blank).starts_with('!')
+    text.trim_start_matches(is_blank_like).starts_with('!')
 }
 
 /// The rule of a `!` command's text, the whole prompt: a command's
@@ -618,19 +617,26 @@ pub fn verify_chat_command(
     submit: &ChatSubmit<'_>,
 ) -> Result<Command, Refusal> {
     let command = verify_command(list, principal, host_id, channel_id, signed)?;
-    let CommandKind::Chat(chat) = &command.kind else {
-        return Err(Refusal::SignatureDoesntFit);
-    };
-    let said = ChatSubmit {
-        request_id: &command.run_id,
-        session_id: &chat.session_id,
-        process_gen: &chat.process_gen,
-        text: &chat.text,
-    };
-    if said != *submit {
+    if !command.says(submit) {
         return Err(Refusal::SignatureDoesntFit);
     }
     Ok(command)
+}
+
+impl Command {
+    /// Whether it is of kind `chat` and says what `submit` does.
+    pub(crate) fn says(&self, submit: &ChatSubmit<'_>) -> bool {
+        let CommandKind::Chat(chat) = &self.kind else {
+            return false;
+        };
+        let said = ChatSubmit {
+            request_id: &self.run_id,
+            session_id: &chat.session_id,
+            process_gen: &chat.process_gen,
+            text: &chat.text,
+        };
+        said == *submit
+    }
 }
 
 // -------------------------------------------------------------- the app

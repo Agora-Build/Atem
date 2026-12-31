@@ -2407,7 +2407,7 @@ fn submit_vectors_meet_the_host_as_they_say() {
             }
         }
     }
-    assert_eq!(seen, 39);
+    assert_eq!(seen, 40);
 }
 
 /// A chat message starts at once beside the executing prompt (never queued

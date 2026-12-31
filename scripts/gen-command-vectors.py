@@ -297,6 +297,13 @@ def check_text(text):
         raise invalid("text has a space after the \\ at a line's end")
 
 
+def is_chat_command(text):
+    """Whether a prompt is a `!` command: the first character of it that shows
+    is `!`. White space shows nothing either."""
+    blank = lambda c: c in "\t\n\v\f\r\x85" or unicodedata.category(c) == "Zs" or shows_nothing(c)
+    return next((c for c in text if not blank(c)), "") == "!"
+
+
 def check_chat_text(text):
     """A `!` command of the chat: a command's text first."""
     check_text(text)
@@ -557,7 +564,8 @@ NOTE = (
     "makes each on the list, and the host accepts each with its signature over the channel of its signer. "
     "parse_refused: refused by the reader, with why. texts: a command's text and the problem that keeps "
     "it from being run (empty, too_long, control_character, hidden_character, other_space or "
-    "blank_after_backslash), or null. "
+    "blank_after_backslash), or null. chat_texts: a prompt's text, and whether it is a ! command of the "
+    "chat: the first character of it that shows is !. "
     "requests_refused: what a builder refuses before the "
     "person is asked. verify_refused: what the host refuses, of the statement that came over the channel "
     "channel_id of principal to host_id. chat_submits: the same check for a ! command of the chat, which "
@@ -832,6 +840,48 @@ def build(directory):
             }.get(refused.detail, "other_space")
         assert got == problem, (name, got)
         texts.append({"name": name, "text": text, "problem": problem})
+
+    chat_texts = []
+    for expected, group in {
+        True: {
+            "a_command": "!ls",
+            "the_sign_alone": "!",
+            "two_signs": "!!",
+            "a_space_first": " !ls",
+            "a_line_feed_and_a_tab_first": "\n\t!ls",
+            "a_no_break_space_and_a_zero_width_one_first": "\u00a0\u200b !ls",
+            "a_line_separator_first": "\u2028!ls",
+            "a_byte_order_mark_first": "\ufeff!ls",
+            "a_direction_mark_first": "\u200e!ls",
+            "a_tag_first": "\U000e0001!ls",
+            "a_braille_blank_first": "\u2800!ls",
+            "a_hangul_filler_first": "\u3164!ls",
+            "a_halfwidth_hangul_filler_first": "\uffa0!ls",
+            "a_hangul_choseong_filler_first": "\u115f!ls",
+            "a_hangul_jungseong_filler_first": "\u1160!ls",
+            "a_grapheme_joiner_first": "\u034f!ls",
+            "a_khmer_inherent_vowel_first": "\u17b4!ls",
+            "a_mongolian_selector_first": "\u180b!ls",
+            "an_emoji_selector_first": "\ufe0f!ls",
+            "an_ideograph_selector_first": "\U000e0100!ls",
+            "several_of_them_first": " \u2800\ufe0f\n\u3164!ls",
+        },
+        False: {
+            "nothing": "",
+            "blanks_alone": " \u2800\n",
+            "a_word": "ls",
+            "the_sign_later": "ls !",
+            "a_blank_then_a_word": "\u2800ls!",
+            "a_command_of_the_agents": "/config",
+            "a_backslash_first": "\\!ls",
+            "a_control_character_first": "\x1b!ls",
+            "a_fullwidth_sign": "\uff01ls",
+            "an_inverted_sign": "\u00a1ls",
+        },
+    }.items():
+        for name, text in group.items():
+            assert is_chat_command(text) == expected, name
+            chat_texts.append({"name": name, "text": text, "chat": expected})
 
     ages = []
     late, ahead = "confirmed too long ago", "its time doesn't fit"
@@ -1142,6 +1192,7 @@ def build(directory):
         "statements": statements,
         "parse_refused": parse_refused,
         "texts": texts,
+        "chat_texts": chat_texts,
         "requests_refused": requests_refused,
         "verify_refused": verify_refused,
         "chat_submits": chat_submits,

@@ -661,21 +661,41 @@ or with `on` false, show no place for commands.
 **A `!` command in the chat**, which the agent runs and reads (session-v1 R9.19
 "`!` in the chat"), goes the same way with two calls of its own:
 
-1. When the person sends a text whose first character that isn't blank is `!`,
-   and only while the agent is ready, ask for `chat_command_request(log,
-   session_id, text, now)` with the whole text. The core leaves out the blanks
-   around it.
+1. `is_chat_command(text)` says, while the person types and when they send,
+   whether the text is one: show the look of a command by this rule and by no
+   other. For such a text, and only while the agent is ready, ask for
+   `chat_command_request(log, session_id, text, now)` with the whole text. The
+   core leaves out the blanks around it.
 2. Show `request.statement()` and sign it, as in steps 3 and 4 above.
 3. `submit_chat_command(command, now)`. It takes the session, the prompt and the
    `request_id`, which is the statement's `run_id`, from what was signed, and
    sends the prompt under the held lease or with `acquire`. The answers are a
    prompt's receipts.
 
-`submit_prompt` sends no such text from a device, so none goes out unsigned by
-mistake. Nor does it from a service or a browser grant, unless its scope has all of
-`prompt`, `interrupt`, `stop`, `launch` and `approval`; with them it is the call
-to use, since nobody is there to ask. chat-v1's own `submit`, which an app builds
-itself, can't carry the statement: send every `!` command as above.
+An app that builds the `submit` itself, to take over the lease say, sends it with
+`send_json`: the payload is `{text, command: {statement, signature}}`, both in
+standard base64 from `request.finish`, and the `request_id`, the session, its
+process and the text are the statement's. Beside it goes what goes beside any
+prompt: `acquire`, `takeover` with `expected_controller`, or the binding's
+`lease_epoch`.
+
+No call sends a device's `!` command unsigned: `submit_prompt`, `send_json` and
+the core's `submit` alike refuse one (`Request`) with the host's words, before
+anything is sealed:
+
+- without a `command`: `a ! command needs its confirmation`. chat-v1's own
+  `submit`, which has no place for one, is always refused so: send every `!`
+  command as above;
+- with a `command` that isn't of this connection, or says another `request_id`,
+  session, process or text: `the signature doesn't fit`;
+- with a `command` beside a text that is no `!` command, or with one that breaks
+  a rule of R9.19, `files` or `deliver`: that rule's words.
+
+A service or a browser grant sends a `!` command as any other prompt, in either
+form, since nobody is there to ask, but only when its scope has all of `prompt`,
+`interrupt`, `stop`, `launch` and `approval` (`a ! command needs all five
+permissions` otherwise), and never with a `command` (`the signature doesn't
+fit`).
 
 A statement fits only the connection it was built on, and the host takes it for
 5 minutes after it was built: build it when the person asks for the page, and a
@@ -685,7 +705,10 @@ clock that goes on while the device sleeps and doesn't jump when the time is
 set (`ContinuousClock`, `elapsedRealtime`).
 
 After a lost connection, send `send_command_open` again and take its list as the
-truth.
+truth. For a `!` command that got no answer send `receipt_query` after it, never
+before it: from the `send_command_open` on, nothing that still arrives over the
+older connection runs. No receipt then means that it never ran and never will,
+and only then ask the person again.
 
 | call | effect |
 |---|---|
@@ -695,6 +718,7 @@ truth.
 | `sign_command(provider, request)` | both in one call. `Invalid{cancelled}` when the person declined, `Invalid{signing_failed}` when the provider failed otherwise. In JS `signCommand(store, request)` with a `SoftwareKeyStore`, for tests and tools only |
 | `connection.send_commands_set(on, now)` | the switch: on with a signed statement, off with none (`nil`, `null`), which asks nobody. Answered with a `commands` |
 | `connection.send_command_run(command, now)` | answered with a `command`. The same statement again starts nothing |
+| `is_chat_command(text)` | whether the host takes a prompt for a `!` command: its first character that shows something is `!` |
 | `connection.chat_command_request(log, session_id, text, now)` | a `CommandRequest` for a `!` command. Refused as `command_run_request`, and for `a ! command starts with the !`, `a ! command is empty` and `a command is one line` |
 | `connection.submit_chat_command(command, now)` | the signed one, sent as its prompt. Refused (`Request`): `host feature not available`, `the statement's kind isn't chat`, `unknown session`, `the session's process is another one` |
 | `connection.send_command_open(session_id, now)` | the session's runs, a `command_runs`, and from then on its `command` events on this connection, in place of the session before; none ends them |
@@ -727,9 +751,9 @@ exit_code, size}`, its `state` `Running`, `Exited` (the only one with an
   have the run id, the text and the device that were signed. Both close the
   channel.
 
-In JS the names are camelCase (`commandTextProblem`, `commandRunRequest`,
-`chatCommandRequest`, `submitChatCommand`, `sendCommandsSet`,
-`commandMessageRead`, …). A problem and a state are texts
+In JS the names are camelCase (`commandTextProblem`, `isChatCommand`,
+`commandRunRequest`, `chatCommandRequest`, `submitChatCommand`,
+`sendCommandsSet`, `commandMessageRead`, …). A problem and a state are texts
 (`"hidden_character"`, `"timed_out"`), and a message is an object with `type`:
 `"commands"`, `"command"`, `"command_runs"` or `"command_text"`. An app never
 makes a `CommandRequest` itself; its constructor is for tests.
@@ -2848,6 +2872,7 @@ Rust, Kotlin, WASM, end to end; macOS: Swift, the package dry run).
   `session/commands-v1.json`'s 13 statements, read, built, signed with a fresh
   confirmation and finished, the 57 the reader refuses and the 18 the builder
   refuses before the person is asked; its 164 texts with their problem, or none;
+  the 31 texts that are a `!` command or aren't;
   and the 17 messages of a host read, the 39 refused with the field that breaks
   its rule and those that aren't strict JSON; in the core, the 27 refusals of
   the host's check, the 15 `!` commands judged against their submits, the 8 ages

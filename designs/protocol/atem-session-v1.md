@@ -6179,9 +6179,12 @@ so.
 
 **`!` in the chat.** A prompt whose first character that isn't blank is `!` is a
 shell command that the agent runs, as if typed at its terminal, and whose output
-the agent reads (blank as in [../agent-chat-api.md](../agent-chat-api.md) §3.7).
-It has no message of its own: it is a §6 `submit` of kind `prompt`, with the
-statement in the payload, beside `text`:
+the agent reads. Blank is what shows nothing: white space, any format character
+(Cf), any other default-ignorable character (variation selectors among them) and
+U+2800. An app asks the shared core (`is_chat_command`), so that it shows the
+look of a command exactly where the host sees one. A `!` command has no message
+of its own: it is a §6 `submit` of kind `prompt`, with the statement in the
+payload, beside `text`:
 
 ```json
 {"kind":"prompt","payload":{"text":"!cargo test",
@@ -6196,8 +6199,9 @@ What differs from a run:
 
 - **Who may.** A native member with `control`, which signs every one. A service or
   a browser grant with all five of `prompt`, `interrupt`, `stop`, `launch` and
-  `approval` has nobody to ask, and sends the prompt alone. Neither while the
-  switch is off. Messages of other agents, tasks and host work never start one.
+  `approval` has nobody to ask, and sends the prompt alone; with a `command` it
+  is refused (`the signature doesn't fit`). Neither while the switch is off.
+  Messages of other agents, tasks and host work never start one.
 - **The text** follows the rules above, and three more: it starts with `!`,
   something that isn't blank follows, and it is one line. The app leaves out the
   spaces, tabs and line feeds around it before it shows and signs it. The host
@@ -6207,11 +6211,12 @@ What differs from a run:
   statement of kind `chat` only. Then the statement's `run_id` is the submit's
   `request_id`, its session and process are those of the binding, and its `text`
   is the prompt byte for byte; else `the signature doesn't fit`. Its age, and the
-  older connection that stays ended, count as for a run (step 6). An id works
-  once, also when it was refused; one that was accepted gets its receipt again
-  (§6).
-- **The lease** is needed as for any prompt, with `acquire` where the app uses it
-  (§F).
+  older connection that stays ended, count as for a run (step 6).
+- **An id works once.** It is used up by every submit whose statement has passed
+  the first four steps, whatever the answer was: `lease_held`, `stale_lease` and
+  `busy` too. One that was accepted gets its receipt again (§6).
+- **The lease** is needed as for any prompt: the one held, `acquire`, or
+  `takeover` with `expected_controller` (§F).
 - **It never waits**, on no side: a confirmed command must not run an hour later.
   So it has no `deliver`, and the app asks for the confirmation only while the
   agent is `ready`.
@@ -6222,7 +6227,11 @@ What differs from a run:
 
 A refusal comes before anything is typed, as an error; there is no receipt, and
 no lease moves. The first that applies is told: those of this table in its order,
-then the statement's, then the ones about the agent.
+then the statement's, then the lease's, then the ones about the agent. The client
+core sends none that it can tell is refused: a device's that breaks a line of the
+table but the first or whose statement doesn't say it, and one of a service or a
+browser grant that lacks a permission or carries a `command`. It says so with the
+same words.
 
 | code | detail | when |
 |---|---|---|
@@ -6239,8 +6248,14 @@ then the statement's, then the ones about the agent.
 The statement's are those of "What is refused" (`the signature doesn't fit`, its
 age, the reader's reason, `the statement's kind isn't chat`). The ones about the
 agent are `busy`, as for a `/` command; a working agent refuses it too. To try
-again takes a new `request_id`, a new statement and a new confirmation, also when
-the first never arrived.
+again takes a new `request_id`, a new statement and a new confirmation.
+
+**After a lost connection** the app sends `command_open` on the new one first,
+and then `receipt_query` for a `!` command that got no answer. From the
+`command_open` on, the host runs nothing that still arrives over the older
+connection. So "no receipt" then means that it never ran and never will, and only
+then the app may ask the person again. In another order the command could be held
+up on the old connection and run beside its repetition.
 
 **On the host.**
 
@@ -6268,7 +6283,8 @@ the first never arrived.
 
 In the shared core: `atem_client::commands` (the statement, its reader, the
 app's request and the host's `verify_command`, `Command::check_age` and
-`check_rights`; for the chat `check_chat_text` and `verify_chat_command`),
+`check_rights`; for the chat `is_chat_command`, `check_chat_text` and
+`verify_chat_command`),
 `atem_client::session::commands` (the messages, and `read_chat_command`),
 `principal::Need::Command`, and the connection's requests and sends
 (`connect::Attached`, for the chat `chat_command_request` and
@@ -6279,7 +6295,8 @@ app's request and the host's `verify_command`, `Command::check_age` and
 Vectors: `session/commands-v1.json` (written by
 `scripts/gen-command-vectors.py`), over the credentials vectors' device list:
 statements read, signed and verified; the ones the reader refuses, the builder
-refuses and the host refuses; `!` commands' statements against their submits;
+refuses and the host refuses; which texts are `!` commands, and their statements
+against their submits;
 texts with their problem, or none; ages; and every message read, or refused with
 the field that breaks its rule. The submits of `!` commands, with the first rule
 each breaks: `session/submit-v1.json`. Tests: the core's

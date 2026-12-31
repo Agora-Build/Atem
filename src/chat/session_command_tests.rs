@@ -188,6 +188,10 @@ fn nothing_hides_a_command() {
         let why = "shell commands (!) are not available from the chat";
         assert_eq!(clean_prompt(&shell, false), Err(why), "{shell:?}");
     }
+    // Nor does what an agent doesn't skip; a selector at the end stays.
+    let text = "\u{2800}\u{fe0f}/x \u{2764}\u{fe0f}";
+    assert!(is_command(text));
+    assert_eq!(clean_command(text), Ok("/x \u{2764}\u{fe0f}"));
     assert!(!is_command("see /x"));
     assert_eq!(clean_command("/x one\ntwo"), Err("a command is one line"));
 }

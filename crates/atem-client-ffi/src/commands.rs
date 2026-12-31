@@ -13,7 +13,8 @@
 //!   built on, and the host takes it for five minutes.
 //! - **A `!` command of the chat**, which the agent runs and reads, is the same
 //!   with `ClientConnection::chat_command_request` and `submit_chat_command`,
-//!   whose answers are a prompt's receipts.
+//!   whose answers are a prompt's receipts. [`is_chat_command`] says which text
+//!   is one.
 //! - `ClientConnection::send_command_open`, `send_command_stop` and
 //!   `send_command_read` need no statement, nor does turning commands off.
 //! - [`command_text_problem`] says while the person types why a text can't
@@ -74,6 +75,15 @@ pub fn command_text_problem(text: String) -> Option<CommandTextProblem> {
         core::TextProblem::OtherSpace => CommandTextProblem::OtherSpace,
         core::TextProblem::BlankAfterBackslash => CommandTextProblem::BlankAfterBackslash,
     })
+}
+
+/// Whether the host takes a prompt of this text for a `!` command of the chat
+/// (session-v1 R9.19): its first character that shows something is `!`. Show
+/// the look of a command by this rule; a device sends such a text with
+/// `ClientConnection::chat_command_request` and `submit_chat_command`.
+#[cfg_attr(feature = "uniffi", uniffi::export)]
+pub fn is_chat_command(text: String) -> bool {
+    core::is_chat_command(&text)
 }
 
 // ------------------------------------------------------- the statement
