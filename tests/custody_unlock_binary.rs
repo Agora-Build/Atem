@@ -19,7 +19,8 @@
 //! asked for once its network is up and never when it is told not to. And
 //! the host's lock state (session-v1 R9.17, designs/credentials.md "Unlock") as
 //! a manager's app reads it: `unlock_begin`; `host_lock`, in force over a
-//! restart and until a statement clears it; `atem cred lock`; the unlock an
+//! restart and until a statement clears it, and a grant that comes ahead of
+//! that one; `atem cred lock`; the unlock an
 //! agent's own `atem cred get`, `atem cred run` or `atem cred unlock` opens
 //! for its session alone, and its denial. And an agent's `atem cred request`
 //! (designs/credentials.md "Requests"), hinted to the custodians and
@@ -400,6 +401,147 @@ fn both_paths_at_once_the_first_grant_wins() {
     assert_eq!(
         link.resolved(&mut router, &rig, &unlock_id),
         UnlockReason::Granted
+    );
+}
+
+/// [`locked_host`], the Mac a custodian on the link too, that a manager
+/// locked by hand, as the Station's statement says.
+fn locked_by_hand() -> Rig {
+    let mut rig = locked_host(vec![KEEPER], true);
+    rig.station_has(Some(&rig.log.host_lock(MAC, HOST, 2, (true, true))));
+    rig.restart_runtime();
+    rig
+}
+
+/// `atem cred unlock` on it, waiting for its grant, and the link's
+/// `unlockRequest`; `channel` has read the lock by then.
+fn asks(rig: &Rig, router: &mut Router, channel: &mut Channel) -> (Cli, Value) {
+    let locked = channel.cred_when(router, |cred| cred.lock == 2);
+    assert_eq!(locked.state, LockState::Locked);
+    let cli = Cli::start(rig);
+    let request = Link::default().until(router, rig, "the link's unlockRequest", |l| {
+        l.requests.first().cloned()
+    });
+    (cli, request)
+}
+
+/// The Mac's grant for the link's `request`, sent on the link.
+fn grant_on_the_link(rig: &Rig, router: &Router, request: &Value) -> AnswerBody {
+    let bytes = |field: &str| STANDARD.decode(request[field].as_str().unwrap()).unwrap();
+    let copy = rig.station().custody_slot(HOST, MAC);
+    let body = Custodian::new(MAC).answer_request(
+        &bytes("request"),
+        &bytes("signature"),
+        copy.as_deref(),
+        &rig.log,
+        wall_ms(),
+    );
+    let AnswerBody::Grant(grant) = &body else {
+        panic!("the Mac grants")
+    };
+    router.send_raw(json!({"type": "unlockGrant", "data": grant.to_json()}).to_string());
+    body
+}
+
+/// What `atem cred unlock` says of a grant this host couldn't take.
+const NOT_TAKEN: &str = "couldn't be taken";
+
+/// The lock state's line for keys a grant opened.
+fn opened(rig: &Rig) -> usize {
+    let log = rig.runtime_log();
+    log.matches("lock state: unlocked (cause: grant by").count()
+}
+
+/// An approval on the Astation link alone, for a host locked by hand: the
+/// statement that clears the lock is at the Station, and the host reads it
+/// there before it takes the grant.
+#[test]
+#[cfg_attr(
+    not(debug_assertions),
+    ignore = "needs the debug ATEM_TEST_HOST_CLOCK and ATEM_TEST_CRED_STATION hooks"
+)]
+fn a_grant_on_the_link_alone_ends_with_the_stations_statement() {
+    let rig = locked_by_hand();
+    let mut router = Router::on(&rig.astation, rig.link);
+    let mut keeper = Channel::open(&mut router, &rig, KEEPER);
+    let (cli, request) = asks(&rig, &mut router, &mut keeper);
+    rig.station_has(Some(&rig.log.host_lock(MAC, HOST, 3, (false, true))));
+    grant_on_the_link(&rig, &router, &request);
+    let open = keeper.cred_when(&mut router, is(LockState::Unlocked));
+    assert_eq!(why(&open), (CredCause::Grant, Some(MAC), 3));
+    let (ok, out) = cli.end(&rig);
+    assert!(ok, "{out}");
+    assert!(out.contains("released by dev-mac"), "{out}");
+    assert!(!out.contains(NOT_TAKEN), "{out}");
+}
+
+/// The Mac's approval as its app sends it: the statement that clears the
+/// lock to the Station, the grant on the link, `host_lock` and the same
+/// grant on its channel. The link's copy is there before the statement: one
+/// unlock, and no warning.
+#[test]
+#[cfg_attr(
+    not(debug_assertions),
+    ignore = "needs the debug ATEM_TEST_HOST_CLOCK and ATEM_TEST_CRED_STATION hooks"
+)]
+fn a_grant_ahead_of_its_host_lock_unlocks_once() {
+    let rig = locked_by_hand();
+    let mut router = Router::on(&rig.astation, rig.link);
+    let mut mac = Channel::open(&mut router, &rig, MAC);
+    let (cli, request) = asks(&rig, &mut router, &mut mac);
+    let cleared = rig.log.host_lock(MAC, HOST, 3, (false, true));
+    rig.station_has(Some(&cleared));
+    let grant = grant_on_the_link(&rig, &router, &request);
+    assert_eq!(mac.host_lock(&mut router, &cleared), 3);
+    let unlock_id = request["unlock_id"].as_str().unwrap();
+    let outcome = mac.answer(&mut router, unlock_id, &grant);
+    assert!(
+        ["accepted", "ended"].contains(&outcome.as_str()),
+        "{outcome}"
+    );
+    mac.cred_when(&mut router, is(LockState::Unlocked));
+    let (ok, out) = cli.end(&rig);
+    assert!(ok, "{out}");
+    assert!(out.contains("released by dev-mac"), "{out}");
+    assert!(!out.contains(NOT_TAKEN), "{out}");
+    assert_eq!(opened(&rig), 1, "{}", rig.runtime_log());
+}
+
+/// A lock by hand that stands: the grant is refused, once, and the host
+/// stays locked. A grant over r9 whose statement only the Station has opens
+/// it then.
+#[test]
+#[cfg_attr(
+    not(debug_assertions),
+    ignore = "needs the debug ATEM_TEST_HOST_CLOCK and ATEM_TEST_CRED_STATION hooks"
+)]
+fn a_grant_for_a_lock_that_stands_is_refused_once() {
+    let rig = locked_by_hand();
+    let mut router = Router::on(&rig.astation, rig.link);
+    let mut keeper = Channel::open(&mut router, &rig, KEEPER);
+    let (cli, request) = asks(&rig, &mut router, &mut keeper);
+    grant_on_the_link(&rig, &router, &request);
+    let unlock_id = request["unlock_id"].as_str().unwrap();
+    let refusal = format!("unlock {unlock_id}: dev-mac's grant on the link refused");
+    rig.serve_until("the refusal in runtime.log", |rig| {
+        rig.runtime_log().contains(&refusal)
+    });
+    let asked = keeper.unlock_begin(&mut router).unwrap();
+    assert_eq!(asked.unlock_id, unlock_id, "the one that is open");
+    assert_eq!(grant(&rig, &mut router, &mut keeper, &asked), "refused");
+    assert_eq!(opened(&rig), 0, "{}", rig.runtime_log());
+
+    rig.station_has(Some(&rig.log.host_lock(MAC, HOST, 3, (false, true))));
+    assert_eq!(grant(&rig, &mut router, &mut keeper, &asked), "accepted");
+    let (ok, out) = cli.end(&rig);
+    assert!(ok, "{out}");
+    assert!(out.contains("released by dev-keeper"), "{out}");
+    let told = |who: &str| out.matches(who).count();
+    assert_eq!(told("A grant naming dev-mac couldn't be taken"), 1, "{out}");
+    assert_eq!(
+        told("A grant from dev-keeper couldn't be taken"),
+        1,
+        "{out}"
     );
 }
 

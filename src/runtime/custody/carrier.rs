@@ -31,6 +31,8 @@
 //!     bytes refused, recorded; or a fault of this host's, the cred agent
 //!     unavailable or a file it couldn't read, recorded nowhere, so the
 //!     custodian's resend is judged afresh).
+//!   - A grant refused for a lock by hand stays with the agent until it was
+//!     judged once more ([`Unlocks::judge`]).
 //!   - One grant with the agent at a time, on one thread; the rest wait in
 //!     order, at most [`MAX_GRANTS`] (more is `busy`, recorded nowhere).
 //!     The same answer from the same custodian while its first copy waits
@@ -51,9 +53,8 @@ use atem_client::session::unlock::{
 };
 
 use super::unlock::{Asked, GrantEnd, GrantTicket, Judged, Order, Unlocks};
-use crate::memory::cred_agent::CredAgentApi;
 use crate::memory::cred_keys::Coded;
-use crate::memory::custody_grant::{self, ALREADY_UNLOCKED, LOCKED_BY_MANAGER, Unlocked};
+use crate::memory::custody_grant::{self, ALREADY_UNLOCKED, Unlocked};
 use crate::memory::storage_key::UnlockGrantWire;
 use crate::session_protocol::r9::{UnlockCall, UnlockOp};
 
@@ -405,6 +406,7 @@ impl Carrier {
             job.ticket.unlock_id, job.custodian
         ));
         let (id, done) = (job.id, self.done_tx.clone());
+        let (unlocks, unlock_id) = (self.unlocks.clone(), job.ticket.unlock_id.clone());
         let (agent, request, grant) = (
             job.ticket.agent.clone(),
             job.ticket.request.clone(),
@@ -415,7 +417,11 @@ impl Carrier {
             // recorded nowhere), so its slot frees and the next grant goes
             // (row 11's re-review, R2).
             let answered = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                judge(agent.as_ref(), &request, &grant)
+                let judged = unlocks.judge(agent.as_ref(), &unlock_id, &request, &grant);
+                judged.map_err(|error| {
+                    let code = error.downcast_ref::<Coded>().map(|c| c.code.clone());
+                    (code, format!("{error:#}"))
+                })
             }))
             .unwrap_or_else(|_| Err((None, "the cred agent's judgement failed".to_owned())));
             let _ = done.send((id, answered));
@@ -518,11 +524,7 @@ impl Carrier {
                     job.custodian,
                     code.as_deref().unwrap_or("uncoded")
                 ));
-                let end = match code.as_deref() {
-                    Some(LOCKED_BY_MANAGER) => GrantEnd::LockedByManager,
-                    _ => GrantEnd::NotTaken,
-                };
-                self.unlocks.end_grant(&job.ticket, end);
+                self.unlocks.end_grant(&job.ticket, GrantEnd::NotTaken);
                 self.unlocks
                     .grant_refused(unlock_id, &job.custodian, code.as_deref(), &text, true);
                 UnlockOutcome::Refused
@@ -542,17 +544,6 @@ impl Carrier {
     pub fn held(&self) -> usize {
         self.held.len()
     }
-}
-
-/// The agent's judgement of one grant (`custody_unlock_finish`): steps 1
-/// to 5 and the sealed file.
-fn judge(agent: &dyn CredAgentApi, request: &str, grant: &UnlockGrantWire) -> AgentAnswer {
-    agent
-        .custody_unlock_finish(request, grant)
-        .map_err(|error| {
-            let code = error.downcast_ref::<Coded>().map(|c| c.code.clone());
-            (code, format!("{error:#}"))
-        })
 }
 
 #[cfg(test)]

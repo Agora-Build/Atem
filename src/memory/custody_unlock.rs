@@ -31,7 +31,8 @@
 //! Astation's item 3: a fresh `unlock_id`, `E`, request and hints; on the
 //! link too when it is up). A grant on the link that doesn't answer a
 //! request of the run (stale or replayed) is skipped; one the agent
-//! refuses is shown and the wait goes on.
+//! refuses is shown and the wait goes on. One ahead of the statement that
+//! clears a lock by hand isn't refused for that ([`Unlocks::judge`]).
 //!
 //! **How it ends** (O25): with the unlock's end. Expired, it names the
 //! refusals recorded; with none, it says whether any custodian was reached
@@ -65,7 +66,7 @@ use std::time::Duration;
 
 use crate::memory::cred_agent::{CredAgentApi, RESET, blocking, build_unlock_request};
 use crate::memory::cred_keys::Coded;
-use crate::memory::custody_grant::{self, ALREADY_UNLOCKED, LOCKED_BY_MANAGER};
+use crate::memory::custody_grant::{self, ALREADY_UNLOCKED};
 use crate::memory::device_keys::UnlockAuthKey;
 use crate::memory::storage_key::UnlockGrantWire;
 use crate::memory::trust::TrustStore;
@@ -783,8 +784,11 @@ async fn on_link_message<L: AstationLink>(
             let Some(ticket) = unlocks.begin_grant(&answered.unlock_id, unlocks.now()) else {
                 return Ok(None);
             };
-            let (finisher, request) = (ticket.agent.clone(), ticket.request.clone());
-            match blocking(move || finisher.custody_unlock_finish(&request, &grant)).await {
+            let (judge, unlock_id) = (unlocks.clone(), ticket.unlock_id.clone());
+            let (agent, request) = (ticket.agent.clone(), ticket.request.clone());
+            let judged =
+                blocking(move || judge.judge(agent.as_ref(), &unlock_id, &request, &grant));
+            match judged.await {
                 Ok(unlocked) => {
                     unlocks.end_grant(
                         &ticket,
@@ -800,11 +804,12 @@ async fn on_link_message<L: AstationLink>(
                         unlocks.end_grant(&ticket, GrantEnd::AlreadyUnlocked);
                         return Ok(None);
                     }
-                    let end = match code.as_deref() {
-                        Some(LOCKED_BY_MANAGER) => GrantEnd::LockedByManager,
-                        _ => GrantEnd::NotTaken,
-                    };
-                    unlocks.end_grant(&ticket, end);
+                    unlocks.end_grant(&ticket, GrantEnd::NotTaken);
+                    eprintln!(
+                        "atem runtime: unlock custody: unlock {}: {device}'s grant on the link refused ({})",
+                        ticket.unlock_id,
+                        code.as_deref().unwrap_or("uncoded")
+                    );
                     let error = shown(&format!("{error:#}"));
                     let text = match code.as_deref() {
                         Some(code) if custody_grant::refuses_the_grant(code) => format!(

@@ -997,6 +997,57 @@ mod r9 {
     pub(super) fn code(code: DeniedCode) -> Denied {
         Denied::new(code, "the custodian's reason").unwrap()
     }
+
+    /// `dev-phone`'s grant for `unlock_id` through the bridge's carrier,
+    /// judged by the rig's agent: its `unlock_result`.
+    pub(super) async fn grant(rig: &Rig, unlock_id: &str) -> String {
+        use crate::runtime::custody::carrier::Carrier;
+        use crate::session_protocol::r9::{UnlockCall, UnlockOp};
+        use atem_client::session::unlock::{UnlockGet, UnlockPending};
+        use base64::{Engine, engine::general_purpose::STANDARD};
+        let mut carrier = Carrier::new(rig.unlocks.clone());
+        let mut call = |op| {
+            let call = UnlockCall {
+                attachment: "att-phone".into(),
+                custodian: "dev-phone".into(),
+                op,
+            };
+            carrier.call(call, rig.unlocks.now())
+        };
+        let id = || uuid::Uuid::new_v4().to_string();
+        let reply = call(UnlockOp::Get(UnlockGet {
+            id: id(),
+            unlock_id: unlock_id.into(),
+        }))
+        .unwrap();
+        let data = &serde_json::from_slice::<Value>(&reply.bytes).unwrap()["data"];
+        let pending = UnlockPending::from_data(data).unwrap();
+        let request = SignedWire {
+            statement: STANDARD.encode(&pending.request),
+            signature: STANDARD.encode(pending.signature),
+        };
+        let grant = rig.custodian().grant(&request, KID, &rig.key());
+        let grant = atem_client::custody::unlock::GrantWire::from_json(
+            &serde_json::to_value(grant).unwrap(),
+        )
+        .unwrap();
+        assert!(
+            call(UnlockOp::Answer(Box::new(UnlockAnswer {
+                id: id(),
+                unlock_id: unlock_id.into(),
+                body: AnswerBody::Grant(grant),
+            })))
+            .is_none(),
+            "held until the agent answers"
+        );
+        loop {
+            if let Some(reply) = carrier.poll().first() {
+                let data = &serde_json::from_slice::<Value>(&reply.bytes).unwrap()["data"];
+                return data["outcome"].as_str().unwrap().to_string();
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    }
 }
 
 /// With no link path (the paired Astation isn't a custodian, or has no
@@ -1082,61 +1133,12 @@ async fn no_link_and_no_hint_delivered_says_so() {
 /// while the link's request still waits.
 #[tokio::test]
 async fn both_paths_at_once_the_first_grant_wins() {
-    use crate::runtime::custody::carrier::Carrier;
-    use crate::session_protocol::r9::{UnlockCall, UnlockOp};
-    use atem_client::session::unlock::{AnswerBody, UnlockAnswer, UnlockGet, UnlockPending};
     let rig = Rig::new();
     let link = CustodianLink::new(rig.custodian(), [Script::Silent]);
     let run = rig.unlock(link);
-    let carrier = Mutex::new(Carrier::new(rig.unlocks.clone()));
     let r9 = async {
         let (_, unlock_id) = r9::run_of(&rig).await;
-        let call = |op| {
-            carrier.lock().unwrap().call(
-                UnlockCall {
-                    attachment: "att-phone".into(),
-                    custodian: "dev-phone".into(),
-                    op,
-                },
-                rig.unlocks.now(),
-            )
-        };
-        let id = || uuid::Uuid::new_v4().to_string();
-        let reply = call(UnlockOp::Get(UnlockGet {
-            id: id(),
-            unlock_id: unlock_id.clone(),
-        }))
-        .unwrap();
-        let data = &serde_json::from_slice::<Value>(&reply.bytes).unwrap()["data"];
-        let pending = UnlockPending::from_data(data).unwrap();
-        use base64::Engine;
-        let b64 = |b: &[u8]| base64::engine::general_purpose::STANDARD.encode(b);
-        let request = SignedWire {
-            statement: b64(&pending.request),
-            signature: b64(&pending.signature),
-        };
-        let grant = rig.custodian().grant(&request, KID, &rig.key());
-        let grant = atem_client::custody::unlock::GrantWire::from_json(
-            &serde_json::to_value(grant).unwrap(),
-        )
-        .unwrap();
-        assert!(
-            call(UnlockOp::Answer(Box::new(UnlockAnswer {
-                id: id(),
-                unlock_id,
-                body: AnswerBody::Grant(grant),
-            })))
-            .is_none(),
-            "held until the agent answers"
-        );
-        loop {
-            let replies = carrier.lock().unwrap().poll();
-            if let Some(reply) = replies.first() {
-                let data = &serde_json::from_slice::<Value>(&reply.bytes).unwrap()["data"];
-                return data["outcome"].as_str().unwrap().to_string();
-            }
-            tokio::time::sleep(Duration::from_millis(5)).await;
-        }
+        r9::grant(&rig, &unlock_id).await
     };
     let (out, outcome) = tokio::join!(run, r9);
     assert_eq!(outcome, "accepted");
@@ -1153,6 +1155,58 @@ async fn both_paths_at_once_the_first_grant_wins() {
         1,
         "the link was asked too"
     );
+}
+
+/// A host locked by hand, the link's copy of a grant there before the
+/// statement that clears the lock: it waits for that, the copy on the
+/// channel behind the statement unlocks the host, and nothing is said of the
+/// first one.
+#[tokio::test]
+async fn a_link_grant_ahead_of_its_host_lock_says_nothing() {
+    use crate::memory::host_lock::{Applied, update};
+    use atem_client::account_key::SignedStatement;
+    use atem_client::credentials::HostLock;
+    let rig = Rig::new();
+    let apply = |counter: u64, locked: bool| {
+        let statement = HostLock {
+            account: "acct".into(),
+            signer: "dev-mac".into(),
+            host_id: DEVICE_ID.into(),
+            counter,
+            locked,
+            auto: true,
+            time: 1,
+        };
+        let signed = SignedStatement {
+            statement: statement.encode(),
+            signature: vec![0; 64],
+        };
+        let applied = Applied {
+            statement,
+            signed,
+            at: 1,
+        };
+        update(&rig.paths, |kept| kept.applied = Some(applied)).unwrap();
+    };
+    apply(1, true);
+    let link = CustodianLink::new(rig.custodian(), [Script::Answer]);
+    let run = rig.unlock(link);
+    let channel = async {
+        let (_, unlock_id) = r9::run_of(&rig).await;
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        while !rig.unlocks.take_lock_due() {
+            let left = std::time::Instant::now() < deadline;
+            assert!(left, "the link's grant was never refused");
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        apply(2, false);
+        r9::grant(&rig, &unlock_id).await
+    };
+    let (out, outcome) = tokio::join!(run, channel);
+    assert_eq!(outcome, "accepted");
+    assert_eq!(out.result.unwrap().signer.as_deref(), Some("dev-mac"));
+    assert!(rig.agent.status().unwrap().unlocked);
+    assert_eq!(out.printed, Vec::<String>::new());
 }
 
 /// Row 11's review, I1, across the paths: the owner's denial on the link
