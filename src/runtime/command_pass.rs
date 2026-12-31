@@ -1,15 +1,26 @@
-//! The owner's commands (`host.commands`, session-v1 R9.19) in the bridge.
+//! The owner's commands (`host.commands`, session-v1 R9.19) in the bridge, and
+//! the last word on the `!` commands of the chat ([`HostBridge::chat_commands`],
+//! `session_protocol::chat_command`): both have one switch, and one memory of
+//! the ids that were used on a connection.
+//!
 //! Each pass answers the devices' requests, whose rights and signatures the
 //! r9 host judged as they came ([`CommandCall`]), then tells the devices that
 //! may see it whether commands are on, and those that have a session open
 //! what changed of its runs. No request takes or needs the control lease.
 use super::*;
+use crate::chat::codex::adapter::FIRST_PROMPT;
+use crate::chat::session::NOT_READY;
 use crate::paths::PairingPaths;
 use crate::runtime::command_runs::{Busy, CommandRuns, NewRun};
 use crate::runtime::command_switch as switch;
-use crate::session_protocol::host::code_name;
+use crate::runtime::worker_protocol::Held;
+use crate::session_protocol::chat_command::{Door, Refused, refused};
+use crate::session_protocol::host::{
+    DETAIL_AGENT_BUSY, DETAIL_APPROVAL_WAITING, DETAIL_MENU_OPEN, DETAIL_QUESTION_ON_SCREEN,
+    DETAIL_TASK_RUNNING, DETAIL_UNSENT_INPUT, code_name,
+};
 use crate::session_protocol::membership::HostPin;
-use crate::session_protocol::r9::CommandCall;
+use crate::session_protocol::r9::{ChatCommandCall, CommandCall};
 use crate::session_protocol::wire::ErrorCode;
 use atem_client::account_key::SignedStatement;
 use atem_client::commands::{Command, CommandKind};
@@ -69,10 +80,10 @@ enum Seen {
 }
 
 impl Connection {
-    /// Takes a statement the core verified: from now on it came before.
-    fn take(&mut self, command: &Command, signed: &SignedStatement) -> Seen {
-        let statement = Hash32::of(&signed.statement);
-        match self.taken.entry(command.run_id.clone()) {
+    /// Takes a statement the core verified, by its id: from now on it came
+    /// before.
+    fn take(&mut self, id: &str, statement: Hash32) -> Seen {
+        match self.taken.entry(id.to_owned()) {
             Entry::Occupied(taken) if taken.get().statement == statement => Seen::Again {
                 ran: taken.get().ran,
             },
@@ -89,12 +100,12 @@ impl Connection {
 
     /// Whether a statement may still count here: not on an earlier connection
     /// of its device, and not when it was held back on its way.
-    fn in_time(&self, command: &Command, call: &CommandCall) -> Result<(), Refused> {
+    /// `elapsed_ms`: how long after its channel's welcome it came.
+    fn in_time(&self, command: &Command, elapsed_ms: u64) -> Result<(), Refused> {
         if self.ended {
             return Err(NO_SUCH_RUN);
         }
-        let checked = command.check_age(call.elapsed_ms);
-        checked.map_err(|refusal| (ErrorCode::StaleTarget, Some(refusal.detail())))
+        command.check_age(elapsed_ms).map_err(refused)
     }
 }
 
@@ -130,9 +141,6 @@ impl OwnerCommands {
         self.connections.get_mut(attachment)?.open.as_mut()
     }
 }
-
-/// Why a request is refused: the error's code and detail.
-type Refused = (ErrorCode, Option<&'static str>);
 
 const OFF: Refused = (ErrorCode::Forbidden, Some("commands are off on this host"));
 const RUNS_ALREADY: Refused = (ErrorCode::Busy, Some("a command runs already"));
@@ -177,6 +185,85 @@ impl HostBridge {
         }
         self.tell_switch();
         self.tell_runs();
+    }
+
+    /// The `!` commands that came with the last message: each goes to the
+    /// session host with its door, before the next message is read.
+    pub(super) fn chat_commands(&mut self, cx: &mut Cx) {
+        for call in self.r9.take_chat_commands() {
+            let refused = self.refused_command(&call).err();
+            let door = Door {
+                refused,
+                busy: self.busy_for_shell(&call.command.session_id, cx),
+            };
+            let now = self.clock.now();
+            let effects = (self.host).receive_command(&call.attachment, call.message, door, now);
+            self.r9_exec(effects, cx);
+        }
+    }
+
+    /// The first refusal of a `!` command that comes before the lease. The id
+    /// is used up here, whatever the answer will be: a verified statement's, and
+    /// of what needs none (a service's, a browser grant's) the request's own.
+    fn refused_command(&mut self, call: &ChatCommandCall) -> Result<(), Refused> {
+        let on = self.commands_on();
+        let id = &call.command.request_id;
+        let connection = self.commands.connection(&call.attachment);
+        let seen = match &call.judged.statement {
+            Some((command, statement)) => connection.take(&command.run_id, *statement),
+            None if on && call.judged.refused.is_none() => {
+                connection.take(id, Hash32::of(id.as_bytes()))
+            }
+            None => Seen::New,
+        };
+        if !on {
+            return Err(OFF);
+        }
+        if let Some(refused) = call.judged.refused {
+            return Err(refused);
+        }
+        if let Some((command, _)) = &call.judged.statement {
+            connection.in_time(command, call.elapsed_ms)?;
+        }
+        if !matches!(seen, Seen::New) || self.commands.runs.is_taken(id) {
+            return Err(ID_REUSED);
+        }
+        Ok(())
+    }
+
+    /// Why the agent of `sid` takes no `!` command now, in the order of session-v1
+    /// R9.19. A command given then would wait in Claude Code, and end what Codex
+    /// does.
+    fn busy_for_shell(&self, sid: &str, cx: &mut Cx) -> Option<&'static str> {
+        let (task, keys) = (self.task_runs(sid), self.keys_go(sid));
+        let session = session_of(cx, sid).filter(|s| s.chat_v1)?;
+        let (state, held) = (session.chat.status().state, session.held);
+        // One that waits for an answer doesn't work.
+        let works = match state {
+            ChatState::Working => held.is_none(),
+            ChatState::Ready => !session.chat.takes_prompt(),
+            _ => false,
+        };
+        let approval = state == ChatState::Waiting || held == Some(Held::Approval);
+        let first = [
+            (works || keys, DETAIL_AGENT_BUSY),
+            (task, DETAIL_TASK_RUNNING),
+            (approval, DETAIL_APPROVAL_WAITING),
+            (held == Some(Held::Question), DETAIL_QUESTION_ON_SCREEN),
+            (session.menu(), DETAIL_MENU_OPEN),
+            (
+                session.chat.has_unsent_input(session.draft_count()),
+                DETAIL_UNSENT_INPUT,
+            ),
+            (!session.shell, REOPEN_FOR_SHELL),
+            (
+                session.chat.status().detail.as_deref() == Some(FIRST_PROMPT),
+                FIRST_PROMPT,
+            ),
+            (state == ChatState::Unknown, NOT_READY),
+        ];
+        let first = first.into_iter().find(|(applies, _)| *applies);
+        first.map(|(_, detail)| detail)
     }
 
     /// The runtime starts: what one that was killed left of its commands ends.
@@ -296,8 +383,8 @@ impl HostBridge {
     ) -> Result<bool, Refused> {
         if let (Some(command), Some(signed)) = (&call.command, on) {
             let connection = self.commands.connection(&call.attachment);
-            let seen = connection.take(command, signed);
-            connection.in_time(command, call)?;
+            let seen = connection.take(&command.run_id, Hash32::of(&signed.statement));
+            connection.in_time(command, call.elapsed_ms)?;
             if !matches!(seen, Seen::New) {
                 return Err(ID_REUSED);
             }
@@ -339,12 +426,12 @@ impl HostBridge {
         };
         let (session, run_id) = (&run.session_id, &command.run_id);
         let connection = self.commands.connection(&call.attachment);
-        let seen = connection.take(command, signed);
+        let seen = connection.take(run_id, Hash32::of(&signed.statement));
         if let Seen::Again { ran } = seen {
             let known = self.commands.runs.get(session, run_id).filter(|_| ran);
             return Ok((session.clone(), known.ok_or(NO_SUCH_RUN)?));
         }
-        connection.in_time(command, call)?;
+        connection.in_time(command, call.elapsed_ms)?;
         if !self.commands_on() {
             return Err(OFF);
         }

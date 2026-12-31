@@ -1,6 +1,8 @@
 //! Commands of the agent's own (`/`) typed from the chat, as the worker
 //! follows them (designs/agent-chat-api.md §3.7): what became of one just
-//! typed, the menu one may open, and closing that menu.
+//! typed, the menu one may open, and closing that menu. A `!` command opens
+//! none; whether the agent took it is told here too, the rest by
+//! `worker_shell`.
 //!
 //! **A menu** is open while the agent's input box (`input_box` of
 //! `chat::claude` and `chat::codex`) isn't on the screen after a command was
@@ -19,7 +21,9 @@
 //! comes back.
 
 use super::worker_protocol::BrokerMsg;
+use super::worker_shell::bare;
 use crate::chat::adapter::{AgentEvent, LogItem};
+use atem_client::commands::is_chat_command;
 use std::collections::VecDeque;
 use std::time::{Duration, Instant};
 
@@ -54,6 +58,8 @@ pub struct Look {
     written: Option<Instant>,
     /// It ran (or the agent queued it), or the agent doesn't know it.
     ran: Option<bool>,
+    /// A `!` command.
+    shell: bool,
 }
 
 impl Look {
@@ -64,11 +70,19 @@ impl Look {
 
     /// The input box still holds it, as far as the box shows it on one line.
     fn left_in(&self, input: Option<&str>) -> bool {
-        input.is_some_and(|i| !i.is_empty() && self.text.starts_with(i))
+        // The box's own `!` isn't in `input`.
+        let own = match self.shell {
+            true => self.text.trim_start_matches('!').trim_start(),
+            false => &self.text,
+        };
+        input.is_some_and(|i| !i.is_empty() && own.starts_with(i))
     }
 
     fn is(&self, text: &str) -> bool {
-        self.text.split_whitespace().eq(text.split_whitespace())
+        match self.shell {
+            true => bare(&self.text) == bare(text),
+            false => self.text.split_whitespace().eq(text.split_whitespace()),
+        }
     }
 }
 
@@ -105,6 +119,8 @@ pub struct Commands {
     queued: usize,
     rested_since: Option<Instant>,
     look: Option<Look>,
+    /// When the agent last said that it works.
+    works: Option<Instant>,
     closing: Option<Closing>,
     /// Messages that came while it wasn't known what a command does, each with
     /// the terminal inputs counted until then.
@@ -124,6 +140,11 @@ impl Commands {
         if let Some(closing) = &mut self.closing {
             closing.drawn = true;
         }
+    }
+
+    /// The screen just drawn says that the agent works.
+    pub fn works(&mut self, now: Instant) {
+        self.works = Some(now);
     }
 
     pub fn box_is_there(&self) -> bool {
@@ -175,7 +196,9 @@ impl Commands {
 
     /// The command `text` goes to the agent.
     pub fn typed(&mut self, seq: u64, request_id: String, text: String, at_ms: i64) {
-        let watched = std::mem::replace(&mut self.watching, true);
+        let shell = is_chat_command(&text);
+        let watched = self.watching;
+        self.watching |= !shell;
         self.rested_since = None;
         self.look = Some(Look {
             seq,
@@ -186,6 +209,7 @@ impl Commands {
             watched,
             written: None,
             ran: None,
+            shell,
         });
     }
 
@@ -224,6 +248,18 @@ impl Commands {
             }
         }
         let Some(look) = &mut self.look else { return };
+        if look.shell {
+            // Codex tells its begin, Claude Code its end.
+            let runs = |item: &LogItem| match item {
+                LogItem::TurnStarted { .. } => true,
+                LogItem::Shell { text, .. } => look.is(text),
+                _ => false,
+            };
+            if another || log.iter().any(runs) {
+                look.ran = Some(true);
+            }
+            return;
+        }
         let turn = events.iter().any(
             |event| matches!(event, AgentEvent::PromptSubmitted { text, .. } if look.is(text)),
         ) || log
@@ -276,6 +312,10 @@ impl Commands {
             _ if left && !over => return None,
             Some(ran) => ran,
             None if over => !left,
+            None if look.shell => match self.works {
+                Some(at) if at > written && !left => true,
+                _ => return None,
+            },
             None if self.menu(now, held) => true,
             None => return None,
         };

@@ -47,6 +47,7 @@ pub mod worker_aside;
 pub mod worker_command;
 pub mod worker_creds;
 pub mod worker_protocol;
+pub mod worker_shell;
 pub mod workspace_launch;
 pub mod workspaces;
 

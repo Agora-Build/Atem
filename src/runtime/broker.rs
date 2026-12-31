@@ -239,6 +239,8 @@ pub struct BrokerSession {
     /// The worker follows commands typed from the chat (an older one gets
     /// none).
     pub commands: bool,
+    /// And `!` commands.
+    pub shell: bool,
     /// When the menu a command opened (`menu`) was closed last.
     menu_closed_at: Option<Instant>,
     /// `model` switches sent and not answered yet: seq → model.
@@ -354,6 +356,7 @@ impl BrokerSession {
             draft_aside: false,
             aside_steps: Vec::new(),
             commands: false,
+            shell: false,
             menu_closed_at: None,
             model_writes: Default::default(),
         }
@@ -490,6 +493,7 @@ impl BrokerSession {
         self.models = handle.info.models.clone();
         self.sign_in = handle.info.sign_in;
         self.commands = handle.info.commands;
+        self.shell = handle.info.shell;
         // A worker says on connecting.
         self.held = None;
         self.held_all = false;
@@ -786,7 +790,7 @@ impl BrokerSession {
 
     /// The app's own Esc, which interrupts the running turn.
     pub fn interrupt(&mut self, not_after: Option<u64>) -> anyhow::Result<u64> {
-        let seq = self.write_input(b"\x1b", WriteTag::Host, not_after)?;
+        let seq = self.write_input(b"\x1b", WriteTag::Host, not_after, true)?;
         self.chat.on_interrupt();
         Ok(seq)
     }
@@ -857,7 +861,7 @@ impl BrokerSession {
         tag: WriteTag,
         not_after: Option<u64>,
     ) -> anyhow::Result<u64> {
-        let seq = self.write_input(bytes, tag, not_after)?;
+        let seq = self.write_input(bytes, tag, not_after, false)?;
         self.chat.on_key(bytes);
         Ok(seq)
     }
@@ -871,14 +875,18 @@ impl BrokerSession {
         bytes: &[u8],
         tag: WriteTag,
         not_after: Option<u64>,
+        interrupt: bool,
     ) -> anyhow::Result<u64> {
         if !self.is_live() {
             anyhow::bail!("The session has ended");
         }
         let worker = self.worker.as_ref().expect("live");
-        let seq = self.next_seq;
+        let (seq, epoch) = (self.next_seq, self.input_epoch);
         let release = self.releases_approvals() && !crate::pty_session::is_mouse(bytes);
-        worker.write_until(seq, bytes, self.input_epoch, not_after, release)?;
+        match interrupt {
+            true => worker.interrupt(seq, epoch, not_after, release)?,
+            false => worker.write_until(seq, bytes, epoch, not_after, release)?,
+        }
         // Chat batches can lag behind terminal writes (or contain no new
         // events). Protect the draft as soon as input is handed to the worker.
         if crate::pty_session::may_leave_a_draft(bytes) {

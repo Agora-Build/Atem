@@ -87,23 +87,34 @@ pub(super) fn wait_reason(session: &BrokerSession, task: bool, keys: bool) -> Op
 }
 
 impl HostBridge {
-    /// Tells the session host why the agent of `sid` takes no chat message
-    /// now, when that changed.
-    pub(super) fn sync_wait_reason(&mut self, sid: &str, cx: &mut Cx) {
-        let task = match self.view_pauses.get(sid) {
+    /// A task's turn may run on `sid`.
+    pub(super) fn task_runs(&self, sid: &str) -> bool {
+        match self.view_pauses.get(sid) {
             Some(pauses) => pauses.iter().any(|p| !p.delivers),
             // A pause ends after a day at the latest, its turn may not.
             None => self.host.has_open_request(wire::HOST_WORK_PRINCIPAL, sid),
-        };
-        let rollback = self.rollback_next(sid);
-        let keys = self.pending.iter().any(|((s, _), pending)| {
+        }
+    }
+
+    /// A command, a `model` switch or a menu's Escape is on its way to the
+    /// terminal of `sid`.
+    pub(super) fn keys_go(&self, sid: &str) -> bool {
+        self.pending.iter().any(|((s, _), pending)| {
             let typed = match pending {
                 Pending::Delivered(_, detail) => *detail == DETAIL_SENT_AS_COMMAND,
                 Pending::Model(..) | Pending::CloseMenu(_) => true,
                 _ => false,
             };
             s == sid && typed
-        });
+        })
+    }
+
+    /// Tells the session host why the agent of `sid` takes no chat message
+    /// now, when that changed.
+    pub(super) fn sync_wait_reason(&mut self, sid: &str, cx: &mut Cx) {
+        let task = self.task_runs(sid);
+        let rollback = self.rollback_next(sid);
+        let keys = self.keys_go(sid);
         let Some(session) = session_of(cx, sid) else {
             return;
         };

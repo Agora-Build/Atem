@@ -36,16 +36,19 @@ use super::worker_protocol::{
     MAX_OUTPUT, WorkerMsg, WorkerRecord, WorkerSpec, b64, decode_broker, encode_worker,
     write_bytes,
 };
-use crate::chat::adapter::{AgentAdapter, AgentEvent, Capabilities, LogItem};
+use super::worker_shell::{self, InBox};
+use crate::chat::adapter::{AgentAdapter, AgentEvent, Capabilities, LogItem, Outcome};
 use crate::chat::approvals::Agent;
 use crate::chat::session::{ChatSession, State};
 use crate::pty_session::{FencedOutcome, PtyEvent, PtyHandle, PtyInput, SpawnSpec};
 use crate::session::{Provider, SessionId};
 use crate::session_protocol::host::{
-    DETAIL_MENU_NOT_CLOSED, DETAIL_MENU_OPEN, DETAIL_UNKNOWN_COMMAND, DETAIL_UNSENT_INPUT,
+    DETAIL_AGENT_BUSY, DETAIL_COMMAND_NOT_TAKEN, DETAIL_MENU_NOT_CLOSED, DETAIL_MENU_OPEN,
+    DETAIL_UNKNOWN_COMMAND, DETAIL_UNSENT_INPUT,
 };
 use crate::terminal_share::SharedTerminal;
 use anyhow::{Context, Result, anyhow, bail};
+use atem_client::commands::is_chat_command;
 use std::ffi::OsString;
 use std::io::Write;
 use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt};
@@ -693,6 +696,11 @@ struct Worker {
     menu_from: Option<u64>,
     /// A Send Anyway that runs.
     aside: Option<Aside>,
+    /// The `!` command from the chat that Claude Code runs.
+    run: Option<worker_shell::Run>,
+    /// One that the agent didn't take is taken out of its input box: the paste
+    /// to answer then, unless its broker is gone.
+    untaken: Option<(Option<u64>, worker_shell::Clear)>,
     /// The input box holds text that can be set aside, as last told to the
     /// broker.
     aside_offered: bool,
@@ -1028,6 +1036,8 @@ pub async fn serve(spec: WorkerSpec, listener: UnixListener, options: WorkerOpti
         commands: Commands::default(),
         menu_from: None,
         aside: None,
+        run: None,
+        untaken: None,
         aside_offered: false,
         stashed: false,
         stash_told: false,
@@ -1227,6 +1237,7 @@ impl Worker {
             sign_in: self.record.sign_in,
             credentials: self.cred.is_some(),
             commands: true,
+            shell: true,
         }
     }
 
@@ -1382,6 +1393,9 @@ impl Worker {
         }
         self.consume = None;
         self.commands.broker_gone();
+        if let Some((seq, _)) = &mut self.untaken {
+            *seq = None;
+        }
         self.next_asked = false;
         if let Some(entered) = &mut self.entered
             && entered.at.is_none()
@@ -1467,6 +1481,9 @@ impl Worker {
                         self.box_on_screen = seen.is_some();
                         self.commands.on_screen(seen, Instant::now());
                         let claude = matches!(self.adapter, Some(ChatAdapter::Claude(_)));
+                        if claude {
+                            self.claude_works(&contents);
+                        }
                         let boxed = claude && self.box_on_screen;
                         self.dialog_on_screen = !boxed && dialog(&contents);
                         if let Some(ChatAdapter::Codex(codex)) = self.adapter.as_mut() {
@@ -1592,6 +1609,10 @@ impl Worker {
         self.events = None;
         self.commands.exited();
         self.aside = None;
+        self.run = None;
+        if let Some((Some(seq), _)) = self.untaken.take() {
+            self.send(&consumed(seq, DETAIL_COMMAND_NOT_TAKEN));
+        }
         self.entered = None;
         self.kept_text.clear();
         self.poll_chat();
@@ -1672,7 +1693,7 @@ impl Worker {
         }
         let held = self.held_why().is_some();
         if matches!(message, BrokerMsg::Paste { .. } | BrokerMsg::Model { .. })
-            && self.commands.waits(Instant::now(), held)
+            && (self.commands.waits(Instant::now(), held) || self.clears_a_command())
         {
             self.commands.wait(message, self.input.input_count());
             return false;
@@ -1714,9 +1735,11 @@ impl Worker {
         // on is latched first).
         self.latch_dialogs();
         let mid_turn = matches!(&message, BrokerMsg::Paste { mid_turn: true, .. });
+        let shell = matches!(&message, BrokerMsg::Paste { text, command: true, .. }
+            if is_chat_command(text));
         if let BrokerMsg::Paste { seq, .. } | BrokerMsg::Model { seq, .. } = &message
             && let (Some(why), all) = self.holds_now()
-            && (all || mid_turn)
+            && (all || mid_turn || shell)
         {
             self.send(&consumed(*seq, why.consumed_text()));
             return false;
@@ -1725,6 +1748,13 @@ impl Worker {
             && self.chat.status().menu
         {
             self.send(&consumed(*seq, DETAIL_MENU_OPEN));
+            return false;
+        }
+        if let BrokerMsg::Paste { seq, .. } = &message
+            && shell
+            && let Some(why) = self.takes_no_shell_command()
+        {
+            self.send(&consumed(*seq, why));
             return false;
         }
         match message {
@@ -1762,6 +1792,7 @@ impl Worker {
                 bytes,
                 input_epoch,
                 not_after,
+                interrupt,
                 ..
             } => {
                 let result = write_bytes(&bytes)
@@ -1769,7 +1800,7 @@ impl Worker {
                     .and_then(|bytes| self.admit(input_epoch).map(|_| bytes));
                 match result {
                     Ok(bytes) => {
-                        self.typed_at_the_terminal(seq, &bytes);
+                        self.typed_at_the_terminal(seq, &bytes, interrupt);
                         match self.input.write_fenced(bytes, input_epoch, seq, not_after) {
                             Ok(()) => self.input_sent(),
                             Err(error) => self.send(&failed(seq, error.to_string())),
@@ -2002,11 +2033,22 @@ impl Worker {
     /// Terminal input on its way to the agent, counted already: whether it
     /// leaves a draft. Before the session starts `ChatSession::on_input` tells
     /// too, and a dialog or a question on the screen takes its answer.
-    fn typed_at_the_terminal(&mut self, seq: u64, bytes: &[u8]) {
+    /// `interrupt`: the app's Stop.
+    fn typed_at_the_terminal(&mut self, seq: u64, bytes: &[u8], interrupt: bool) {
         self.types(seq, bytes);
         let state = self.chat.status().state;
         let input_count = self.input.input_count();
         let counts = crate::pty_session::may_leave_a_draft(bytes);
+        if let Some(run) = &mut self.run {
+            if bytes == b"\x1b" {
+                run.escape(interrupt, Instant::now());
+            } else if counts {
+                run.typed();
+            }
+        }
+        if let Some((_, clear)) = self.untaken.as_mut().filter(|_| counts) {
+            clear.typed();
+        }
         if state == State::Unknown {
             if counts {
                 self.typed.on_input(bytes, input_count, false);
@@ -2036,7 +2078,13 @@ impl Worker {
         // Ctrl+S, before the screen shows what it did.
         self.stashed |= bytes.contains(&0x13) && self.program() == Some(Provider::Claude);
         let typing = std::mem::replace(&mut self.typing, counts && bytes != b"\x12");
-        let cleared = self.chat.on_key(bytes);
+        let cleared = match interrupt {
+            true => {
+                self.chat.on_interrupt();
+                false
+            }
+            false => self.chat.on_key(bytes),
+        };
         let emptied = if bytes == b"\x03" {
             // Between turns it empties the input, whatever that held, and so
             // it does once a turn was stopped before its answer; else it may
@@ -2390,17 +2438,20 @@ impl Worker {
     /// that waited for that, and the menu being closed.
     fn follow_commands(&mut self) {
         self.command_looked();
+        self.follow_shell();
         self.commands.rest(Instant::now());
         self.close_menu();
-        loop {
+        while !self.clears_a_command() {
             let held = self.held_why().is_some();
             let next = self.commands.next_waiting(Instant::now(), held);
             let Some((message, input_count)) = next else {
                 return;
             };
             self.hold_prompts();
+            // Or a command's text stands in the box.
+            let unsent = self.typed.since(input_count) || self.chat.has_put_back();
             if let BrokerMsg::Paste { seq, .. } | BrokerMsg::Model { seq, .. } = &message
-                && self.typed.since(input_count)
+                && unsent
             {
                 // The text would be joined to what was typed meanwhile.
                 self.send(&consumed(*seq, DETAIL_UNSENT_INPUT));
@@ -2421,8 +2472,20 @@ impl Worker {
         self.hold_prompts();
         let Looked { look, ran, left } = looked;
         let answers = look.answers();
+        let program = self.program().filter(|_| is_chat_command(&look.text));
         if ran {
+            let runs = program == Some(Provider::Claude);
+            let run = runs.then(|| worker_shell::Run::new(&look.text, Instant::now()));
             self.command_ran(look.request_id, look.text, look.at_ms);
+            if run.is_some() {
+                self.run = run;
+                self.claude_works(&self.parser.screen().contents());
+            }
+        } else if let Some(program) = program {
+            // Answered once its text is out of the box.
+            let clear = worker_shell::Clear::new(&look.text, program, Instant::now());
+            self.untaken = Some((answers, clear));
+            return self.follow_shell();
         } else if left {
             self.press(CLEAR_KEYS);
         }
@@ -2438,15 +2501,109 @@ impl Worker {
     /// A command sent from the chat ran: its message, here and at the
     /// broker, before what the agent does for it.
     fn command_ran(&mut self, request_id: String, text: String, at_ms: i64) {
-        let item = LogItem::Command {
+        self.tell_chat(vec![LogItem::Command {
             request_id,
             text,
             at_ms,
-        };
+        }]);
+    }
+
+    /// What the worker itself has to say of the chat, here and at the broker.
+    fn tell_chat(&mut self, items: Vec<LogItem>) {
         let input_count = self.typed.sent(self.input.input_count());
-        self.chat.on_log(item.clone(), now_ms(), input_count);
-        self.chat_backlog.push(Vec::new(), vec![item], input_count);
+        for item in &items {
+            self.chat.on_log(item.clone(), now_ms(), input_count);
+        }
+        self.chat_backlog.push(Vec::new(), items, input_count);
         self.flush_chat(false);
+    }
+
+    // ── `!` commands from the chat (`worker_shell`) ──
+
+    /// Why the agent takes no `!` command now, if so: it would keep it for later,
+    /// or run something else.
+    fn takes_no_shell_command(&self) -> Option<&'static str> {
+        let in_box = || worker_shell::in_box(self.parser.screen(), self.program()?);
+        if !self.chat.takes_prompt() {
+            Some(DETAIL_AGENT_BUSY)
+        } else if self.chat.has_unsent_input(self.input.input_count()) {
+            Some(DETAIL_UNSENT_INPUT)
+        } else {
+            match in_box() {
+                Some(InBox::Empty) => None,
+                Some(_) => Some(DETAIL_UNSENT_INPUT),
+                // Something took the box's place.
+                None => Some(DETAIL_MENU_OPEN),
+            }
+        }
+    }
+
+    /// Claude Code drew `contents`.
+    fn claude_works(&mut self, contents: &str) {
+        let (works, now) = (
+            crate::chat::claude::works_on_screen(contents),
+            Instant::now(),
+        );
+        if works {
+            self.commands.works(now);
+        }
+        if let Some(run) = &mut self.run {
+            run.on_screen(works, now);
+        }
+    }
+
+    /// A `!` command's text is, or may come back, in the input box: a message
+    /// for the agent would join it, and run.
+    fn clears_a_command(&self) -> bool {
+        self.untaken.is_some() || self.run.as_ref().is_some_and(|run| run.holds_messages())
+    }
+
+    /// The `!` command that runs, or one whose text is taken out of the box.
+    fn follow_shell(&mut self) {
+        let now = Instant::now();
+        let in_box = |program| worker_shell::in_box(self.parser.screen(), program);
+        let seen = (self.untaken.is_some() || self.run.is_some())
+            .then(|| self.program().and_then(in_box))
+            .flatten();
+        if let Some((_, clear)) = &mut self.untaken {
+            match clear.step(seen.as_ref(), now) {
+                Some(worker_shell::Step::Press(key)) => self.press(key),
+                Some(worker_shell::Step::Over { left }) => {
+                    let answers = self.untaken.take().and_then(|(seq, _)| seq);
+                    if left {
+                        self.tell_chat(vec![LogItem::LeftInInput]);
+                    }
+                    if let Some(seq) = answers {
+                        self.send(&consumed(seq, DETAIL_COMMAND_NOT_TAKEN));
+                    }
+                }
+                None => {}
+            }
+            return;
+        }
+        let Some((turn_id, recorded)) = self.chat.open_shell() else {
+            // Its end was read.
+            self.run = None;
+            return;
+        };
+        let step = (self.run.as_mut()).and_then(|run| run.step(seen, recorded, now));
+        match step {
+            Some(worker_shell::Do::Press(key)) => self.press(key),
+            Some(worker_shell::Do::Over { stopped, left }) => {
+                self.run = None;
+                let mut ended = vec![LogItem::TurnEnded {
+                    turn_id,
+                    outcome: match stopped {
+                        true => Outcome::Interrupted,
+                        false => Outcome::Done,
+                    },
+                    at_ms: now_ms(),
+                }];
+                ended.extend(left.then_some(LogItem::LeftInInput));
+                self.tell_chat(ended);
+            }
+            None => {}
+        }
     }
 
     /// Goes on closing the menu, if that was asked.

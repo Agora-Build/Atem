@@ -391,3 +391,66 @@ fn a_menu_under_an_approval_is_not_closed() {
         Some(Close::Over(vec![7], false))
     );
 }
+
+/// `!ls -l` was typed and written at `t`, the box still empty.
+fn shell(t: Instant) -> Commands {
+    let mut c = Commands::default();
+    c.on_screen(Some(""), t);
+    c.typed(1, "r1".into(), "!ls -l".into(), 5);
+    assert!(c.written(1, t));
+    c
+}
+
+/// A `!` command ran once the agent says that it works, began a turn or wrote
+/// the command down; else when it isn't in the box after 2 s.
+#[test]
+fn a_shell_command_that_was_taken() {
+    let t = Instant::now();
+    let mut c = shell(t);
+    c.works(t);
+    assert_eq!(ran(&mut c, t + ms(100)), None, "it said so before");
+    c.works(t + ms(150));
+    assert_eq!(ran(&mut c, t + ms(150)), Some(true));
+
+    let begins = LogItem::TurnStarted {
+        turn_id: "t".into(),
+    };
+    let wrote = |text: &str| LogItem::Shell {
+        id: "u".into(),
+        turn_id: "t".into(),
+        text: text.into(),
+        created_at_ms: 6,
+    };
+    for item in [begins, wrote("! ls -l")] {
+        let mut c = shell(t);
+        c.read(&[], &[item]);
+        assert_eq!(ran(&mut c, t + ms(50)), Some(true));
+    }
+    let mut c = shell(t);
+    c.read(&[], &[wrote("!ls"), user("!ls -l")]);
+    assert_eq!(ran(&mut c, t + LOOK - ms(1)), None);
+    assert_eq!(ran(&mut c, t + LOOK), Some(true));
+}
+
+/// It opens no menu: a box that is gone while it runs means something else.
+#[test]
+fn a_shell_command_opens_no_menu() {
+    let t = Instant::now();
+    let mut c = shell(t);
+    c.on_screen(None, t + ms(50));
+    assert!(!c.menu(t + ms(1000), false));
+    assert_eq!(ran(&mut c, t + ms(1000)), None);
+}
+
+/// One that stands in the box in shell mode, whose `!` is the box's own.
+#[test]
+fn a_shell_command_that_was_left() {
+    let t = Instant::now();
+    let mut c = shell(t);
+    c.on_screen(Some("ls -l"), t + ms(50));
+    c.works(t + ms(60));
+    assert!(c.waits(t + ms(100), false), "messages wait");
+    assert!(c.looked(t + LOOK - ms(1), false).is_none());
+    let looked = c.looked(t + LOOK, false).expect("known");
+    assert!(!looked.ran && looked.left);
+}
