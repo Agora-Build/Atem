@@ -72,7 +72,10 @@
 #                       else interrupts the running turn, else opens the
 #                       rewind menu ("rewind"); while a file `deaf` exists, a
 #                       menu takes no Escape. What `ask-<n>` asks stands in the
-#                       box's place until it is answered, by the hook or here
+#                       box's place until it is answered, by the hook or here,
+#                       and what is pasted meanwhile goes into it ("into the
+#                       question <text>")
+#   narrow              beside `box`: a question's last line is broken in two
 #   stash               beside `box`: keys typed go into the box, and an Enter
 #                       there sends it ("typed <text>"). A "/" line has the list of commands on
 #                       the box, over the row that says "draft stashed". Ctrl+S sets its text aside ("stashed
@@ -357,9 +360,10 @@ def dialog_lines(request):
     if request["tool_name"] == "AskUserQuestion":
         first = given["questions"][0]
         rows = ["  %d. %s" % (i + 1, o["label"]) for i, o in enumerate(first["options"])]
+        end = "\r\n  " if os.path.exists(os.path.join(ctl, "narrow")) else " "
         return ["  Ask", "  " + first["question"]] + rows + [
             "  %d. Type something else" % (len(rows) + 1),
-            "  \u2191/\u2193 to navigate \u00b7 enter to select \u00b7 esc to cancel"]
+            "  \u2191/\u2193 to navigate \u00b7 enter to select \u00b7 esc to" + end + "cancel"]
     if request["tool_name"] == "ExitPlanMode":
         return ["  Here is Claude's plan:"] + given["plan"].split("\n") + [
             "  Would you like to proceed?", "  1. Yes, and use auto mode",
@@ -581,6 +585,9 @@ while True:
                 time.sleep(0.02)
             if menu:
                 events.write("into the menu %s\n" % text)
+                continue
+            if dialogs:
+                events.write("into the question %s\n" % text)
                 continue
             text, in_box = in_box + text, ""
             text_taken()

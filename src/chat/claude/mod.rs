@@ -118,8 +118,15 @@ impl ClaudeAdapter {
 /// approvals; it only ever adds a hold. A question ("Which one do you want to
 /// use?") is `question_on_screen`'s.
 pub fn dialog_on_screen(text: &str) -> bool {
-    let lower = text.to_ascii_lowercase();
-    lower.contains("esc to cancel") && lower.contains("do you want to") && !question_on_screen(text)
+    let said = words(text);
+    said.contains("esc to cancel") && said.contains("do you want to") && !question_on_screen(text)
+}
+
+/// What stands on the screen as one line in lower case: a narrow terminal breaks
+/// a dialog's lines anywhere between two words.
+fn words(text: &str) -> String {
+    let words: Vec<&str> = text.split_whitespace().collect();
+    words.join(" ").to_ascii_lowercase()
 }
 
 /// The lines of Claude Code's input box, while it is on the screen: from the
@@ -199,10 +206,10 @@ const QUESTION_ON_SCREEN: [&[&str]; 5] = [
 /// held. A backstop beside the question tool call's hooks;
 /// it only ever adds a hold.
 pub fn question_on_screen(text: &str) -> bool {
-    let text = text.to_ascii_lowercase();
+    let said = words(text);
     QUESTION_ON_SCREEN
         .iter()
-        .any(|lines| lines.iter().all(|line| text.contains(line)))
+        .any(|lines| lines.iter().all(|line| said.contains(line)))
 }
 
 /// A new chat directory under `root` and the arguments Claude needs for it
@@ -525,6 +532,11 @@ mod tests {
         assert_eq!(chat.status().state, State::Ready);
     }
 
+    /// `screen` in a terminal that has room for one word in a line.
+    fn narrow(screen: &str) -> String {
+        screen.replace(' ', "\n  ")
+    }
+
     #[test]
     fn claudes_dialog_on_screen_is_recognized() {
         let pane = fs::read_to_string(concat!(
@@ -544,9 +556,8 @@ mod tests {
             assert!(dialog_on_screen(&pane), "{name}");
         }
         // 2.1.358's words, from the picture in Claude Code's documentation.
-        assert!(dialog_on_screen(
-            "Bash command\nRun the test suite\nnpm test\nDo you want to proceed?\n❯ 1. Yes\n  4. No\n\ntab to amend · esc to cancel"
-        ));
+        let asks = "Bash command\nRun the test suite\nnpm test\nDo you want to proceed?\n❯ 1. Yes\n  4. No\n\ntab to amend · esc to cancel";
+        assert!(dialog_on_screen(asks) && dialog_on_screen(&narrow(asks)));
         assert!(!dialog_on_screen("● Done.\n❯ \n? for shortcuts"));
         assert!(!dialog_on_screen("Do you want to continue? I can go on."));
         for keys in ["Enter to select", "enter to select"] {
@@ -568,8 +579,10 @@ mod tests {
             "  Ask  Tea   Cup   Submit\n  Which tea?\n  ❯ 1. Green\n    2. Black\n    3. Type something else\n  ↑/↓ to navigate · ←/→ to switch · enter to select · esc to cancel",
             "   Ready to code?\n   Here is Claude's plan:\n   1. Boil water\n   Would you like to proceed?\n   ❯ 1. Yes, and use auto mode\n     2. Yes, manually approve edits\n     3. Tell Claude what to change\n        shift+tab to approve with this feedback\n   ctrl+g to edit in Vim · ~/.claude/plans/tea.md · esc to cancel",
         ] {
-            assert!(question_on_screen(screen), "{screen}");
-            assert!(!dialog_on_screen(screen), "{screen}");
+            for screen in [screen, &narrow(screen)] {
+                assert!(question_on_screen(screen), "{screen}");
+                assert!(!dialog_on_screen(screen), "{screen}");
+            }
         }
         assert!(!question_on_screen(
             "● Would you like to proceed?\n───\n❯ \n───\n  ⏸ manual mode on · ? for shortcuts"

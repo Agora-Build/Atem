@@ -728,7 +728,8 @@ struct Worker {
     /// The session has a chat adapter (from its launch; told in `hello`).
     has_chat: bool,
     /// Approvals reported open: the only source of Codex's waiting status.
-    /// `true`: a question or a plan.
+    /// Claude's stay while their dialog may be up (`Approvals::stands`). `true`: a
+    /// question or a plan.
     open_approvals: std::collections::HashMap<String, bool>,
     /// The agent's waiting permission prompts (`worker_approvals`).
     approvals: Option<Approvals>,
@@ -1588,6 +1589,9 @@ impl Worker {
         self.poll_chat();
         if let Some(mut approvals) = self.approvals.take() {
             let events = approvals.process_ended();
+            for id in approvals.take_gone() {
+                self.approval_over(&id);
+            }
             self.send_approval_events(events);
         }
         // The approvals are done with the session directory: the adapter
@@ -2594,6 +2598,9 @@ impl Worker {
             events.extend(a.on_screen(dialog, self.box_on_screen));
         }
         let hint = a.take_answer_hint();
+        for id in a.take_gone() {
+            self.approval_over(&id);
+        }
         self.send_approval_events(events);
         if hint {
             self.answer_hint();
@@ -2606,6 +2613,18 @@ impl Worker {
         self.send(&WorkerMsg::Notice {
             text: super::worker_protocol::ANSWER_HINT.into(),
         });
+    }
+
+    /// The approval and its dialog are over: they hold no prompt any more.
+    fn approval_over(&mut self, request_id: &str) {
+        let asked = self.open_approvals.remove(request_id) == Some(true);
+        let more = self.open_approvals.values().any(|asks| *asks);
+        if let Some(ChatAdapter::Claude(claude)) = self.adapter.as_mut()
+            && asked
+            && !more
+        {
+            claude.questions_over();
+        }
     }
 
     fn send_approval_events(&mut self, events: Vec<ApprovalEvent>) {
@@ -2623,13 +2642,10 @@ impl Worker {
                 }
                 ApprovalEvent::Closed { request_id, .. }
                 | ApprovalEvent::Applied { request_id, .. } => {
-                    let asked = self.open_approvals.remove(request_id) == Some(true);
-                    let more = self.open_approvals.values().any(|asks| *asks);
-                    if let Some(ChatAdapter::Claude(claude)) = self.adapter.as_mut()
-                        && asked
-                        && !more
-                    {
-                        claude.questions_over();
+                    // Its dialog may be up still, and holds until it is gone.
+                    let stands = |a: &Approvals| a.stands(request_id);
+                    if !self.approvals.as_ref().is_some_and(stands) {
+                        self.approval_over(request_id);
                     }
                 }
                 ApprovalEvent::AutoAllowed { .. }

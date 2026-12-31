@@ -1174,8 +1174,12 @@ and a failure is a session notice (Codex starts anyway).
   screen. The worker looks at every pass (`Approvals::on_screen`): a dialog marks
   the requests that wait as shown, and the box alone, without a dialog, for 2 s
   (`BOX_BACK`) closes them. A menu or the transcript view shows neither, so it
-  closes nothing; a dialog whose words Atem doesn't know marks nothing. Such a
-  request waits until the main agent that made it finishes its turn, which it
+  closes nothing; a dialog whose words Atem doesn't know marks nothing. A card
+  that ends `timed_out`, `released` or `not_delivered` says nothing of the
+  dialog, which takes the next Enter: the request holds prompts on
+  (`Approvals::stands`) until the box, a question's result, the turn's end or the
+  person at the terminal says that it is gone. A request whose dialog marks
+  nothing waits until the main agent that made it finishes its turn, which it
   can't while a call of its own waits. That is a
   `Stop` of the request's `session_id`, without `agent_id`, later than the
   request, whose `background_tasks` has only `shell`, `monitor` and

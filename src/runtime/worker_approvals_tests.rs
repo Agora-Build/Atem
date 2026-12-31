@@ -593,6 +593,100 @@ fn a_decision_not_taken_yet_goes_with_the_dialog() {
     sleeper.wait().unwrap();
 }
 
+const DAY: u64 = 24 * 60 * 60 * 1000;
+
+/// A card that ends without an answer says nothing of its dialog: the request
+/// stands on until the call's result, the end of the main agent's turn, the box
+/// back on the screen or the person at the terminal says that it is gone.
+#[test]
+fn a_dialog_that_outlives_its_card_stands_on() {
+    let refused = applied("q", ApplyOutcome::NotDelivered);
+    let timed_out = closed("q", ApprovalCloseReason::TimedOut);
+    let released = closed("q", ApprovalCloseReason::Released);
+    let answered_here = closed("q", ApprovalCloseReason::AnsweredTerminal);
+    let asked = question("Tea or coffee?", None);
+    for (end, reported) in [
+        ("timed out", &timed_out),
+        ("released", &released),
+        ("withdrawn", &refused),
+        ("refused", &refused),
+    ] {
+        for gone in ["result", "turn", "box", "person"] {
+            let s = Session::new();
+            let mut a = watcher(&s, Agent::Claude).with_box_back(Duration::ZERO);
+            let mut hook = s.fake_request("q", &asked.to_string());
+            if end == "timed out" {
+                mtime_ms_ago(&s.approvals().join("req-q.json"), DAY - 2000);
+            }
+            events(&mut a, true);
+            a.on_screen(true, false);
+            let ended = match end {
+                "timed out" => {
+                    hook.kill().unwrap();
+                    hook.wait().unwrap();
+                    a.poll(true, Vec::new())
+                }
+                "refused" => {
+                    let bare = a.decide("q", ApprovalDecision::AllowOnce, None, None, None, None);
+                    bare.into_iter().collect()
+                }
+                _ => {
+                    if end == "withdrawn" {
+                        a.decide("q", ApprovalDecision::Deny, None, None, None, None);
+                    }
+                    a.release("q");
+                    a.poll(true, Vec::new())
+                }
+            };
+            assert_eq!(ended, std::slice::from_ref(reported), "{end}");
+            assert!(a.poll(true, Vec::new()).is_empty());
+            assert!(a.on_screen(true, false).is_empty());
+            assert!(a.stands("q") && a.take_gone().is_empty(), "{end}");
+            let said = match gone {
+                "result" => {
+                    s.post(&answered(&asked, "Tea"));
+                    a.poll(true, Vec::new())
+                }
+                "turn" => a.poll(true, vec![finished("s1", now_ms())]),
+                "box" => a.on_screen(false, true),
+                _ => a.answered_here(),
+            };
+            assert!(!a.stands("q"), "{end}, {gone}");
+            // A refused answer left the request open: it ends as any other.
+            if end == "refused" {
+                assert_eq!(said, std::slice::from_ref(&answered_here), "{gone}");
+            } else {
+                assert!(said.is_empty(), "{end}, {gone}: {said:?}");
+                assert_eq!(a.take_gone(), ["q"], "{end}, {gone}");
+            }
+            let _ = hook.kill();
+            hook.wait().unwrap();
+            assert!(drained(&mut a).is_empty());
+            assert!(s.files().is_empty(), "{end}, {gone}: {:?}", s.files());
+        }
+    }
+}
+
+/// The dialog of a card that ended may come only then: the box that was on the
+/// screen before doesn't say that it is gone.
+#[test]
+fn a_box_from_before_says_nothing_of_a_dialog() {
+    const BACK: Duration = Duration::from_millis(150);
+    let s = Session::new();
+    let mut a = watcher(&s, Agent::Claude).with_box_back(BACK);
+    let hook = s.hook("claude", 30, SECRET_BASH);
+    let id = request_id(&events(&mut a, true)[0]);
+    a.on_screen(false, true);
+    std::thread::sleep(BACK * 2);
+    a.release(&id);
+    assert_eq!(printed(hook), "");
+    a.on_screen(false, true);
+    assert!(a.stands(&id));
+    std::thread::sleep(BACK * 2);
+    a.on_screen(false, true);
+    assert_eq!(a.take_gone(), [id]);
+}
+
 /// Claude Code shows its dialog whether or not the runtime runs: its hook waits
 /// on, and the next broker hears of the same approval.
 #[test]
@@ -617,7 +711,6 @@ fn claudes_request_waits_for_the_next_broker() {
 /// in the last seconds, and a hook that ends then timed out.
 #[test]
 fn claude_waits_a_day() {
-    const DAY: u64 = 24 * 60 * 60 * 1000;
     let s = Session::new();
     let mut a = watcher(&s, Agent::Claude);
     let mut ask = |ago: u64| {
@@ -1095,6 +1188,8 @@ fn a_hook_ending_with_our_decision_untaken() {
         let _ = sleeper.kill();
         let _ = sleeper.wait();
         assert_eq!(events(&mut a, true), vec![closed(&id, reason)]);
+        a.answered_here();
+        assert!(drained(&mut a).is_empty());
         assert!(s.files().is_empty(), "{:?}", s.files());
     }
 }

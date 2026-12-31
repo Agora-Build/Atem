@@ -34,6 +34,10 @@
 //! without a decision (killed, as Claude Code does at Esc, or at its timeout) →
 //! `interrupted` / `timed_out`; the agent exited → `process_ended`.
 //!
+//! A card of Claude's that ends `timed_out`, `released` or `not_delivered` says
+//! nothing of its dialog, which would take the Enter of a chat prompt: the request
+//! holds prompts (`stands`) until one of the ends above comes for the dialog.
+//!
 //! With several dialogs waiting, the screen doesn't say which one was answered:
 //! all of them close once none is up. So an approval may close late, never
 //! while its dialog waits.
@@ -184,6 +188,10 @@ enum State {
         claim_ms: i64,
         until: Instant,
     },
+    /// Claude: done for the broker without an answer. The dialog may still be up,
+    /// and takes the next Enter: it ends as a waiting request does, and its files
+    /// stay until then (without them no hook notes a tool's result).
+    Standing,
     /// Done for the broker (released, closed or applied); only the files
     /// are left to clean up once the hook is gone.
     Released,
@@ -251,6 +259,8 @@ pub struct Approvals {
     /// or their hook ended without one): Codex shows its own dialog for
     /// each.
     released: Vec<CodexDialog>,
+    /// Claude: see `take_gone`.
+    gone: Vec<String>,
     /// Codex: the Atem session rules of this agent process, oldest first.
     rules: Vec<Kept>,
     /// A result like a waiting request's call came (`take_answer_hint`).
@@ -334,6 +344,7 @@ impl Approvals {
             codex_session: None,
             queued: Vec::new(),
             released: Vec::new(),
+            gone: Vec::new(),
             rules: Vec::new(),
             answer_hint: false,
             box_since: None,
@@ -518,6 +529,34 @@ impl Approvals {
         }
     }
 
+    /// `id` is done for the broker, and nobody answered it.
+    fn unanswered(&mut self, id: &str) {
+        let reported = self.waiting.get(id).is_some_and(|w| w.reported);
+        if self.agent == Agent::Claude && reported {
+            self.set(id, State::Standing);
+            // A dialog may only come now: the box counts from here on.
+            self.box_since = None;
+        } else {
+            self.set(id, State::Released);
+        }
+    }
+
+    /// The hook of `id` ended without a decision: Claude ends it with its dialog
+    /// (Esc), while a timeout says nothing of the dialog.
+    fn hook_gone(&mut self, id: &str, reason: ApprovalCloseReason) {
+        match reason {
+            ApprovalCloseReason::TimedOut => self.unanswered(id),
+            _ => self.set(id, State::Released),
+        }
+    }
+
+    /// Claude: the dialog of `id` may be up, also after its card ended: until
+    /// [`Approvals::take_gone`] names it.
+    pub fn stands(&self, id: &str) -> bool {
+        let state = self.waiting.get(id).map(|w| &w.state);
+        self.agent == Agent::Claude && state.is_some_and(|state| *state != State::Released)
+    }
+
     /// "No decision" for `id`; a decision not taken yet is withdrawn first
     /// (`not_delivered`), a taken one is judged as it is. A reported open
     /// one closes `released`, so the broker drops its card even when the
@@ -532,7 +571,7 @@ impl Approvals {
             State::Open => {
                 self.released.extend(to_dialog);
                 self.write_decision(id, "");
-                self.set(id, State::Released);
+                self.unanswered(id);
                 if reported {
                     self.queued.push(Event::Closed {
                         request_id: id.into(),
@@ -544,7 +583,7 @@ impl Approvals {
                 if self.withdraw(id) {
                     self.released.extend(to_dialog);
                     self.write_decision(id, "");
-                    self.set(id, State::Released);
+                    self.unanswered(id);
                     self.queued.push(Event::Applied {
                         request_id: id.into(),
                         outcome: ApplyOutcome::NotDelivered,
@@ -553,7 +592,7 @@ impl Approvals {
                     self.claimed(id, allow, deny);
                 }
             }
-            State::Claimed { .. } | State::Released => {}
+            State::Claimed { .. } | State::Standing | State::Released => {}
         }
     }
 
@@ -618,6 +657,10 @@ impl Approvals {
             let answered = match w.state.clone() {
                 State::Open => true,
                 State::Decided { .. } => self.withdraw(&id),
+                State::Standing => {
+                    self.dialog_gone(&id);
+                    false
+                }
                 State::Claimed { .. } | State::Released => false,
             };
             if answered {
@@ -634,6 +677,17 @@ impl Approvals {
         out
     }
 
+    fn dialog_gone(&mut self, id: &str) {
+        self.set(id, State::Released);
+        self.gone.push(id.into());
+    }
+
+    /// Claude: the requests whose dialog outlived their card and is gone now,
+    /// since the last call.
+    pub fn take_gone(&mut self) -> Vec<String> {
+        std::mem::take(&mut self.gone)
+    }
+
     /// The requests that still wait, as a new broker hears of them (Claude).
     pub fn again(&self) -> Vec<Event> {
         let waiting = self.waiting.iter();
@@ -647,7 +701,7 @@ impl Approvals {
     /// (`dialog`: a permission's, a question's or a plan's), its input box, or
     /// neither. A dialog stands in the box's place, so with the box back every
     /// request whose dialog was up has its answer from the terminal; ours, not
-    /// taken yet, is withdrawn.
+    /// taken yet, is withdrawn. So are the dialogs that outlived their cards gone.
     pub fn on_screen(&mut self, dialog: bool, input_box: bool) -> Vec<Event> {
         if dialog {
             self.waiting.values_mut().for_each(|w| w.shown = true);
@@ -659,7 +713,7 @@ impl Approvals {
         if self.box_since.get_or_insert_with(Instant::now).elapsed() < self.box_back {
             return Vec::new();
         }
-        self.answered(|w| w.shown)
+        self.answered(|w| w.shown || w.state == State::Standing)
     }
 
     /// The broker's `release_approval` (the host closed it): "no decision".
@@ -764,7 +818,8 @@ impl Approvals {
         for id in ids {
             let w = &self.waiting[&id];
             let reported = w.reported;
-            match w.state.clone() {
+            let state = w.state.clone();
+            match state {
                 State::Open | State::Decided { .. } if reported => out.push(Event::Closed {
                     request_id: id.clone(),
                     reason: ApprovalCloseReason::ProcessEnded,
@@ -773,9 +828,10 @@ impl Approvals {
                     request_id: id.clone(),
                     outcome: ApplyOutcome::Unknown,
                 }),
+                State::Standing => self.dialog_gone(&id),
                 _ => {}
             }
-            if matches!(w.state, State::Open | State::Decided { .. }) {
+            if matches!(state, State::Open | State::Decided { .. }) {
                 self.withdraw(&id);
                 self.write_decision(&id, "");
             }
@@ -1133,6 +1189,7 @@ impl Approvals {
             .filter(|_| matches!(ev, Evidence::TurnEnded { .. }));
         match w.state.clone() {
             State::Released => {}
+            State::Standing => self.dialog_gone(id),
             State::Open => {
                 self.released.extend(to_dialog);
                 if reported {
@@ -1205,7 +1262,10 @@ impl Approvals {
                             reason: gone,
                         });
                     }
-                    done.push(id);
+                    self.hook_gone(&id, gone);
+                    if !self.stands(&id) {
+                        done.push(id);
+                    }
                 }
                 // Ended without taking our decision (killed, or at its
                 // timeout).
@@ -1216,7 +1276,10 @@ impl Approvals {
                             request_id: id.clone(),
                             reason: gone,
                         });
-                        done.push(id);
+                        self.hook_gone(&id, gone);
+                        if !self.stands(&id) {
+                            done.push(id);
+                        }
                     } else {
                         self.claimed(&id, allow, deny);
                         out.append(&mut self.queued);
