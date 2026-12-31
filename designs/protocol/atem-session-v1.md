@@ -4172,8 +4172,8 @@ readers of its own.
   attachment opens a new channel.
 - `features`: §A's: the nine first ones, `session.model`,
   `session.last_message`, `chat.queue` and `chat.task_turns`, plus
-  `membership.carry`, `push.sealed`, `approval.seen`, `grant.revoke` and
-  `recovery.wait`; with hosting on, host-work-v1's features too
+  `membership.carry`, `push.sealed`, `approval.seen`, `grant.revoke`,
+  `recovery.wait` and `host.commands`; with hosting on, host-work-v1's features too
   (host-work-v1 §11).
 - An r9 session op of a feature the host doesn't advertise is refused
   `unsupported_version` with no effect (as §A refuses an op of a feature it
@@ -6023,10 +6023,11 @@ know, and says so.
 | code | detail | when |
 |---|---|---|
 | `forbidden` | `needs control`, `needs manage` | the device lacks the right |
-| `forbidden` | `commands are off on this host` | the switch is off |
+| `forbidden` | `commands are off on this host` | the switch is off; for every request but `commands_set` |
 | `forbidden` | `the signature doesn't fit` | the signature, the signer, the account, the host or the channel isn't right, or the list is frozen |
 | `busy` | `a command runs already` | one at a time in a session |
-| `stale_target` | | the session's process is another one, or there is no such run |
+| `busy` | `the switch can't be stored`, or none | the host couldn't write its switch, or too many requests wait |
+| `stale_target` | | the session's process is another one, or there is no such run (any more) |
 | `request_id_reused` | | the `run_id` was used for another statement |
 | `unknown_session`, `session_closed` | | as for a prompt |
 | `invalid_request` | the reader's reason, or the field | the message or the statement breaks a rule, or `from` is above `size` |
@@ -6038,13 +6039,15 @@ know, and says so.
   it. It has no input and no terminal.
 - It gets a process group of its own. Stop, and the 30 minutes, send the group
   TERM and three seconds later KILL. A program that leaves the group on purpose
-  goes on.
+  goes on. A run is over when its shell ended and its output is closed.
 - Closing the session stops its command. A restart of Atem's runtime ends it.
   Losing the connection doesn't.
-- Turning the switch off stops what runs. A device that loses `control` can
-  start nothing more; what it started goes on, and another device can stop it.
+- Turning the switch off stops what runs. A device that loses `control` loses
+  its channel (R9.8) and can start nothing more; what it started goes on, and
+  another device can stop it.
 - The switch is state of the host, in no file the owner edits. A new pairing
-  turns it off. `atem config` shows it and can turn it off, not on.
+  turns it off. `atem config show` shows it, and `atem config set commands off`
+  turns it off; nothing on the host turns it on.
 - Runs are in memory only. The log has a run's id, the device and how it ended,
   never the command or its output.
 
