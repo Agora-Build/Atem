@@ -2460,8 +2460,8 @@ pub fn load_read(message_json: String) -> JsResult<JsValue> {
 // ------------------------------------------------- the owner's commands
 
 /// Why a text can't be run (`commands::command_text_problem`): `"empty"`,
-/// `"too_long"`, `"control_character"`, `"hidden_character"` or
-/// `"other_space"`, the first that applies; `null`: it can.
+/// `"too_long"`, `"control_character"`, `"hidden_character"`, `"other_space"`
+/// or `"blank_after_backslash"`, the first that applies; `null`: it can.
 #[wasm_bindgen(js_name = commandTextProblem)]
 pub fn command_text_problem(text: String) -> JsResult<JsValue> {
     to_js(&crate::commands::command_text_problem(text))

@@ -144,6 +144,7 @@ fn a_text_says_why_it_cant_run() {
             "control_character" => CommandTextProblem::ControlCharacter,
             "hidden_character" => CommandTextProblem::HiddenCharacter,
             "other_space" => CommandTextProblem::OtherSpace,
+            "blank_after_backslash" => CommandTextProblem::BlankAfterBackslash,
             other => panic!("{other}"),
         });
         let got = command_text_problem(s(&case["text"]));

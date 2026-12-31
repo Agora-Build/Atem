@@ -238,6 +238,7 @@ fn problem_name(problem: TextProblem) -> &'static str {
         TextProblem::ControlCharacter => "control_character",
         TextProblem::HiddenCharacter => "hidden_character",
         TextProblem::OtherSpace => "other_space",
+        TextProblem::BlankAfterBackslash => "blank_after_backslash",
     }
 }
 
@@ -249,7 +250,7 @@ fn the_vectors_texts() {
         let problem = check_text(s(&case["text"])).err().map(problem_name);
         assert_eq!(problem, case["problem"].as_str(), "{}", case["name"]);
     }
-    assert_eq!(all(&v["texts"]).len(), 108);
+    assert_eq!(all(&v["texts"]).len(), 144);
 }
 
 /// Every character there is that shows as nothing or as a space is refused
@@ -298,7 +299,7 @@ fn the_vectors_statements_the_reader_refuses() {
         let read = Command::parse(&unhex(&case["statement"]));
         assert_eq!(read, Err(s(&case["why"])), "{}", case["name"]);
     }
-    assert_eq!(all(&v["parse_refused"]).len(), 37);
+    assert_eq!(all(&v["parse_refused"]).len(), 38);
 }
 
 /// Refused before the person is asked.
@@ -314,7 +315,7 @@ fn the_vectors_requests_the_builder_refuses() {
             case["name"]
         );
     }
-    assert_eq!(all(&v["requests_refused"]).len(), 11);
+    assert_eq!(all(&v["requests_refused"]).len(), 12);
 }
 
 #[test]
