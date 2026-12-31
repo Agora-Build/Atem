@@ -1698,8 +1698,9 @@ string naming how the prompt meets a busy agent:
   nothing to take over. Held by another device it is `lease_held`, as any Send
   (§F).
 - **Order.** While a message is kept, later ones line up behind it, whoever sent
-  them. Tasks and other agents' messages wait until none is kept. A device that
-  takes control after a message was taken doesn't hold it back.
+  them. Tasks and other agents' messages wait until none is kept; only a
+  rollback task goes before the messages (host-work-v1 §4 "Dispatch"). A device
+  that takes control after a message was taken doesn't hold it back.
 - **Never kept**, refused as a prompt is (§6, §F): a sender without the right
   (`forbidden`), the lease (`lease_held`, `stale_lease`), a text over 32 KiB or
   one that starts with `!` (`invalid_request` with `acquire`, else `rejected`),
@@ -1741,7 +1742,7 @@ wait for the same thing.
 
 | `reason` | the agent |
 |---|---|
-| `task` | runs a task, whoever sent it (its turn may run, also after a restart). A turn that only takes something in, such as another agent's message, a reply or a result, is no task: the message joins it as any working turn |
+| `task` | runs a task, whoever sent it (its turn may run, also after a restart). A turn that only takes something in, such as another agent's message, a reply or a result, is no task: the message joins it as any working turn. Also while a rollback task runs next, which goes before the messages |
 | `typing` | has text in its terminal's input that nobody has sent, which the message would join; also a draft set aside in Claude Code (Ctrl+S), which it puts back by itself |
 | `approval` | waits for an approval, a card or its own dialog |
 | `question` | asks something else on its screen, which an Enter would answer: Claude's `AskUserQuestion` or `ExitPlanMode` selector; Codex's `request_user_input` view, its "Implement this plan?" and "Approaching rate limits" prompts, its permissions and network-access requests and its prompt to send input to a terminal |

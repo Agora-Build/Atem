@@ -916,7 +916,8 @@ good), the turn's final answer, read then, replaces it.
 
 Tasks of one session run in the order they arrived, one turn at a time, with
 two exceptions: a rollback task (§11.2, "`rollback`") runs next on its session,
-after the turn it follows and ahead of all that waits there, and a message
+after the turn it follows and ahead of all that waits there, the chat messages
+too (session-v1 §J), and a message
 goes ahead of every other task that waits there
 ([../messages-and-tasks.md](../messages-and-tasks.md) §11). A task holds
 the later tasks of its session while it waits there or its turn is alive.

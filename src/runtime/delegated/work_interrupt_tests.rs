@@ -924,6 +924,52 @@ fn a_rollback_task_runs_next_on_its_session() {
     });
 }
 
+/// A rollback goes before the chat messages that wait on its session: they wait
+/// for it with the reason `task`, also over a restart, and go once its turn is
+/// over.
+#[test]
+fn a_rollback_task_runs_before_the_chat_messages_that_wait() {
+    use crate::session_protocol::host::WaitReason;
+    use atem_client::session::framing;
+    local_test(async |root| {
+        let mut rig = LocalRig::new(root).await;
+        let start = host_now().wall_ms;
+        let os = ManualOs::at(start);
+        let (phone, _) = delegated(&mut rig, root, &os, true);
+        let sid = rig.sid.to_string();
+        let task = phone_task(&mut rig, &phone, "ROLLBACK_BEFORE", start + HOUR);
+        turn_journaled(&mut rig, &task, "ROLLBACK_BEFORE").await;
+        message_from(&mut rig, "member:dev-phone", None);
+        let rb = rollback_id();
+        status(ask(&mut rig, &phone, Q::InterruptRollback(&task, &rb)));
+        settle(&mut rig).await;
+        rig.until(|r| escs(r) == 1).await;
+        // The stopped turn is over, and the rollback not on its way yet.
+        hold_host_work(&mut rig);
+        turn_interrupted(&mut rig, &task).await;
+        rig.until(|r| !r.bridge.view_pauses.contains_key(&sid))
+            .await;
+        // As the next runtime starts too: it reads its store first.
+        for read in [true, false] {
+            if !read {
+                rig.bridge.waiting.rollbacks = None;
+            }
+            idle(&mut rig, 300).await;
+            assert_eq!(rig.bridge.host.kept(&sid).len(), 1, "{read}");
+            assert_eq!(rig.bridge.host.wait_reason(&sid), Some(WaitReason::Task));
+        }
+
+        rig.bridge.work.scheduled = Instant::now();
+        let line = framing::rollback_line(&task, true);
+        turn_journaled(&mut rig, &rb, &line).await;
+        idle(&mut rig, 300).await;
+        assert_eq!(rig.bridge.host.wait_reason(&sid), Some(WaitReason::Task));
+        assert!(!input(&rig).contains("FROM_THE_CHAT"));
+        complete(&mut rig, &rb).await;
+        rig.until(|r| input(r).contains("FROM_THE_CHAT")).await;
+    });
+}
+
 /// A rollback task can't be rolled back (it would stay ahead of its
 /// session's queue): `forbidden`, `rollback task refused: a rollback task
 /// can't be rolled back`, nothing stored. A plain `work_interrupt` of it is

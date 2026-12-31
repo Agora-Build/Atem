@@ -4442,7 +4442,9 @@ impl<J: Journal> SessionHost<J> {
         let busy = match (message, kind) {
             (true, _) => (s.kept.len() >= MAX_MESSAGES_WAITING).then_some(DETAIL_TOO_MANY_WAIT),
             (false, ReceiptKind::Prompt | ReceiptKind::Model) => {
-                let others = kind == ReceiptKind::Prompt && !s.kept.is_empty();
+                // Host work has its own order: a rollback goes first.
+                let prompt = kind == ReceiptKind::Prompt && !host_work;
+                let others = prompt && !s.kept.is_empty();
                 (s.reason.and_then(|r| r.refusal(command)))
                     .or(others.then_some(DETAIL_MESSAGES_WAIT))
             }

@@ -41,6 +41,10 @@ pub(super) struct Waiting {
     /// The messages whose `waiting` an open chat is still to get, for want of
     /// room in its channel: by session and conversation.
     owed: BTreeMap<(String, String), VecDeque<String>>,
+    /// The sessions on which a rollback task runs next, ahead of the messages
+    /// (designs/task-delete.md §3): as the last scheduling pass found them, and
+    /// those asked for since. None: not read yet in this run.
+    pub(super) rollbacks: Option<HashSet<String>>,
 }
 
 /// Why the agent of `session` takes no chat message now: the one place that
@@ -88,7 +92,7 @@ impl HostBridge {
             Some(pauses) => pauses.iter().any(|p| !p.delivers),
             // A pause ends after a day at the latest, its turn may not.
             None => self.host.has_open_request(wire::HOST_WORK_PRINCIPAL, sid),
-        };
+        } || self.rollback_next(sid);
         let keys = self.pending.iter().any(|((s, _), pending)| {
             let typed = match pending {
                 Pending::Delivered(_, detail) => *detail == DETAIL_SENT_AS_COMMAND,
@@ -118,9 +122,19 @@ impl HostBridge {
         }
     }
 
+    /// Whether a rollback task runs next on `sid`; none does while host work
+    /// starts nothing.
+    fn rollback_next(&self, sid: &str) -> bool {
+        let next = self.waiting.rollbacks.as_ref();
+        next.is_some_and(|next| next.contains(sid)) && self.hosting_enabled()
+    }
+
     /// The pinned device list's word on the own devices whose messages wait
-    /// since the last run (§H).
+    /// since the last run (§H), and the rollbacks that go before them.
     pub(super) fn sync_message_senders(&mut self) {
+        if self.waiting.rollbacks.is_none() {
+            self.waiting.rollbacks = self.stored_rollbacks();
+        }
         if self.host.asks_the_list() {
             let members = crate::runtime::delegated::start::controllers(&self.start_view());
             self.host.set_members(members);

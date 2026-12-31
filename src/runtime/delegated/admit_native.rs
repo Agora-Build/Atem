@@ -770,6 +770,9 @@ impl HostBridge {
             self.follow_up(after.followups);
             self.effects_pass(cx);
         }
+        if let Some(plan) = &after.interrupt {
+            self.rollback_stored(plan);
+        }
         if let Some(plan) = &after.interrupt
             && let Err(error) = self.interrupt_now(plan, cx)
         {

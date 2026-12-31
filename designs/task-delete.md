@@ -53,7 +53,8 @@ otherwise (`host feature not available`) before anything is sealed.
 
 - **A task that started and is still running:** the Esc. The
   rollback task goes to the **same session** and runs **next**: right
-  after the stopped turn, ahead of the messages and tasks already waiting there
+  after the stopped turn, ahead of the messages (another agent's and the chat's)
+  and tasks already waiting there
   (**owner decision 2026-12-15, agreed with Astation, #120 7808168877**; the
   order on a session is host-work-v1 §4 "Dispatch"). A durable
   interrupt intent is stored with the rollback task (host-work-v1 §11.6,

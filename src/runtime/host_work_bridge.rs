@@ -2099,6 +2099,14 @@ impl HostBridge {
         crate::runtime::collab::prune_counters(&store.db, now)
     }
 
+    /// The sessions the last run left a waiting rollback task on; none while
+    /// the store isn't open or can't be read.
+    pub(super) fn stored_rollbacks(&self) -> Option<HashSet<String>> {
+        let tasks = self.work.store.as_ref()?.active_tasks().ok()?;
+        let next = tasks.iter().filter(|r| r.rolls_back_next());
+        Some(next.map(|r| r.session_id().to_string()).collect())
+    }
+
     /// One scheduling pass. It runs only while hosting runs.
     fn schedule_work(&mut self, cx: &mut Cx) -> anyhow::Result<()> {
         #[cfg(debug_assertions)]
@@ -2141,6 +2149,7 @@ impl HostBridge {
         for mut r in tasks {
             self.schedule_delegated(&mut r, &mut occupied, &mut waits, now_d, cx)?;
         }
+        self.waiting.rollbacks = Some(waits.rollbacks);
         // The interrupt intents (design I.5.7), after every task's record
         // was settled above: what they change, they read fresh.
         self.carry_out_intents(cx)?;

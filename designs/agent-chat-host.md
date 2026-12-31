@@ -632,11 +632,14 @@ the agent at once, or waits on the host until it can go.
 the session host at every change (`SessionHost::set_wait_reason`). A prompt
 without `deliver`, a command and a `model` switch are refused `busy` for the
 same reasons, each with its text (`WaitReason::refusal`); host work and other
-agents' messages wait for them too, and while any chat message waits.
+agents' messages wait for them too, and while any chat message waits. Only a
+rollback task goes before the messages.
 
 - `task` holds while the task prompt's terminal pause does (durable across a
   restart, `Pause::delivers` for the turns that are no task's): the turn's last
-  answer is the task's result.
+  answer is the task's result. It holds too while a rollback task is next on the
+  session (`Waiting::rollbacks`); one that waits for its sender or for the host
+  holds nothing.
 - `question` is what an Enter would answer: Claude's
   `AskUserQuestion`/`ExitPlanMode` from its PreToolUse to its end, or its
   selector on the screen (`chat::claude::question_on_screen`); Codex 0.173's

@@ -51,6 +51,8 @@ pub(super) struct Waits {
     /// that waits without holding the session: its later tasks there wait
     /// behind it.
     by_sender: HashMap<(String, String), Reason>,
+    /// The sessions that a waiting rollback task holds.
+    pub rollbacks: HashSet<String>,
 }
 
 impl HostBridge {
@@ -178,6 +180,9 @@ impl HostBridge {
         }
         if blocker != Some(Reason::NoAgentRunning) {
             occupied.insert(sid.clone());
+            if r.rolls_back_next() {
+                waits.rollbacks.insert(sid.clone());
+            }
         }
         if let Some(reason) = blocker {
             return self.give(r, reason);
@@ -539,9 +544,9 @@ impl HostBridge {
             return Some(Reason::AgentWorking);
         }
         // Typed input, a question on the screen, chat messages that wait (they
-        // go first), a controller at its terminal.
+        // go first, but after a rollback), a controller at its terminal.
         let held = super::super::wait_reason(s, false, false).is_some()
-            || !self.host.kept(sid).is_empty()
+            || (r.rollback_of.is_none() && !self.host.kept(sid).is_empty())
             || (self.host.lease_holder(sid))
                 .is_some_and(|h| Some(h) != self.host_work_attachment());
         held.then_some(Reason::AgentNotReady)
