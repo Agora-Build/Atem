@@ -59,13 +59,15 @@ fn cut_item(item: &mut LogItem, max: usize) {
                 cut(name, max);
                 cut(summary, max);
             }
-            Part::Approval(_) => {}
+            Part::Output { .. } | Part::Approval(_) => {}
         },
         LogItem::Backfill(inner) => cut_item(inner, max),
         LogItem::Problem { detail, .. } => {
             cut(detail, max);
         }
         LogItem::ToolResult { text, .. }
+        | LogItem::Shell { text, .. }
+        | LogItem::ShellOutput { text, .. }
         | LogItem::UnknownCommand { name: text }
         | LogItem::Command { text, .. } => {
             cut(text, max);

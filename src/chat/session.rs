@@ -44,6 +44,9 @@ const ACCEPT_TIMEOUT: Duration = Duration::from_secs(10);
 const TRUNCATED: &str = "… (truncated)";
 /// The detail of a permission wait.
 const WAITING_DETAIL: &str = "approve in the terminal";
+/// Starts the id of a `/` command's message, which stands for the turn it has
+/// none of.
+const COMMAND_ID: &str = "command-";
 /// Reserved part id; adapters never produce ids with this prefix.
 pub(crate) const TRUNCATED_ID: &str = "atem:truncated";
 
@@ -103,8 +106,9 @@ pub struct ChatMessage {
     /// The files a user message named, taken off its text (`chat::files`).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub files: Vec<FileRef>,
-    /// A command of the agent's own sent from the chat (`LogItem::Command`):
-    /// no turn's message, its `turn_id` names none.
+    /// A command of the agent's own sent from the chat (`LogItem::Command`),
+    /// no turn's message: its `turn_id` names none. Or a `!` command
+    /// (`LogItem::Shell`), which is one.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub command: bool,
 }
@@ -174,6 +178,7 @@ fn part_bytes(part: &Part) -> usize {
         + match part {
             Part::Text { markdown, .. } => PART_OVERHEAD + markdown.len(),
             Part::Tool { name, summary, .. } => PART_OVERHEAD + name.len() + summary.len(),
+            Part::Output { text, .. } => PART_OVERHEAD + text.len(),
             Part::Approval(card) => CARD_OVERHEAD + card.bytes(),
         }
 }
@@ -713,8 +718,8 @@ fn redact_part(part: Part) -> Part {
             name: redact(&name),
             summary: redact(&summary),
         },
-        // Redacted by the runtime before the approval opened.
-        Part::Approval(card) => Part::Approval(card),
+        // Redacted when it was read, and before the approval opened.
+        Part::Output { .. } | Part::Approval(_) => part,
     }
 }
 
@@ -766,6 +771,14 @@ fn user_message(
         files,
         error: false,
         command: false,
+    }
+}
+
+/// The message of the `!` command `text`.
+fn shell_message(id: String, turn_id: String, text: &str, created_at_ms: i64) -> ChatMessage {
+    ChatMessage {
+        command: true,
+        ..user_message(id, turn_id, text, None, created_at_ms)
     }
 }
 
@@ -1063,7 +1076,7 @@ impl ChatSession {
         // A hole after an evicted message is older than what is retained:
         // truncation now.
         self.holes.retain(|h| h.after != old.message_id);
-        if !old.command {
+        if !old.turn_id.starts_with(COMMAND_ID) {
             self.last_evicted_turn = Some(old.turn_id);
         }
     }
@@ -2004,6 +2017,27 @@ impl ChatSession {
                     }
                 }
             }
+            LogItem::Shell {
+                id,
+                turn_id,
+                text,
+                created_at_ms,
+            } => {
+                // In a turn of its own, or in the running one (Codex).
+                let known = [self.current_turn_id(), self.last_completed_turn()];
+                if !known.contains(&Some(turn_id.as_str())) {
+                    self.begin_turn(turn_id.clone(), None, &mut out);
+                    self.turn_hook_at = None;
+                }
+                let message = shell_message(id, turn_id, &text, created_at_ms);
+                self.push_message(message.clone());
+                out.push(Out::Message(message));
+            }
+            LogItem::ShellOutput {
+                id,
+                text,
+                exit_code,
+            } => out.extend(self.shell_output(&id, Part::Output { text, exit_code })),
             LogItem::AssistantPart {
                 message_id,
                 part,
@@ -2059,7 +2093,7 @@ impl ChatSession {
                 text,
                 at_ms,
             } => {
-                let id = format!("command-{request_id}");
+                let id = format!("{COMMAND_ID}{request_id}");
                 let message = ChatMessage {
                     command: true,
                     ..user_message(id.clone(), id, &text, Some(request_id.clone()), at_ms)
@@ -2103,6 +2137,25 @@ impl ChatSession {
         {
             self.evict_oldest();
         }
+    }
+
+    /// The output joins its `!` command's message, which goes out whole again.
+    fn shell_output(&mut self, message_id: &str, mut output: Part) -> Option<Out> {
+        let of_command = |m: &&mut ChatMessage| m.command && m.message_id == message_id;
+        let m = self.history.iter_mut().rev().find(of_command)?;
+        // The message has its output, or was cut.
+        if (m.parts.iter()).any(|p| [output.id(), TRUNCATED_ID].contains(&p.id())) {
+            return None;
+        }
+        if m.bytes() + part_bytes(&output) > MAX_MESSAGE_BYTES {
+            output = truncated_marker();
+        }
+        self.history_bytes += part_bytes(&output);
+        m.parts.push(output);
+        let message = m.clone();
+        self.version = next_version();
+        self.trim_history();
+        Some(Out::Message(message))
     }
 
     fn assistant_part(
@@ -2151,7 +2204,7 @@ impl ChatSession {
                     markdown.truncate(cut);
                 }
                 Part::Text { markdown, .. } => markdown.clear(),
-                Part::Tool { .. } | Part::Approval(_) => {}
+                Part::Tool { .. } | Part::Output { .. } | Part::Approval(_) => {}
             }
         }
         let mut new_parts = Vec::new();
@@ -2701,6 +2754,23 @@ impl ChatSession {
                 let message = user_message(id, turn_id, &text, None, created_at_ms);
                 self.push_message(message);
             }
+            LogItem::Shell {
+                id,
+                turn_id,
+                text,
+                created_at_ms,
+            } => {
+                if !self.retains(&id) {
+                    self.push_message(shell_message(id, turn_id, &text, created_at_ms));
+                }
+            }
+            LogItem::ShellOutput {
+                id,
+                text,
+                exit_code,
+            } => {
+                self.shell_output(&id, Part::Output { text, exit_code });
+            }
             LogItem::AssistantPart {
                 message_id,
                 part,
@@ -2762,6 +2832,10 @@ mod mid_turn_tests;
 #[cfg(test)]
 #[path = "session_command_tests.rs"]
 mod command_tests;
+
+#[cfg(test)]
+#[path = "session_shell_tests.rs"]
+mod shell_tests;
 
 #[cfg(test)]
 mod tests {

@@ -534,6 +534,13 @@ fn exit_code(status: std::process::ExitStatus) -> u8 {
     status.code().or_else(signal).unwrap_or_default() as u8
 }
 
+/// `text`, all of what a program printed, as a run's output is shown.
+pub fn shown(text: &str) -> String {
+    let mut plain = String::new();
+    Cleaner::default().text(text, &mut plain);
+    redact(&plain)
+}
+
 /// Makes plain text of what a program prints: no escape sequence and no
 /// control character but line breaks and tabs. What two reads cut in half is
 /// kept for the next one.
