@@ -4528,8 +4528,16 @@ impl<J: Journal> SessionHost<J> {
                 self.refused.detail = Some(why);
                 return Err(ErrorCode::InvalidRequest);
             }
-            if approval.busy.is_some() {
-                self.refused.detail = approval.busy;
+            // No answer goes behind a stuck one, but an Escape may end the question:
+            // the worker sees whether it would.
+            let blank = answer
+                .message
+                .as_deref()
+                .is_none_or(codex::questions::is_blank);
+            let escape = answer.decision == wire::ApprovalDecision::Deny && blank;
+            let ends = |why: &&str| escape && *why == DETAIL_ANSWER_STUCK;
+            if let Some(busy) = approval.busy.filter(|why| !ends(why)) {
+                self.refused.detail = Some(busy);
                 return Err(ErrorCode::Busy);
             }
             // An answer to a question Codex doesn't wait for goes in as a

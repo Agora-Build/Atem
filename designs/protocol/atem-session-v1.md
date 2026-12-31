@@ -705,7 +705,10 @@ lease (appendix §G).
     `detail` of that `rejected` is `an answer is stuck in the terminal; finish it
     there`. The new approval refuses an answer with it too (`busy`), until nothing
     of the first one is left on the screen: Atem takes words out again that Codex
-    shows otherwise; the rest is for the person at the terminal.
+    shows otherwise; the rest is for the person at the terminal. Without one, a
+    `deny` that has no `message` still ends the question, and so does an
+    `interrupt`. While Codex may still take a key of the first answer, such a
+    `deny` is `rejected` with the same `detail`, and the question comes again.
   - `deny` is an Escape: Codex ends its turn. The `message` of a `deny` is the
     answer to each question of the card, as own words, and Codex works on.
   - Own words of blanks only are `invalid_request` with `the text is empty`, and a

@@ -1435,8 +1435,10 @@ so the session's worker types the answer.
   words counts when it is long enough, or begins with a line of theirs.
 - **A key that did nothing** may be taken later. No other answer is typed behind it:
   the question takes none until something else stands there, and that is the question
-  as Codex first shows it, or the person's own doing. When Codex really ignored the
-  key, the question is answered in the terminal. Words that don't read back are taken
+  as Codex first shows it, or the person's own doing. Only an Escape (Don't Answer)
+  goes in before that, once Codex took the key and no notes stand there: it ends the
+  turn whatever is left. When Codex really ignored the key, the question is answered
+  in the terminal, or ended with Stop. Words that don't read back are taken
   out again if the person pressed no key: with Tab, only while the view says that it
   clears the notes, then Down to the first option. Not with Escape, which ends the
   turn when the notes are gone.
@@ -1444,9 +1446,13 @@ so the session's worker types the answer.
   heading counts the last minute down ("auto-resolves in 57s"), and `PostToolUse`
   then has no answers (`{"answers":{}}`), which closes the card as `timed_out`. Any
   key stops the countdown, and F12 does nothing else, among the options or in the
-  notes. So the worker presses it once when the card opens, also when the runtime is
+  notes. So the worker presses it once when the card opens and the person's last key
+  is 500 ms old (a long paste comes in several writes), also when the runtime is
   away. Not in Plan mode, which has no countdown (`collaboration_mode_kind` of the
-  rollout's `task_started`), nor for a question without a card.
+  rollout's `task_started`), nor for a question that no card can show. When the host
+  can't offer the card and gives it back, the key was pressed already: that question
+  too waits at the terminal without an end. Somebody can bind F12 in Codex's own
+  keymap; then the key does that, once for each question.
 - **Prompts** wait from the hook on, at most 5 s for a question that never comes
   (a call Codex refuses has no `PostToolUse`), and while its view is on the screen.
 - **The plan** is the rollout's item `Plan`; its menu

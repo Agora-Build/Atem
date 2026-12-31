@@ -358,10 +358,10 @@ impl Question {
     }
 
     /// The key that lets the question wait for its answer, once, when the card
-    /// opens.
-    fn stays(&mut self) -> Option<&'static [u8]> {
+    /// opens. `rests`: nobody types, so it doesn't go into the middle of a paste.
+    fn stays(&mut self, rests: bool) -> Option<&'static [u8]> {
         let shown = self.state == State::Open && self.view.is_some();
-        (shown && std::mem::take(&mut self.counts_down)).then_some(F12)
+        (shown && rests && std::mem::take(&mut self.counts_down)).then_some(F12)
     }
 
     /// Ended without the card's answer being the one.
@@ -638,7 +638,11 @@ impl Asks {
         if self.typing.is_some() || types {
             return Some(self.refuse(&call, InTheWay::Somebody, now_ms));
         }
-        if q.left.is_some() {
+        // An Escape ends the question whatever is left of an answer, once Codex took
+        // every key.
+        let stops = q.view.as_ref().is_some_and(Shown::stops);
+        let ends = matches!(wanted, Wanted::Escape) && stops;
+        if (q.left.as_ref()).is_some_and(|left| left.before.is_some() || !ends) {
             return Some(self.refuse(&call, InTheWay::Stuck, now_ms));
         }
         q.state = State::Answered;
@@ -766,19 +770,17 @@ impl Asks {
         }
         let (mut keys, more) = self.next_key(free, now, now_ms);
         events.extend(more);
+        let rests = |at: Instant| now.duration_since(at) >= PERSONS_KEY;
+        let rests = self.persons_key.is_none_or(rests);
         if keys.is_none() && self.typing.is_none() {
             let plan_mode = self.plan_mode;
             let mut questions = self.questions.iter_mut();
-            let own = questions.find_map(|q| q.undo().or_else(|| q.stays().filter(|_| !plan_mode)));
+            let stays = |q: &mut Question| q.stays(rests).filter(|_| !plan_mode);
+            let own = questions.find_map(|q| q.undo().or_else(|| stays(q)));
             keys = own.map(<[u8]>::to_vec);
         }
         // The person's last key may have opened a question in the terminal.
-        let rests = |at: Instant| now.duration_since(at) >= PERSONS_KEY;
-        let free = free
-            && keys.is_none()
-            && self.typing.is_none()
-            && !self.holds(now)
-            && self.persons_key.is_none_or(rests);
+        let free = free && keys.is_none() && self.typing.is_none() && !self.holds(now) && rests;
         let (message, more) = self.later.step(free, now, now_ms);
         events.extend(more);
         (keys.or(message), events)
@@ -801,6 +803,8 @@ impl Asks {
         let shown = q.view.as_ref();
         let view = shown.and_then(Shown::view);
         let ready = match typing.next {
+            // Only an Escape goes in then (`decide`).
+            Next::Question if q.left.is_some() => shown.is_some_and(Shown::stops),
             Next::Question => shown.is_some_and(|shown| shown.untouched(at, of)),
             Next::Marked => view.is_some_and(|view| view.takes_words(at)),
             Next::Words => view.is_some_and(|view| view.holds(at, words.unwrap_or_default())),

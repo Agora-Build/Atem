@@ -1492,6 +1492,57 @@ fn no_answer_goes_behind_a_key_codex_hasnt_taken() {
     assert_eq!(card["answers"], answer["answers"]);
 }
 
+/// An answer is stuck and nobody is at the terminal: Don't Answer from an app ends
+/// the question, once Codex took every key.
+#[test]
+fn a_question_with_a_stuck_answer_can_be_left_from_an_app() {
+    let (rig, sid, fake, terminal) = codex_rig(110);
+    let mut router = Router::new(&rig.astation);
+    let mut p = on(&mut router, &rig.log, "phone", &phone(), &sid);
+    let no = json!({"decision": "deny"});
+    let stuck = "an answer is stuck in the terminal; finish it there";
+    // Codex hangs, and takes the first key late.
+    codex_asks(&fake, 1);
+    let ap = approval_id(&p.asked(&mut router));
+    std::fs::write(fake.join("hold"), "").unwrap();
+    let both = json!({"decision": "answer", "answers": [{"options": [1]}, {"options": [0]}]});
+    let given = p.answer(&mut router, &sid, &ap, both.clone());
+    p.receipt(&mut router, &given, "rejected");
+    let ap = approval_id(&p.asked(&mut router));
+    let given = p.answer(&mut router, &sid, &ap, no.clone());
+    let refused = p.receipt(&mut router, &given, "rejected");
+    assert_eq!(refused["detail"], stuck);
+    let late = approval_id(&p.asked(&mut router));
+    std::fs::remove_file(fake.join("hold")).unwrap();
+    terminal.shows("Question 2/2");
+    std::thread::sleep(Duration::from_millis(500));
+    let given = p.answer(&mut router, &sid, &late, no.clone());
+    p.receipt(&mut router, &given, "completed");
+    p.card(&mut router, &late, "denied");
+    agent_event(&fake, "interrupted turn-1");
+
+    // Words for the second question of which the notes show too little.
+    p.prompt(&mut router, &sid, "Again");
+    agent_event(&fake, "prompt turn-2 Again");
+    codex_asks(&fake, 2);
+    let ap = approval_id(&p.asked(&mut router));
+    let words = format!("{} also\nyes\nno\nyes\nno\nyes", "a".repeat(100));
+    let own = json!({"decision": "answer",
+        "answers": [{"options": [1]}, {"options": [], "text": words}]});
+    let given = p.answer(&mut router, &sid, &ap, own);
+    p.receipt(&mut router, &given, "rejected");
+    let ap = approval_id(&p.asked(&mut router));
+    within("the words to be taken out", || {
+        keys_of(&fake, 2).ends_with(&[r"'\t'".into(), r"'\x1b[B'".into()])
+    });
+    std::thread::sleep(Duration::from_millis(500));
+    p.answer(&mut router, &sid, &ap, both);
+    assert_eq!(p.refused(&mut router)["detail"], stuck);
+    let given = p.answer(&mut router, &sid, &ap, no);
+    p.receipt(&mut router, &given, "completed");
+    agent_event(&fake, "interrupted turn-2");
+}
+
 /// "Implement this plan?": its card comes after the turn's end, the status is
 /// `waiting` and a message waits. A yes is Codex's first entry. A no with words
 /// sends them ahead of what waits.

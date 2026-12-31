@@ -346,6 +346,22 @@ fn a_question_waits_until_it_is_answered() {
     }
 }
 
+/// Somebody types when the question comes, a long paste in several writes: that key
+/// goes in behind it.
+#[test]
+fn the_key_that_waits_goes_behind_the_persons() {
+    let mut t = T::idle();
+    t.asked();
+    t.draws();
+    for _ in 0..3 {
+        t.asks.person_types(t.now, 4_000);
+        t.runs(PERSONS_KEY - TICK);
+        assert!(t.pressed.is_empty());
+    }
+    t.runs(SOON);
+    assert_eq!(t.pressed, [F12]);
+}
+
 /// It is not pressed again, and the question has a new card. Codex may take the
 /// key yet: a runtime that comes back hears that the terminal has to finish it.
 #[test]
@@ -407,6 +423,48 @@ fn no_answer_goes_behind_a_key_codex_hasnt_taken() {
     t.draws();
     t.runs(SOON);
     assert_eq!(t.heard(), ["busy Some(Somebody)"]);
+}
+
+/// An answer is stuck, and nobody is at the terminal: Don't Answer ends the
+/// question once Codex took every key.
+#[test]
+fn a_question_with_a_stuck_answer_can_be_left_unanswered() {
+    let refused = ["applied Busy(Stuck)", "card 3000", "busy Some(Stuck)"];
+    // Codex takes the first key late, and shows the second question.
+    let mut late = T::new();
+    late.answers(&[option(1), option(0)]);
+    assert!(late.step());
+    late.runs(SHOWN + SOON);
+    late.heard();
+    late.decides(ApprovalDecision::Deny, None, None);
+    assert_eq!(late.heard(), refused);
+    late.codex.press(b"2");
+    late.draws();
+    // The words for the second question don't read back.
+    let mut words_left = T::new();
+    words_left.codex.garbled = Some("Mi?e");
+    words_left.answers(&[option(1), words("Mine")]);
+    words_left.runs(SHOWN + Duration::from_millis(100));
+    // They stand there still, where an Escape would only take them out.
+    words_left.codex.notes = Some("Mine".into());
+    words_left.draws();
+    words_left.heard();
+    words_left.decides(ApprovalDecision::Deny, None, None);
+    assert_eq!(words_left.heard(), refused);
+    words_left.codex.notes = None;
+    words_left.draws();
+    for mut t in [late, words_left] {
+        t.runs(SOON);
+        t.answers(&[option(1), option(0)]);
+        assert_eq!(t.heard(), refused);
+        t.decides(ApprovalDecision::Deny, Some("No"), None);
+        assert_eq!(t.heard(), refused);
+        t.decides(ApprovalDecision::Deny, None, None);
+        t.runs(SOON);
+        assert_eq!(t.pressed.last().unwrap(), ESCAPE);
+        t.sign(over(true));
+        assert_eq!(t.heard(), ["applied Ok"]);
+    }
 }
 
 /// Words that don't stand in the notes as they were sent are taken out again, and
