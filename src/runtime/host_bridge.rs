@@ -121,7 +121,7 @@ mod load_bridge;
 mod session_model_bridge;
 #[path = "waiting_bridge.rs"]
 mod waiting_bridge;
-use waiting_bridge::{claude_runs_shell, wait_reason};
+use waiting_bridge::{runs_shell, wait_reason};
 
 /// `advance` runs this often.
 const ADVANCE_EVERY: u64 = 100;
@@ -4054,7 +4054,7 @@ impl HostBridge {
         if !session.commands {
             return refused(REOPEN_FOR_COMMANDS);
         }
-        if claude_runs_shell(session) {
+        if runs_shell(session) {
             return refused(DETAIL_AGENT_BUSY);
         }
         let text = match crate::chat::session::clean_command(text) {

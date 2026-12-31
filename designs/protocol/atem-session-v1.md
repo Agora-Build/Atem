@@ -1896,7 +1896,7 @@ wait for the same thing.
 | `approval` | waits for an approval, a card or its own dialog |
 | `question` | asks something else on its screen, which an Enter would answer: Claude's `AskUserQuestion` or `ExitPlanMode` selector; Codex's `request_user_input` view, its "Implement this plan?" and "Approaching rate limits" prompts, a question it doesn't wait for (§6a) while somebody has it open there, its permissions and network-access requests and its prompt to send input to a terminal |
 | `menu` | has a menu open in its terminal ([../agent-chat-api.md](../agent-chat-api.md) §3.7). An `interrupt` closes it, and the message then goes by itself |
-| `agent` | isn't ready for another reason, such as starting; or Claude Code runs a `!` command from the chat (R9.19), whose output isn't there yet |
+| `agent` | isn't ready for another reason, such as starting; or runs a `!` command from the chat (R9.19), whose output isn't there yet |
 
 **What an open chat gets** (chat-v1, H→C). These carry `generation` and
 `sequence` like every live event.

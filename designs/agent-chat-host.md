@@ -841,7 +841,9 @@ and the window's focus, and so does a runtime that goes. Then, and when shell mo
 isn't there within 3 s, the rest is never typed. Messages wait from the `!` on.
 
 Claude reads a `\` before the Enter as a line that goes on, so for Claude a command
-that ends in one is `rejected` before anything is typed. Codex takes it.
+that ends in one is `rejected` before anything is typed. Codex takes it. And Claude
+makes four blanks of a tab in what is pasted, also at its terminal: there the shell
+gets those. Codex keeps a tab.
 
 **What became of it.** The agent's record comes first: Codex's `task_started`
 whose `turn_trigger` isn't `user` and Claude's entry say that it ran, a message of
@@ -894,13 +896,13 @@ typed at the terminal the worker doesn't follow, so after every Escape or Ctrl+C
 there messages and commands for Claude wait until the box is in shell mode, or for
 1 s.
 
-**What is sent while it runs.** Codex takes a message as during any turn. Claude
-would only keep it in its queue, and a Stop puts that back into the box, beside the
-command, where nobody can clear it from a phone. So until Claude has recorded the
-output, a message waits on the host (`wait_reason`, reason `agent`) and a `/`
-command is refused. After a Stop only the command is in the box, and the message
-goes by itself. The host knows this of a command from the chat; one typed at the
-terminal it doesn't see before it is over, and messages go to Claude then.
+**What is sent while it runs.** Both agents would only keep a message in their own
+queue, and a Stop puts that back into the box, where nobody can clear it from a
+phone. (Codex takes a message into a turn of its model, not into a command.) So
+until the output is recorded, a message waits on the host (`wait_reason`, reason
+`agent`) and a `/` command is refused. After a Stop the message goes by itself. The
+host knows this of a command from the chat; one typed at the terminal it doesn't
+see before it is over, and messages go to the agent then.
 
 **A box in shell mode takes no message**, whoever left it so, also a command that
 somebody typed and stopped at the terminal: a message, a `/` command, a task or a
