@@ -84,16 +84,20 @@ impl ClaudeAdapter {
         self.questions.clear();
     }
 
-    /// The main agent was in a mode that asks less than `default` when a hook of
-    /// it last named one other than `plan`. Not known: no.
+    /// The last prompt to the main agent that wasn't sent in plan mode was sent
+    /// in a mode that asks less than `default`. Not known: no.
     pub fn asks_less(&self) -> bool {
         self.asks_less
     }
 
     fn track_mode(&mut self, json: &serde_json::Value) {
-        const LESS: [&str; 4] = ["auto", "acceptEdits", "bypassPermissions", "dontAsk"];
-        let mode = json.get("permission_mode").and_then(|m| m.as_str());
-        if let Some(mode) = mode.filter(|mode| *mode != "plan")
+        // `dontAsk` refuses what would ask, so it gives fewer rights, not more.
+        const LESS: [&str; 3] = ["auto", "acceptEdits", "bypassPermissions"];
+        let s = |k: &str| json.get(k).and_then(serde_json::Value::as_str);
+        // Another hook may name a mode that Shift+Tab only passes on its way to
+        // plan mode.
+        if let Some(mode) = s("permission_mode").filter(|mode| *mode != "plan")
+            && s("hook_event_name") == Some("UserPromptSubmit")
             && main_session(json).is_some()
         {
             self.asks_less = LESS.contains(&mode);
@@ -850,9 +854,10 @@ mod tests {
         assert!(a.take_finished().is_empty());
     }
 
-    /// The mode from before a plan, as the main agent's hooks name it.
+    /// The mode from before a plan, as the hook of the main agent's prompt
+    /// names it.
     #[test]
-    fn the_mode_before_a_plan_is_the_main_agents_last_other_one() {
+    fn the_mode_before_a_plan_is_the_last_other_prompts() {
         let (_r, mut a, _plan) = launch(&[]);
         let dir = a.dir().unwrap().to_path_buf();
         assert!(!a.asks_less(), "not known");
@@ -867,14 +872,24 @@ mod tests {
             (r#""permission_mode":"acceptEdits""#, true),
             (r#""permission_mode":"a new one""#, false),
             (r#""permission_mode":"bypassPermissions""#, true),
-            (r#""permission_mode":"dontAsk""#, true),
+            (r#""permission_mode":"dontAsk""#, false),
         ];
-        for (n, (says, less)) in hooks.into_iter().enumerate() {
-            let hook =
-                format!(r#"{{"hook_event_name":"UserPromptSubmit","session_id":"s1",{says}}}"#);
-            event(&dir, &format!("ev.{}.json", n + 1), &hook);
+        let mut n = 0;
+        let mut told = |a: &mut ClaudeAdapter, event_name: &str, says: &str| {
+            n += 1;
+            let hook = format!(r#"{{"hook_event_name":"{event_name}","session_id":"s1",{says}}}"#);
+            event(&dir, &format!("ev.{n}.json"), &hook);
             a.poll_events();
-            assert_eq!(a.asks_less(), less, "{n}: {says}");
+            a.asks_less()
+        };
+        for (says, less) in hooks {
+            assert_eq!(told(&mut a, "UserPromptSubmit", says), less, "{says}");
+        }
+        // Shift+Tab while the agent works passes `acceptEdits` on its way to
+        // plan mode, and a tool's hook names it.
+        for (tool_hook, mode) in [("PreToolUse", "acceptEdits"), ("PostToolUse", "auto")] {
+            let says = format!(r#""permission_mode":"{mode}""#);
+            assert!(!told(&mut a, tool_hook, &says), "{tool_hook}");
         }
     }
 

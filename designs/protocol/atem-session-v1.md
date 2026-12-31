@@ -684,10 +684,11 @@ lease (appendix §G).
   Without `multi_select` an answer is one option or a text; with it any options,
   a text or both, but not nothing. A yes to a plan is `allow_once` and gives no
   more rights than there were before the plan: the host sets Claude's mode
-  `default` with it. Only when the last mode other than `plan` that a hook of
-  the main agent named asks less (`auto`, `acceptEdits`, `bypassPermissions`,
-  `dontAsk`), it sets none, and Claude goes back to that mode by itself. `deny`
-  refuses either; a wish for the plan is its `message`. The app and the host
+  `default` with it. Only when the last prompt that wasn't sent in plan mode was
+  sent in a mode that asks less (`auto`, `acceptEdits`, `bypassPermissions`), it
+  sets none, and Claude goes back to that mode by itself. (Known limit: no hook
+  tells the host of a switch to `default` after which no prompt was sent before
+  plan mode.) `deny` refuses either; a wish for the plan is its `message`. The app and the host
   check an answer against its card with one function of the shared core.
 - **Recipients.** `approval_request` and `approval_closed` go to every
   attachment subscribed by `list` with `control` (a view-only attachment
