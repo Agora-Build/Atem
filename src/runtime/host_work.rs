@@ -218,6 +218,22 @@ fn revision_ok(revision: u64) -> bool {
     (1..=atem_client::canonical::MAX_SAFE_INTEGER).contains(&revision)
 }
 
+/// What an agent gets of the runtime's own environment, before what its
+/// profile names; a command of the owner's gets the same (`command_runs`).
+pub(super) const BASIC_ENV: [&str; 11] = [
+    "HOME",
+    "PATH",
+    "USER",
+    "LOGNAME",
+    "SHELL",
+    "LANG",
+    "LC_ALL",
+    "TERM",
+    "TMPDIR",
+    "XDG_RUNTIME_DIR",
+    "XDG_CONFIG_HOME",
+];
+
 const REVISION_RULE: &str = "revision must be 1 to 9007199254740991 (2^53 - 1)";
 
 /// A key or an id as a problem shows it: in backticks, without control
@@ -833,21 +849,9 @@ impl Profile {
     /// [`Profile::launch_env`] gives each mode's.
     pub(super) fn env_with(&self, var: impl Fn(&str) -> Option<String>) -> Result<LaunchEnv> {
         let mut env = BTreeMap::new();
-        for name in [
-            "HOME",
-            "PATH",
-            "USER",
-            "LOGNAME",
-            "SHELL",
-            "LANG",
-            "LC_ALL",
-            "TERM",
-            "TMPDIR",
-            "XDG_RUNTIME_DIR",
-            "XDG_CONFIG_HOME",
-        ]
-        .into_iter()
-        .chain(self.env_names.iter().map(String::as_str))
+        for name in BASIC_ENV
+            .into_iter()
+            .chain(self.env_names.iter().map(String::as_str))
         {
             if let Some(value) = var(name) {
                 env.insert(name.to_owned(), value);

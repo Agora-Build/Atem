@@ -10,6 +10,7 @@ mod chat_files;
 pub mod client;
 pub mod collab;
 pub mod collab_context;
+pub mod command_runs;
 pub mod commands;
 pub mod cred_launch;
 pub mod cred_requests;

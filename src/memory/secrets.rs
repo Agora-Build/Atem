@@ -21,8 +21,14 @@ pub fn mask(s: &str) -> String {
     format!("{}…{}", head, tail)
 }
 
-fn is_token_char(c: char) -> bool {
+/// A character a value is made of; any other one ends it.
+pub fn is_token_char(c: char) -> bool {
     c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.' | '+' | '/')
+}
+
+/// A line that opens a private key: all of it is taken for a value.
+pub fn opens_private_key(line: &str) -> bool {
+    line.contains("-----BEGIN") && line.contains("PRIVATE KEY")
 }
 
 /// Shannon entropy in bits per character.
@@ -113,7 +119,7 @@ pub fn find_secrets(text: &str) -> Vec<SecretFinding> {
     let mut out = Vec::new();
     for (i, line) in text.lines().enumerate() {
         let lineno = i + 1;
-        if line.contains("-----BEGIN") && line.contains("PRIVATE KEY") {
+        if opens_private_key(line) {
             out.push(SecretFinding { kind: "private key", masked: "-----BEGIN …PRIVATE KEY-----".into(), line: lineno });
             continue;
         }
@@ -150,7 +156,7 @@ pub fn redact_secrets(text: &str) -> String {
     for line in text.split_inclusive('\n') {
         let body = line.strip_suffix('\n').unwrap_or(line);
         let nl = &line[body.len()..];
-        if body.contains("-----BEGIN") && body.contains("PRIVATE KEY") {
+        if opens_private_key(body) {
             out.push_str("[redacted]");
             out.push_str(nl);
             continue;

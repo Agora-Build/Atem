@@ -289,22 +289,7 @@ pub fn spawn(slave: &File, command: Command) -> Result<Box<dyn portable_pty::Chi
     // allocation, no lock.
     unsafe {
         cmd.pre_exec(move || {
-            for signal in [
-                libc::SIGCHLD,
-                libc::SIGHUP,
-                libc::SIGINT,
-                libc::SIGQUIT,
-                libc::SIGTERM,
-                libc::SIGALRM,
-            ] {
-                libc::signal(signal, libc::SIG_DFL);
-            }
-            let mut none: libc::sigset_t = std::mem::zeroed();
-            libc::sigemptyset(&mut none);
-            libc::sigprocmask(libc::SIG_SETMASK, &none, std::ptr::null_mut());
-            if libc::setsid() == -1 {
-                return Err(io::Error::last_os_error());
-            }
+            own_session()?;
             // The PTY (stdin) is the new session's controlling terminal.
             if libc::ioctl(0, libc::TIOCSCTTY as _, 0) == -1 {
                 return Err(io::Error::last_os_error());
@@ -314,6 +299,50 @@ pub fn spawn(slave: &File, command: Command) -> Result<Box<dyn portable_pty::Chi
         });
     }
     Ok(Box::new(cmd.spawn()?))
+}
+
+/// `command`'s program starts as [`spawn`] starts one, but on no terminal:
+/// it leads a session, and so a process group, of its own, and holds nothing
+/// of this process's but the stdin, stdout and stderr it is given.
+pub fn on_no_terminal(command: &mut std::process::Command) {
+    let sweep_to = sweep_bound();
+    // SAFETY: as in `spawn`.
+    unsafe {
+        command.pre_exec(move || {
+            own_session()?;
+            no_descriptor_past_exec(sweep_to, false);
+            Ok(())
+        });
+    }
+}
+
+/// In the child, between fork and exec: its signal dispositions and mask are
+/// reset, and it leads a session of its own.
+///
+/// # Safety
+///
+/// Only between fork and exec, in the child.
+unsafe fn own_session() -> io::Result<()> {
+    // SAFETY: async-signal-safe syscalls on values of this frame.
+    unsafe {
+        for signal in [
+            libc::SIGCHLD,
+            libc::SIGHUP,
+            libc::SIGINT,
+            libc::SIGQUIT,
+            libc::SIGTERM,
+            libc::SIGALRM,
+        ] {
+            libc::signal(signal, libc::SIG_DFL);
+        }
+        let mut none: libc::sigset_t = std::mem::zeroed();
+        libc::sigemptyset(&mut none);
+        libc::sigprocmask(libc::SIG_SETMASK, &none, std::ptr::null_mut());
+        if libc::setsid() == -1 {
+            return Err(io::Error::last_os_error());
+        }
+    }
+    Ok(())
 }
 
 /// Where the child's `fcntl` sweep stops (no `close_range`: macOS, or Linux
@@ -327,7 +356,7 @@ fn sweep_bound() -> libc::c_int {
 }
 
 /// In the child, between fork and exec: every descriptor from 3 on is made
-/// close-on-exec (0 to 2 are the PTY), so the exec closes whatever this
+/// close-on-exec (0 to 2 are the child's own), so the exec closes whatever this
 /// process held without close-on-exec, and std's own exec-error pipe, which
 /// is close-on-exec already, still reports a failed exec. Only
 /// async-signal-safe calls: a closing sweep that lists `/dev/fd`, as
@@ -413,7 +442,7 @@ pub fn account(uid: u32) -> Option<Account> {
 
 /// The user's login shell if it is executable, else `/bin/sh`
 /// (`portable-pty`'s rule for a `SHELL` the environment doesn't set).
-fn login_shell() -> OsString {
+pub fn login_shell() -> OsString {
     account(unsafe { libc::getuid() })
         .map(|account| account.shell)
         .filter(|shell| !shell.as_os_str().is_empty() && executable(shell))
