@@ -74,6 +74,12 @@ fn codexs_box() {
     assert!(is(in_box(&hint, Provider::Codex), InBox::Empty));
     let left = codex("! sleep 23.72; echo out", "  Shell mode");
     assert!(is(in_box(&left, Provider::Codex), shell(TEXT)));
+    // All its rows, also when the first is empty: no `!` alone.
+    for rows in [["! echo", "  out"], ["!", "  echo out"]] {
+        let rows = drawn(&[RULE, rows[0], rows[1], RULE, "  Shell mode"], 60);
+        let seen = in_box(&rows, Provider::Codex);
+        assert!(is(seen, shell("!echo out")));
+    }
     // It has no shell mode (`shell_commands_enabled`).
     let sign = codex("› !", "  none default · ~/proj\x1b[2;4H");
     assert!(is(in_box(&sign, Provider::Codex), InBox::Sign));
