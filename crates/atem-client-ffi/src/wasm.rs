@@ -2460,16 +2460,16 @@ pub fn load_read(message_json: String) -> JsResult<JsValue> {
 // ------------------------------------------------- the owner's commands
 
 /// Why a text can't be run (`commands::command_text_problem`): `"empty"`,
-/// `"too_long"`, `"control_character"` or `"direction_character"`, the first
-/// that applies; `null`: it can.
+/// `"too_long"`, `"control_character"`, `"hidden_character"` or
+/// `"other_space"`, the first that applies; `null`: it can.
 #[wasm_bindgen(js_name = commandTextProblem)]
 pub fn command_text_problem(text: String) -> JsResult<JsValue> {
     to_js(&crate::commands::command_text_problem(text))
 }
 
 /// A command statement read strictly (`commands::command_statement_read`):
-/// `{account, signer, hostId, channelId, run}`, `run` `{sessionId,
-/// processGen, runId, text}`, or `null` for the switch.
+/// `{account, signer, hostId, channelId, ageMs, runId, run}`, `run`
+/// `{sessionId, processGen, text}`, or `null` for the switch.
 #[wasm_bindgen(js_name = commandStatementRead)]
 pub fn command_statement_read(statement: Vec<u8>) -> JsResult<JsValue> {
     ok(crate::commands::command_statement_read(statement))
@@ -2487,7 +2487,15 @@ impl CommandRequest {
     /// tests.
     #[wasm_bindgen(constructor)]
     pub fn new(log: &MembershipLog, statement: JsValue, key_id: String) -> JsResult<Self> {
-        let fields = &["account", "signer", "hostId", "channelId", "run"];
+        let fields = &[
+            "account",
+            "signer",
+            "hostId",
+            "channelId",
+            "ageMs",
+            "runId",
+            "run",
+        ];
         let statement = io_js(statement, fields, "statement")?;
         err(crate::commands::CommandRequest::new(
             log.0.clone(),
@@ -5114,8 +5122,12 @@ impl ClientConnection {
     /// The statement that turns commands on at this host, for this
     /// connection: a `CommandRequest`.
     #[wasm_bindgen(js_name = commandsOnRequest)]
-    pub fn commands_on_request(&self, log: &MembershipLog) -> JsResult<CommandRequest> {
-        err(self.0.commands_on_request(log.0.clone())).map(CommandRequest)
+    pub fn commands_on_request(
+        &self,
+        log: &MembershipLog,
+        now_ms: f64,
+    ) -> JsResult<CommandRequest> {
+        err(self.0.commands_on_request(log.0.clone(), ms(now_ms)?)).map(CommandRequest)
     }
     /// The statement that runs `text` in the folder of the session: a
     /// `CommandRequest` with a new run id.
@@ -5125,8 +5137,12 @@ impl ClientConnection {
         log: &MembershipLog,
         session_id: String,
         text: String,
+        now_ms: f64,
     ) -> JsResult<CommandRequest> {
-        err(self.0.command_run_request(log.0.clone(), session_id, text)).map(CommandRequest)
+        err(self
+            .0
+            .command_run_request(log.0.clone(), session_id, text, ms(now_ms)?))
+        .map(CommandRequest)
     }
     /// `commands_set`: on with a signed statement `{statement, signature}`,
     /// off with `null`: `{id, frame}`; only to a host listing

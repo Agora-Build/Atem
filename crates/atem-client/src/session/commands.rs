@@ -253,22 +253,13 @@ impl CommandsRequest {
         })
     }
 
-    /// The session and the run a `command` answers for, of a `command_run`
-    /// (what its statement says) and a `command_stop`.
-    fn run(&self) -> Option<(String, String)> {
-        match self {
-            CommandsRequest::Run { signed, .. } => match Command::parse(&signed.statement) {
-                Ok(Command {
-                    kind: CommandKind::Run(run),
-                    ..
-                }) => Some((run.session_id, run.run_id)),
-                _ => None,
-            },
-            CommandsRequest::Stop {
-                session_id, run_id, ..
-            } => Some((session_id.clone(), run_id.clone())),
-            _ => None,
-        }
+    /// Whether it only stops something: a run, or all of them with the
+    /// switch.
+    pub fn only_stops(&self) -> bool {
+        matches!(
+            self,
+            CommandsRequest::Stop { .. } | CommandsRequest::Set { on: None, .. }
+        )
     }
 }
 
@@ -509,13 +500,33 @@ impl CommandChanged {
         })
     }
 
-    /// Whether this answers `request`: a `command_run` or a `command_stop`,
-    /// its `id` echoed, with the run it names.
+    /// Whether this answers `request`, its `id` echoed: a `command_run` with
+    /// the run its statement says, its text and the device that signed it; or
+    /// a `command_stop` with the run it names.
     pub fn answers(&self, request: &CommandsRequest) -> bool {
-        self.re.as_deref() == Some(request.id())
-            && request
-                .run()
-                .is_some_and(|(sid, run_id)| sid == self.session_id && run_id == self.run.run_id)
+        if self.re.as_deref() != Some(request.id()) {
+            return false;
+        }
+        match request {
+            CommandsRequest::Run { signed, .. } => match Command::parse(&signed.statement) {
+                Ok(Command {
+                    signer,
+                    run_id,
+                    kind: CommandKind::Run(asked),
+                    ..
+                }) => {
+                    asked.session_id == self.session_id
+                        && run_id == self.run.run_id
+                        && asked.text == self.run.text
+                        && signer == self.run.device_id
+                }
+                _ => false,
+            },
+            CommandsRequest::Stop {
+                session_id, run_id, ..
+            } => *session_id == self.session_id && *run_id == self.run.run_id,
+            _ => false,
+        }
     }
 }
 

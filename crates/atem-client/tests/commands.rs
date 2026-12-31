@@ -2,18 +2,19 @@
 //! `designs/protocol/fixtures/session/commands-v1.json` (written and checked
 //! by `scripts/gen-command-vectors.py`): each statement written, signed, read
 //! and verified byte for byte, each refusal of its reader, of the app's
-//! builder and of the host's verifier, and each message both ways, read or
-//! refused with its reason. What the vectors don't hold is tested by itself:
-//! the text's rule at its limits, rights a list takes away, what answers
-//! what, and what the host's builders refuse. The ops over a channel are in
+//! builder and of the host's verifier, each text's problem, a statement's age,
+//! and each message both ways, read or refused with its reason. What the
+//! vectors don't hold is tested by itself: every character there is that shows
+//! as nothing, rights a list takes away, what answers what, and what the
+//! host's builders refuse. The ops over a channel are in
 //! `tests/client_e2e.rs` (`commands_ops`).
 mod support;
 
 use atem_client::account_key::SignedStatement;
 use atem_client::channel::Principal;
 use atem_client::commands::{
-    Command, CommandKind, CommandRun, MAX_TEXT_BYTES, Refusal, TextProblem, check_rights,
-    check_text, command_request, verify_command,
+    Command, CommandKind, CommandRun, MAX_AHEAD_MS, MAX_DELAY_MS, Refusal, TextProblem,
+    check_rights, check_text, command_request, verify_command,
 };
 use atem_client::encoding::Hash32;
 use atem_client::membership::{Action, Entry, HostNow, Membership, Role, RolesChange, sign_entry};
@@ -76,12 +77,13 @@ fn command_of(fields: &Value) -> Command {
         signer: text("signer"),
         host_id: text("host_id"),
         channel_id: text("channel_id"),
+        age_ms: fields["age_ms"].as_u64().unwrap(),
+        run_id: text("run_id"),
         kind: match s(&fields["kind"]) {
             "on" => CommandKind::On,
             _ => CommandKind::Run(CommandRun {
                 session_id: text("session_id"),
                 process_gen: text("process_gen"),
-                run_id: text("run_id"),
                 text: text("text"),
             }),
         },
@@ -182,6 +184,8 @@ fn on(signer: &str) -> Command {
         signer: signer.into(),
         host_id: HOST.into(),
         channel_id: CHANNEL.into(),
+        age_ms: 1200,
+        run_id: RUN.into(),
         kind: CommandKind::On,
     }
 }
@@ -191,7 +195,6 @@ fn run(signer: &str, text: &str) -> Command {
         kind: CommandKind::Run(CommandRun {
             session_id: SES.into(),
             process_gen: GEN.into(),
-            run_id: RUN.into(),
             text: text.into(),
         }),
         ..on(signer)
@@ -228,39 +231,40 @@ fn native(device_id: &str) -> Principal {
 
 // ------------------------------------------------------------ statement
 
+fn problem_name(problem: TextProblem) -> &'static str {
+    match problem {
+        TextProblem::Empty => "empty",
+        TextProblem::TooLong => "too_long",
+        TextProblem::ControlCharacter => "control_character",
+        TextProblem::HiddenCharacter => "hidden_character",
+        TextProblem::OtherSpace => "other_space",
+    }
+}
+
 /// What the person reads is what runs.
 #[test]
-fn the_texts_rule() {
-    for text in [
-        "a",
-        "one\ntwo\tthree",
-        "naïve 日本 \u{1F680}",
-        "\u{200E}",
-        &"x".repeat(MAX_TEXT_BYTES),
-    ] {
-        assert_eq!(check_text(text), Ok(()));
+fn the_vectors_texts() {
+    let v = vectors();
+    for case in all(&v["texts"]) {
+        let problem = check_text(s(&case["text"])).err().map(problem_name);
+        assert_eq!(problem, case["problem"].as_str(), "{}", case["name"]);
     }
-    assert_eq!(check_text(""), Err(TextProblem::Empty));
-    assert_eq!(
-        check_text(&"é".repeat(MAX_TEXT_BYTES / 2 + 1)),
-        Err(TextProblem::TooLong)
-    );
-    for c in ['\0', '\r', '\u{1b}', '\u{7f}', '\u{85}'] {
-        assert_eq!(
-            check_text(&format!("ls{c}")),
-            Err(TextProblem::ControlCharacter),
-            "{c:?}"
-        );
+    assert_eq!(all(&v["texts"]).len(), 108);
+}
+
+/// Every character there is that shows as nothing or as a space is refused
+/// between a space and a `#`, so what looks like a comment is one.
+#[test]
+fn nothing_unseen_stands_before_a_comments_sign() {
+    let mut refused = 0;
+    let unseen = atem_client::identity::is_blank_like;
+    for c in ('\u{80}'..=char::MAX).filter(|c| unseen(*c)) {
+        let problem = check_text(&format!("echo done {c}# ; echo RAN")).unwrap_err();
+        let control = problem == TextProblem::ControlCharacter;
+        assert_eq!(control, c.is_control(), "{c:?}");
+        refused += 1;
     }
-    for c in ('\u{202A}'..='\u{202E}').chain('\u{2066}'..='\u{2069}') {
-        assert_eq!(
-            check_text(&format!("ls{c}")),
-            Err(TextProblem::DirectionCharacter),
-            "{c:?}"
-        );
-    }
-    // Of two problems, the first.
-    assert_eq!(check_text("\u{202E}\r"), Err(TextProblem::ControlCharacter));
+    assert!(refused > 4000, "the reserved ones too: {refused}");
 }
 
 /// Every statement of the vectors: the builder writes its bytes, the reader
@@ -294,7 +298,7 @@ fn the_vectors_statements_the_reader_refuses() {
         let read = Command::parse(&unhex(&case["statement"]));
         assert_eq!(read, Err(s(&case["why"])), "{}", case["name"]);
     }
-    assert_eq!(all(&v["parse_refused"]).len(), 41);
+    assert_eq!(all(&v["parse_refused"]).len(), 37);
 }
 
 /// Refused before the person is asked.
@@ -310,7 +314,7 @@ fn the_vectors_requests_the_builder_refuses() {
             case["name"]
         );
     }
-    assert_eq!(all(&v["requests_refused"]).len(), 8);
+    assert_eq!(all(&v["requests_refused"]).len(), 11);
 }
 
 #[test]
@@ -332,7 +336,25 @@ fn the_vectors_statements_the_host_refuses() {
             case["name"]
         );
     }
-    assert_eq!(all(&v["verify_refused"]).len(), 20);
+    assert_eq!(all(&v["verify_refused"]).len(), 23);
+}
+
+/// Both count from the channel's welcome: a statement is taken for five
+/// minutes after it was built, and not from an app far ahead of the host.
+#[test]
+fn the_vectors_ages() {
+    let v = vectors();
+    for case in all(&v["ages"]) {
+        let command = Command {
+            age_ms: case["age_ms"].as_u64().unwrap(),
+            ..run("mgr-1", "ls")
+        };
+        let judged = command.check_age(case["elapsed_ms"].as_u64().unwrap());
+        let want = case["code"].as_str().map(|_| expected(case));
+        assert_eq!(judged.err().map(words), want, "{}", case["name"]);
+    }
+    assert_eq!(all(&v["ages"]).len(), 8);
+    assert_eq!((MAX_DELAY_MS, MAX_AHEAD_MS), (300_000, 30_000));
 }
 
 /// A signature with either S is finished with the low one; one of another key
@@ -381,6 +403,7 @@ fn a_request_without_a_statement_needs_control_and_the_switch_manage() {
     let rights = |list: &Membership, device, manage| check_rights(list, &native(device), manage);
     assert_eq!(rights(&list, "viewer-1", false), Ok(()));
     assert_eq!(rights(&list, "viewer-1", true), Err(Refusal::NeedsManage));
+    // What needs no signature needs no P-256 key.
     assert_eq!(rights(&list, "mgr-ed", true), Ok(()));
     assert_eq!(rights(&list, "mgr-old", true), Err(Refusal::NeedsControl));
     assert_eq!(
@@ -414,6 +437,16 @@ fn a_refusal_is_a_session_error() {
             Refusal::SignatureDoesntFit,
             "forbidden",
             "the signature doesn't fit",
+        ),
+        (
+            Refusal::TooLongAgo,
+            "stale_target",
+            "confirmed too long ago",
+        ),
+        (
+            Refusal::TimeDoesntFit,
+            "stale_target",
+            "its time doesn't fit",
         ),
     ] {
         let error = refusal.to_error(Some(ID));
@@ -554,7 +587,17 @@ fn the_vectors_messages() {
         assert_eq!(read, Err(s(&case["why"])), "{}", case["name"]);
     }
     let counts = ["requests", "requests_malformed", "read", "refused"].map(|k| all(&v[k]).len());
-    assert_eq!(counts, [8, 20, 17, 37]);
+    assert_eq!(counts, [8, 20, 17, 39]);
+    // A number above 2^53-1 is no strict JSON.
+    for case in all(&v["not_strict"]) {
+        let plain = s(&case["message_json"]).as_bytes();
+        let refused = match s(&case["sender"]) {
+            "app" => CommandsRequest::decode(plain).err(),
+            _ => Incoming::parse(plain).err(),
+        };
+        assert_eq!(refused, Some("not strict JSON"), "{}", case["name"]);
+    }
+    assert_eq!(all(&v["not_strict"]).len(), 4);
 }
 
 fn a_run(run_id: &str, state: RunState) -> Run {
@@ -612,6 +655,21 @@ fn each_answer_is_read_for_its_request() {
     ] {
         let other = other.unwrap();
         assert!(!other.answers(run) && !other.answers(stop));
+    }
+    // A run with another text or from another device than the statement's
+    // isn't what was signed. A stop names neither.
+    for other in [
+        Run {
+            text: "ls -l".into(),
+            ..a_run(RUN, RunState::Running)
+        },
+        Run {
+            device_id: "viewer-1".into(),
+            ..a_run(RUN, RunState::Running)
+        },
+    ] {
+        let other = CommandChanged::new(Some(ID), SES, other).unwrap();
+        assert!(!other.answers(run) && other.answers(stop));
     }
 
     let runs = vec![
