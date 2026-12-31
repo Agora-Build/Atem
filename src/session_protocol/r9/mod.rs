@@ -94,6 +94,7 @@ use atem_client::canonical::StrictValue;
 use atem_client::channel::responder::{AwaitFinish, HostContext, InitLimiter, Responder};
 use atem_client::channel::wire::{self as chwire, Frame};
 use atem_client::channel::{Channel, ChannelError, ClearCode, Principal};
+use atem_client::commands::{self as commands, CommandKind, CommandRun};
 use atem_client::credentials::CredRequest;
 use atem_client::membership::{Admission, HostNow, MemberStatus};
 use atem_client::principal::{
@@ -101,6 +102,7 @@ use atem_client::principal::{
     Need, Op, Permission, Refusal, RevokedGrants, SessionRef, admission_error,
 };
 use atem_client::push::{KeyPlain, UnlockPlain};
+use atem_client::session::commands::{COMMANDS_FEATURE, CommandsRequest};
 use atem_client::session::load::Load;
 use atem_client::session::r9::{
     self, Hello, PendingRecovery, R9_FEATURES, REVISION, SessionError, Welcome, code,
@@ -455,6 +457,17 @@ pub struct CredsCall {
     pub request: atem_client::session::creds::CredsRequest,
 }
 
+/// A request of `host.commands` (session-v1 R9.19) by a device that may make
+/// it at the host's committed head, read strictly and, where it is signed,
+/// verified here. The runtime answers it ([`R9Host::send_commands`]).
+pub struct CommandCall {
+    pub attachment: String,
+    pub device_id: String,
+    pub request: CommandsRequest,
+    /// What the statement of a `command_run` says.
+    pub run: Option<CommandRun>,
+}
+
 /// A `host.keys` op of a custodian at the host's committed head (K rotation
 /// v2, session-v1 R9.16), read strictly and checked here in
 /// `host_enc_key_get`'s order (`unsupported_version`, `invalid_request`,
@@ -491,6 +504,8 @@ pub struct R9Host {
     cred: Option<atem_client::session::creds::CredState>,
     /// The `host.creds` requests waiting for the runtime, oldest first.
     creds_calls: VecDeque<CredsCall>,
+    /// The `host.commands` requests waiting for the runtime.
+    command_calls: VecDeque<CommandCall>,
     /// A custodian's channel was welcomed ([`R9Host::take_custodian_came`]).
     custodian_came: bool,
     /// K rotation v2's carrier (`host.keys`, session-v1 R9.16): served on a
@@ -809,7 +824,6 @@ fn close_reason(e: &ChannelError) -> &'static str {
 /// `host.creds`' (R9.17), `commands_set`, `command_open`, `command_run`,
 /// `command_stop` and `command_read` `host.commands`' (R9.19).
 fn features_of(op: &str) -> Option<&'static [&'static str]> {
-    use atem_client::session::commands::{COMMANDS_FEATURE, CommandsRequest};
     use atem_client::session::host_work::{NATIVE_MAIL_FEATURE, SENDERS_FEATURE};
     use atem_client::session::unlock::UNLOCK_FEATURE;
     match op {
@@ -967,6 +981,9 @@ impl R9Host {
             .map(|f| f.to_string())
             .collect();
         features.extend(R9_FEATURES.iter().map(|f| f.to_string()));
+        // Commands of the owner (session-v1 R9.19); whether they are on is
+        // the `commands` event's to say.
+        features.push(COMMANDS_FEATURE.to_owned());
         if self.host_work_enabled {
             features.extend([
                 atem_client::session::host_work::LAUNCH_FEATURE.to_owned(),
@@ -1130,6 +1147,7 @@ impl R9Host {
             unlock_hinted: Vec::new(),
             cred: None,
             creds_calls: VecDeque::new(),
+            command_calls: VecDeque::new(),
             custodian_came: false,
             keys: false,
             keys_calls: VecDeque::new(),
@@ -2520,7 +2538,9 @@ impl R9Host {
             }
         };
         if let Err(denied) = verdict {
-            refuse(self, denied.code(), None);
+            // Of all who may not: a command needs a device with `control`.
+            let detail = (need == Need::Command).then(|| commands::Refusal::NeedsControl.detail());
+            refuse(self, denied.code(), detail);
             return Vec::new();
         }
         // Owner decision 2026-11-08 (#129): a deny's text reaches the agent
@@ -2628,6 +2648,10 @@ impl R9Host {
                 // Only with `host.creds` listed (refused above otherwise).
                 Some("cred_requests" | "cred_answer" | "host_lock" | "unlock_begin") => {
                     self.creds_op(att, authority, plain, re.as_deref(), parts);
+                    return Vec::new();
+                }
+                Some(op) if CommandsRequest::is_op(op) => {
+                    self.commands_op(att, authority, plain, re.as_deref(), parts);
                     return Vec::new();
                 }
                 _ => {}
@@ -2890,6 +2914,90 @@ impl R9Host {
     /// The `host.creds` requests waiting for the runtime, oldest first.
     pub fn take_creds_calls(&mut self) -> Vec<CredsCall> {
         self.creds_calls.drain(..).collect()
+    }
+
+    /// One of `host.commands`' five requests (session-v1 R9.19): read
+    /// strictly, then judged at the committed head by the core, a statement
+    /// with its signature, for this channel only. Then handed to the runtime
+    /// ([`CommandCall`]).
+    fn commands_op<J: Journal>(
+        &mut self,
+        att: &str,
+        authority: &Authority,
+        plain: &[u8],
+        re: Option<&str>,
+        parts: &mut Parts<'_, J>,
+    ) {
+        let mono = parts.now.host.mono_ms;
+        let judge = |request: &CommandsRequest| {
+            let principal = &authority.principal;
+            let (DeviceList::Open { m, .. }, Principal::Native { device_id }) =
+                (&parts.list, principal)
+            else {
+                return Err(commands::Refusal::NeedsControl);
+            };
+            let signed = match request {
+                CommandsRequest::Run { signed, .. }
+                | CommandsRequest::Set {
+                    on: Some(signed), ..
+                } => signed,
+                _ => {
+                    let manage = matches!(request, CommandsRequest::Set { .. });
+                    commands::check_rights(m.membership(), principal, manage)?;
+                    return Ok((device_id.clone(), None));
+                }
+            };
+            let host_id = &parts.host.context().atem_device_id;
+            let channel_id = self.channel_id_of(att).unwrap_or_default();
+            let list = m.membership();
+            let command = commands::verify_command(list, principal, host_id, channel_id, signed)?;
+            Ok(match command.kind {
+                CommandKind::On => (command.signer, None),
+                CommandKind::Run(run) => (command.signer, Some(run)),
+            })
+        };
+        let judged = CommandsRequest::decode(plain)
+            .map_err(commands::Refusal::Invalid)
+            .and_then(|request| judge(&request).map(|by| (request, by)));
+        let refusal = match judged {
+            Err(refusal) => refusal.to_error(re),
+            Ok(_) if self.command_calls.len() >= MAX_UNLOCK_CALLS => error(code::BUSY, re, None),
+            Ok((request, (device_id, run))) => {
+                return self.command_calls.push_back(CommandCall {
+                    attachment: att.to_owned(),
+                    device_id,
+                    request,
+                    run,
+                });
+            }
+        };
+        self.seal_to(att, &refusal.to_bytes(), mono);
+    }
+
+    /// The `host.commands` requests waiting for the runtime, oldest first. Not
+    /// those of a channel that closed since: its device may have been removed
+    /// or lost its roles, which closes it.
+    pub fn take_command_calls(&mut self) -> Vec<CommandCall> {
+        let mut calls = std::mem::take(&mut self.command_calls);
+        calls.retain(|call| self.by_attachment.contains_key(&call.attachment));
+        calls.into()
+    }
+
+    /// Whether `attachment` may see the owner's commands at the committed
+    /// head.
+    pub fn sees_commands<J: Journal>(&self, attachment: &str, parts: &Parts<'_, J>) -> bool {
+        let DeviceList::Open { m, .. } = &parts.list else {
+            return false;
+        };
+        self.authority_of(attachment).is_some_and(|authority| {
+            commands::check_rights(m.membership(), &authority.principal, false).is_ok()
+        })
+    }
+
+    /// An answer or an event of `host.commands` to `attachment`. Nothing when
+    /// it is gone.
+    pub fn send_commands(&mut self, attachment: &str, bytes: &[u8], now_mono: u64) {
+        self.seal_to(attachment, bytes, now_mono);
     }
 
     /// Whether an unlock custodian's channel was welcomed since the last
@@ -3670,6 +3778,14 @@ impl R9Host {
         let handle = self.by_attachment.get(att)?;
         match &self.chans.get(handle)?.phase {
             Phase::Open(a) => Some(&a.authority),
+            _ => None,
+        }
+    }
+
+    fn channel_id_of(&self, att: &str) -> Option<&str> {
+        let handle = self.by_attachment.get(att)?;
+        match &self.chans.get(handle)?.phase {
+            Phase::Open(a) => Some(a.channel.channel_id()),
             _ => None,
         }
     }

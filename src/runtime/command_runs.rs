@@ -61,7 +61,8 @@ pub struct NewRun {
 pub struct Busy;
 
 /// How commands run.
-struct Terms {
+#[derive(Clone)]
+pub(super) struct Terms {
     shell: OsString,
     env: Vec<(OsString, OsString)>,
     longest: Duration,
@@ -71,6 +72,7 @@ struct Terms {
 impl Terms {
     /// The user's login shell, with what an agent gets of the runtime's
     /// environment: nothing of a session, a profile or a sign-in.
+    #[cfg_attr(test, allow(dead_code))]
     fn of_the_user() -> Self {
         let shell = pty_open::login_shell();
         Self {
@@ -106,15 +108,18 @@ pub struct CommandRuns {
     sessions: HashMap<String, VecDeque<Arc<Run>>>,
     /// Those whose processes may still be there, a closed session's too.
     live: Vec<(Arc<Run>, JoinHandle<()>)>,
+    /// A test never runs anything in the user's own shell.
+    #[cfg(test)]
+    pub(super) terms: Option<Terms>,
 }
 
 impl CommandRuns {
     /// Runs `new` in `session`.
-    pub fn start(&mut self, session: &str, new: NewRun) -> Result<(), Busy> {
-        self.start_on(Terms::of_the_user(), session, new)
-    }
-
-    fn start_on(&mut self, terms: Terms, session: &str, new: NewRun) -> Result<(), Busy> {
+    pub fn start(&mut self, session: &str, new: NewRun) -> Result<wire::Run, Busy> {
+        #[cfg(not(test))]
+        let terms = Terms::of_the_user();
+        #[cfg(test)]
+        let terms = self.terms.clone().expect("the test's own terms");
         self.live.retain(|(_, thread)| !thread.is_finished());
         let runs = self.sessions.entry(session.into()).or_default();
         if runs.iter().any(|run| run.is_running()) {
@@ -154,16 +159,47 @@ impl CommandRuns {
                 }
             });
         match thread {
-            Ok(thread) => self.live.push((run, thread)),
+            Ok(thread) => self.live.push((run.clone(), thread)),
             Err(_) => run.over(RunState::Failed),
         }
-        Ok(())
+        Ok(run.info())
     }
 
     /// The runs of `session` as they are now, the oldest first.
     pub fn list(&self, session: &str) -> Vec<wire::Run> {
-        let runs = self.sessions.get(session).into_iter().flatten();
-        runs.map(|run| run.info()).collect()
+        self.runs(session).map(|run| run.info()).collect()
+    }
+
+    /// One of them; `None`: there is no such run.
+    pub fn get(&self, session: &str, run_id: &str) -> Option<wire::Run> {
+        self.find(session, run_id).map(|run| run.info())
+    }
+
+    /// Whether a run of any session has this id.
+    pub fn is_taken(&self, run_id: &str) -> bool {
+        self.sessions
+            .keys()
+            .any(|sid| self.find(sid, run_id).is_some())
+    }
+
+    /// The runs of `session` that aren't as `told`; one that only has more
+    /// output than that when `more`.
+    pub fn changed(
+        &self,
+        session: &str,
+        told: &HashMap<String, (RunState, u64)>,
+        more: bool,
+    ) -> Vec<wire::Run> {
+        self.runs(session)
+            .filter(|run| {
+                let now = run.now();
+                match told.get(&run.run_id) {
+                    Some((state, size)) if *state == now.state => more && *size != now.output.size,
+                    _ => true,
+                }
+            })
+            .map(|run| run.info())
+            .collect()
     }
 
     /// The output of a run from `from` on; `None`: there is no such run.
@@ -187,11 +223,16 @@ impl CommandRuns {
         }
     }
 
-    /// `session` closed: its command stops, and nothing of it is kept.
-    pub fn close(&mut self, session: &str) {
-        for run in self.sessions.remove(session).into_iter().flatten() {
-            run.stop();
-        }
+    /// Stops what runs in a session that is over, and keeps nothing of one
+    /// that is gone. `live`: whether a session is running; `None`: gone.
+    pub fn follow(&mut self, live: impl Fn(&str) -> Option<bool>) {
+        self.sessions.retain(|session, runs| {
+            let live = live(session);
+            if live != Some(true) {
+                runs.iter().for_each(|run| run.stop());
+            }
+            live.is_some()
+        });
     }
 
     /// The runtime ends: so does every command, within [`LAST_GRACE`].
@@ -205,9 +246,12 @@ impl CommandRuns {
         }
     }
 
+    fn runs(&self, session: &str) -> impl Iterator<Item = &Arc<Run>> {
+        self.sessions.get(session).into_iter().flatten()
+    }
+
     fn find(&self, session: &str, run_id: &str) -> Option<&Arc<Run>> {
-        let mut runs = self.sessions.get(session)?.iter();
-        runs.find(|run| run.run_id == run_id)
+        self.runs(session).find(|run| run.run_id == run_id)
     }
 }
 
@@ -263,8 +307,9 @@ impl Run {
     }
 
     fn stop(&self) {
-        // One that ended doesn't listen any more.
-        let _ = self.stop.send(Stop::Asked);
+        if self.is_running() {
+            let _ = self.stop.send(Stop::Asked);
+        }
     }
 
     fn over(&self, state: RunState) {

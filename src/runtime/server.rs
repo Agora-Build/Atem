@@ -461,6 +461,7 @@ pub async fn serve(
     // Admission has stopped: an orderly stop records it (r8 §H).
     if let Some(bridge) = server.bridge.as_mut() {
         bridge.close_cleanly();
+        bridge.end_commands().await;
     }
     // Let writers send what's queued (a restart's error) before the
     // connections close. Workers outlive this broker: the next one adopts them.
@@ -1731,6 +1732,10 @@ impl Server {
                         bridge.set_display_name(&config);
                     }
                     self.app.config = config;
+                }
+                // `atem config set commands off`.
+                if let Some(bridge) = self.bridge.as_mut() {
+                    bridge.commands_on();
                 }
                 // `atem unpair` (or a re-pair) replaced the pairing this link
                 // authenticated under: drop it and its attachments. With no

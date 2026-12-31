@@ -2771,6 +2771,8 @@ mod local_tests {
         // The machine's numbers (`load_bridge.rs`), on the channels of the
         // helpers above.
         include!("load_bridge_tests.rs");
+        // The owner's commands (`command_pass.rs`), with them.
+        include!("command_pass_tests.rs");
     }
     /// Unlock custody's plumbing (#234, the custody plan's row 7), beside
     /// the rig.

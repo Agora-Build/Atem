@@ -8,50 +8,53 @@ use std::time::Instant as Clock;
 const GRACE: Duration = Duration::from_millis(400);
 const KEY: &str = "sk-proj-abcdef1234567890ABCDEF";
 
+impl Terms {
+    /// `/bin/sh` with `home` and little patience.
+    pub(in crate::runtime) fn of_a_test(home: &std::path::Path) -> Self {
+        let shell = "/bin/sh".into();
+        let env = environment(&shell, |name| match name {
+            "HOME" => Some(home.into()),
+            "PATH" => Some("/usr/bin:/bin".into()),
+            _ => None,
+        });
+        Self {
+            shell,
+            env,
+            longest: Duration::from_secs(20),
+            grace: GRACE,
+        }
+    }
+}
+
 struct Host {
     runs: CommandRuns,
     dir: tempfile::TempDir,
-    longest: Duration,
 }
 
 impl Host {
     fn new() -> Self {
-        Self {
-            runs: CommandRuns::default(),
-            dir: tempfile::tempdir().unwrap(),
-            longest: Duration::from_secs(20),
-        }
+        let dir = tempfile::tempdir().unwrap();
+        let mut runs = CommandRuns::default();
+        runs.terms = Some(Terms::of_a_test(dir.path()));
+        Self { runs, dir }
     }
 
-    fn start(&mut self, run_id: &str, text: &str) -> Result<(), Busy> {
-        self.start_in("/bin/sh", self.dir.path().into(), run_id, text)
+    fn terms(&mut self) -> &mut Terms {
+        self.runs.terms.as_mut().unwrap()
     }
 
-    fn start_in(
-        &mut self,
-        shell: &str,
-        folder: PathBuf,
-        run_id: &str,
-        text: &str,
-    ) -> Result<(), Busy> {
-        let home = self.dir.path().as_os_str().to_owned();
-        let terms = Terms {
-            shell: shell.into(),
-            env: environment(&shell.into(), |name| match name {
-                "HOME" => Some(home.clone()),
-                "PATH" => Some("/usr/bin:/bin".into()),
-                _ => None,
-            }),
-            longest: self.longest,
-            grace: GRACE,
-        };
+    fn start(&mut self, run_id: &str, text: &str) -> Result<wire::Run, Busy> {
+        self.start_in(self.dir.path().into(), run_id, text)
+    }
+
+    fn start_in(&mut self, folder: PathBuf, run_id: &str, text: &str) -> Result<wire::Run, Busy> {
         let new = NewRun {
             run_id: run_id.into(),
             device_id: "phone".into(),
             text: text.into(),
             folder,
         };
-        self.runs.start_on(terms, "s1", new)
+        self.runs.start("s1", new)
     }
 
     fn info(&self, run_id: &str) -> wire::Run {
@@ -74,7 +77,7 @@ impl Host {
     fn run(&mut self, text: &str) -> (RunState, String) {
         self.start("r", text).unwrap();
         let ended = (self.ended("r").state, self.text("r"));
-        self.runs.close("s1");
+        self.runs.follow(|_| None);
         ended
     }
 
@@ -180,11 +183,12 @@ fn one_that_cant_start_has_failed() {
         ("/no/such/shell", folder.clone()),
         ("/bin/sh", folder.join("gone")),
     ] {
-        host.start_in(shell, folder, "r", "echo x").unwrap();
+        host.terms().shell = shell.into();
+        host.start_in(folder, "r", "echo x").unwrap();
         let run = host.ended("r");
         assert_eq!((run.state, run.size), (RunState::Failed, 0));
         assert!(run.ended_at.is_some());
-        host.runs.close("s1");
+        host.runs.follow(|_| None);
     }
 }
 
@@ -248,7 +252,7 @@ fn what_ignores_the_stop_is_killed() {
             "{elsewhere}: {:?}",
             asked.elapsed()
         );
-        host.runs.close("s1");
+        host.runs.follow(|_| None);
     }
 }
 
@@ -270,7 +274,7 @@ fn a_stopped_run_ends_without_what_left_its_group() {
 #[test]
 fn a_command_that_takes_too_long_is_stopped() {
     let mut host = Host::new();
-    host.longest = Duration::from_millis(200);
+    host.terms().longest = Duration::from_millis(200);
     host.start("r1", "echo $$; sleep 30").unwrap();
     let pid = host.printed_pid("r1");
     assert_eq!(host.ended("r1").state, RunState::TimedOut);
@@ -281,7 +285,7 @@ fn a_command_that_takes_too_long_is_stopped() {
 fn one_command_at_a_time_and_the_last_twenty_kept() {
     let mut host = Host::new();
     host.start("long", "sleep 30").unwrap();
-    assert_eq!(host.start("r", "echo x"), Err(Busy));
+    assert_eq!(host.start("r", "echo x").unwrap_err(), Busy);
     host.runs.stop_all();
     assert_eq!(host.ended("long").state, RunState::Stopped);
     for n in 0..MAX_RUNS {
@@ -299,7 +303,7 @@ async fn a_closed_session_and_the_runtimes_end_stop_the_command() {
     let mut host = Host::new();
     host.start("r1", "echo $$; sleep 30").unwrap();
     let pid = host.printed_pid("r1");
-    host.runs.close("s1");
+    host.runs.follow(|_| None);
     assert!(host.runs.list("s1").is_empty());
     gone(pid);
 
@@ -343,7 +347,7 @@ fn an_unfinished_line_is_shown_while_the_command_waits() {
     assert_eq!(first, "key ");
     let all = until("the rest", || Some(host.text("r1")).filter(|t| t.len() > 4));
     assert_eq!(all, "key [redacted] .. ..");
-    host.runs.close("s1");
+    host.runs.follow(|_| None);
 }
 
 fn cleaned(parts: &[&[u8]]) -> String {

@@ -104,6 +104,8 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+#[path = "command_pass.rs"]
+mod command_pass;
 #[path = "host_work_bridge.rs"]
 mod host_work_bridge;
 pub use host_work_bridge::{Prepared, Ready, RemoteLaunch, SignInWait};
@@ -631,6 +633,7 @@ pub struct HostBridge {
     last_messages: last_message_bridge::LastMessages,
     /// The machine's numbers, for the owner's apps (`load_bridge`).
     loads: load_bridge::Loads,
+    commands: command_pass::OwnerCommands,
     waiting: waiting_bridge::Waiting,
     /// Sessions whose terminal frames are held from attachments without
     /// `control` while a framed prompt's turn runs (`view_pause_pass`), as
@@ -1117,6 +1120,7 @@ impl HostBridge {
             prompt_tags: Default::default(),
             last_messages: Default::default(),
             loads: Default::default(),
+            commands: Default::default(),
             waiting: Default::default(),
             view_pauses: Default::default(),
             pauses_loaded: HashSet::new(),
@@ -2557,6 +2561,7 @@ impl HostBridge {
         if !adopting {
             self.load_pass(&cx);
         }
+        self.command_pass(&mut cx);
         self.frames(&mut cx);
         self.heartbeats(&mut cx);
         let effects = self.r9_call(|r9, parts| r9.reap(parts));
