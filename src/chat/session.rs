@@ -744,6 +744,10 @@ fn user_message(
 ) -> ChatMessage {
     let (own, files) = files::split(text);
     let mut text = redact(&own);
+    // The worker's blank after a `\` at the end.
+    if text.ends_with("\\ ") {
+        text.pop();
+    }
     // The text's room: the bound less the ids, the files and the part's own
     // cost.
     let room = MAX_MESSAGE_BYTES.saturating_sub(

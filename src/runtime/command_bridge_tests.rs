@@ -196,6 +196,42 @@ fn a_command_completes_and_its_message_stays() {
     });
 }
 
+/// Claude Code reads a `\` before the Enter as a new line. A message, one sent
+/// while it works and a command go in all the same, and show as they were sent.
+#[test]
+fn a_text_may_end_in_a_backslash() {
+    local(async {
+        let mut rig = Rig::start().await;
+        std::fs::write(rig.control.join("queue"), "text").unwrap();
+        let shows = async |rig: &mut Rig, id: &str, text: &str| {
+            let at = rig.chat_from(0, "message", |d| d["requestId"] == id).await;
+            let message = &rig.rt.peer.seen[at]["data"];
+            assert_eq!(message["parts"][0]["markdown"], text, "{message}");
+        };
+        let first = rig.prompt("look in C:\\");
+        shows(&mut rig, &first, "look in C:\\").await;
+        let payload = json!({"text": "and D:\\"});
+        let behind = uuid::Uuid::new_v4().to_string();
+        let binding = rig.rt.peer.binding(&rig.sid, &rig.pg, Some(rig.lease));
+        let submit = json!({"binding": binding, "request_id": behind, "kind": "prompt",
+            "payload": payload, "deliver": "queue"});
+        rig.rt.peer.request("submit", submit);
+        assert_eq!(rig.settled(&behind).await, done("delivered while busy"));
+        rig.it_did(&["queued and D:\\ "]).await;
+        std::fs::write(rig.control.join("complete"), "").unwrap();
+        final_receipt(&mut rig.rt.peer, &first).await;
+        shows(&mut rig, &behind, "and D:\\").await;
+        let from = rig.rt.peer.seen.len();
+        std::fs::write(rig.control.join("complete"), "").unwrap();
+        rig.chat_from(from, "status", |d| d["state"] == "ready")
+            .await;
+        let command = rig.prompt("/context \\");
+        assert_eq!(rig.settled(&command).await, done("sent as a command"));
+        shows(&mut rig, &command, "/context \\").await;
+        rig.rt.shutdown().await;
+    });
+}
+
 /// Agreed points 3, 3b, 4 and 5: an open menu is told before anything is
 /// refused for it, in the `status` event and in `opened`; what is refused is
 /// not recorded, so the same request goes in afterwards; an `interrupt` closes

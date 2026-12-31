@@ -493,7 +493,10 @@ records a paste of several lines between tags of its own (2.1.358:
 `<pasted_content id="9957">` and `</pasted_content id="9957">`), and puts a
 backslash after the `<` of such a tag in the paste itself: Atem takes both
 off as it reads the hook and the transcript (`without_paste_tags`), so
-acceptance and the chat both see the text as sent. No acceptance within 10 s
+acceptance and the chat both see the text as sent. It also reads a backslash
+right before the Enter as a new line and sends nothing, so for Claude the worker
+puts a blank after a text that ends in one, which the chat doesn't show
+(`user_message`). No acceptance within 10 s
 → `error {requestId, "delivery unknown; check the terminal"}`; it is never
 resent.
 

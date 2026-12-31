@@ -1914,3 +1914,38 @@ fn claude_takes_no_command_that_ends_in_a_backslash() {
     assert_eq!(t.said(2), SENT);
     t.did_only(2, &["shell turn-2 !echo end\\", "ran turn-2"]);
 }
+
+/// Every other text goes in, with a blank after it: a message, one for the
+/// running turn, a command. Codex gets it as it is.
+#[test]
+fn a_backslash_before_the_enter_is_no_new_line() {
+    let typed = |t: &Approving, text: &str| {
+        let paste = format!("\x1b[200~{text}\x1b[201~\r");
+        t.got(paste.as_bytes());
+    };
+    let mut t = Approving::boxed("ses-dddddddd7666");
+    t.tell("queue", "text");
+    t.paste_claude(1, "look in C:\\");
+    assert_eq!(t.said(1), SENT);
+    typed(&t, "look in C:\\ ");
+    t.broker.send(
+        json!({"op": "paste", "seq": 2, "text": "and D:\\", "input_epoch": 0,
+        "mid_turn": true, "request_id": "r2"}),
+    );
+    assert_eq!(t.said(2), SENT);
+    typed(&t, "and D:\\ ");
+    t.tell("complete", "");
+    let events = ["queued and D:\\ ", "completed turn-1"];
+    let taken = "dequeued turn-2 and D:\\ ";
+    t.did_only(0, &[&events[..], &[taken]].concat());
+    t.broker.send(
+        json!({"op": "paste", "seq": 3, "text": "/context \\", "input_epoch": 0,
+        "command": true, "request_id": "r3"}),
+    );
+    typed(&t, "/context \\ ");
+
+    let mut t = Approving::boxed_codex("ses-dddddddd7777");
+    t.paste_claude(2, "look in C:\\");
+    assert_eq!(t.said(2), SENT);
+    t.did_only(2, &["prompt turn-2 look in C:\\"]);
+}

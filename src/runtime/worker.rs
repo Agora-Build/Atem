@@ -1894,11 +1894,18 @@ impl Worker {
                     input_epoch,
                     not_after,
                 }),
-                Ok(epoch) => match if mid_turn {
-                    self.input
-                        .paste_fenced_mid_turn(&text, epoch, seq, not_after)
-                } else {
-                    self.input.paste_fenced(&text, epoch, seq, not_after)
+                Ok(epoch) => match {
+                    // Claude Code reads a `\` before the Enter as a new line; the
+                    // chat shows the text without this blank (`user_message`).
+                    let claude = self.program() == Some(Provider::Claude);
+                    let blank = claude && text.ends_with('\\');
+                    let typed = format!("{text}{}", if blank { " " } else { "" });
+                    if mid_turn {
+                        self.input
+                            .paste_fenced_mid_turn(&typed, epoch, seq, not_after)
+                    } else {
+                        self.input.paste_fenced(&typed, epoch, seq, not_after)
+                    }
                 } {
                     Ok(()) => {
                         if command {
