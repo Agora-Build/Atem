@@ -1,4 +1,4 @@
-//! `!` commands as the agents record them (designs/agent-chat-api.md §3.7):
+//! `!` commands as the agents record them (designs/agent-chat-api.md §3.8):
 //! the person's message and its part `output`, live, in the history and after
 //! a restart.
 use super::*;

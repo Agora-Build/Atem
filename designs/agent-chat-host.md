@@ -454,10 +454,10 @@ all hold; a chat message waits for 4 and 5 ("Messages that wait"):
    and contains only printable characters,
    `\n` and `\t` (anything else, including ESC, is refused, not stripped: an
    embedded paste-end marker could otherwise inject keystrokes), and its first
-   non-whitespace character is not `!` ("shell commands (!) are not available
-   from the chat": it runs a shell command without a permission prompt; `#` is
-   allowed). One with `/` is a command ("Commands of the agent's own"); in a
-   message of another agent, a task or host work it is refused ("commands and
+   character that isn't blank is not `!`, which runs a shell command without a
+   permission prompt (`#` is allowed): such a one goes the way of "A `!` command
+   from the chat". One with `/` is a command ("Commands of the agent's own"); in a
+   message of another agent, a task or host work both are refused ("commands and
    shell mode are not available from chat");
 4. status is `ready` and no other prompt is waiting for acceptance;
 5. **the terminal's input holds no draft**: nobody typed since the agent took a
@@ -796,6 +796,65 @@ broker refuses them, nothing typed. Known limits: a command that Codex turns
 into a prompt of its own (`/init`) shows that prompt as well; one executing
 across a broker restart is `outcome_unknown`.
 
+### A `!` command from the chat
+
+What a client sees is in [agent-chat-api.md](agent-chat-api.md) §3.8, the
+message, the statement and the refusals in
+[session-v1](protocol/atem-session-v1.md) R9.19.
+
+**One way in** (`src/session_protocol/chat_command.rs`). The r9 host takes a
+prompt that is a `!` command, or that carries a statement, out of a session's
+other messages and judges it at the committed device list. The runtime
+(`HostBridge::chat_command`, `src/runtime/command_pass.rs`) adds the switch, the
+used ids, which it keeps with those of the CMD tab, the age, and whether the
+agent takes one now. `SessionHost::receive_command` lets in this one message;
+the lease and the journal follow as for any prompt. A submit that comes to the
+session host in another way is refused, and so is the text of a task, of another
+agent's message and of a message that would wait (`clean_prompt`); those that the
+runtime writes itself start with Atem's own line in any case. One that was
+accepted and not typed when Atem stopped is `rejected` at the restart, never
+typed.
+
+**Typing.** The text goes to the agent byte for byte as it was signed, as a paste
+with its Enter, in one write. The worker looks once more right before it: the
+agent is ready, nobody typed, and the input box is on the screen and empty. The
+agent took the command as soon as a hook or its record shows it, Claude says
+under its box that it works, or the box is empty again after the 2 s of a `/`
+command. When the box still holds it, the worker takes the text out and the
+receipt is `rejected`: no command is left lying there while the app believes it
+runs. The message is made then (`LogItem::Command`), the state is `working`, and
+the agent's record joins this message, by the text.
+
+**Its end.** Codex records the begin and the end of each command. Claude records
+one only when it is over, and one that was stopped not at all, so for Claude the
+worker follows the screen (`src/runtime/worker_shell.rs`): the line under the
+input box says `esc to interrupt` while the command runs, and how long it has run
+is drawn anew every second. What ends the state `working`:
+
+| What happened | Claude Code | Codex |
+|---|---|---|
+| The command ended | the end of Claude's answer, as for any turn. When it doesn't answer (its setting `respondToBashCommands`): the record is there, the line is gone and nothing was drawn for 2 s | `task_complete` |
+| Stop from an app | the line is gone, and 0.3 s after the Escape the text is back in the box, or 1 s after it no text is: `interrupted` | `turn_aborted`: `interrupted` |
+| Escape at the terminal | the same | the same |
+| It ended another way and nothing was recorded (Ctrl+C at the terminal) | the line is gone and nothing was drawn for 5 s: `interrupted` | its record |
+| The agent ended | the end of the session | the same |
+| The runtime restarted | nothing: the worker goes on, and the next runtime takes the message, its request and the state from it | the same |
+
+While the line is there the state stays `working`, however long it takes. An
+Escape after which the line is still there 2 s later ended nothing. A record that
+comes after such an end is a message of its own, without a `requestId`.
+
+**The text that came back.** After an Escape Claude puts the command back into its
+box, in shell mode, where the next message would join it and run. After an app's
+Stop the worker takes it out before it says that the turn is over: Ctrl+U, then
+Backspace, each only while the box holds just this command, or only its `!`, and
+nobody typed since the Stop; each key gets 1 s, both 2 s. In every other case the
+text stays, and the terminal has unsent input. From an Escape until the box is
+known, messages wait in the worker. While the command runs they don't: both
+agents take them as during any turn.
+
+The logs carry the ids and the outcome of a command, never its text or output.
+
 ### Shell commands
 
 A `!` command that the agent ran in its own shell is a person's message with
@@ -835,12 +894,13 @@ text as sent, never the output.
 
 ```
 message {
-  messageId,          // Claude message.id (assistant) or entry uuid (user)
+  messageId,          // Claude message.id (assistant) or entry uuid (user);
+                      // a command's from the chat is Atem's
   role: "user" | "assistant",
   origin?: "local" | "remote",   // user messages only
   turnId,             // the prompt this message belongs to (Claude promptId)
   command?: true,     // a `/` command sent from the chat, whose turnId is its
-                      // own, or a `!` command
+                      // own, or a `!` command, from the chat or typed
   files?: [ { file_id, name, size, media_type, removed?: true } ],
                       // on user messages sent with files ("Files"); one of
                       // files alone has no parts

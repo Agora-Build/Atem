@@ -120,8 +120,9 @@ atem agent stop <session>
   Claude Code asks for shows in the terminal only after 10 minutes, or after
   Ctrl+] and `a`; until then answer it from an app.
 - **Run a shell command in a session's folder** from an Astation app, also while
-  the agent works. It is off until you turn it on in Astation, on the host's
-  page, and you confirm each command.
+  the agent works. Or start a message with `!`: then the agent runs the command
+  and reads what it prints. Both are off until you turn them on in Astation, on
+  the host's page, and you confirm each command.
 
 In a session, press Ctrl+] and then:
 

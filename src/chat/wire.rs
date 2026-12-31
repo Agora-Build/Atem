@@ -106,7 +106,7 @@ struct MessageBody<'a> {
     request_id: Option<&'a str>,
     created_at: i64,
     parts: Vec<PartBody<'a>>,
-    /// A command of the agent's own, or a `!` command (§3.7).
+    /// A command of the agent's own, or a `!` command (§3.7, §3.8).
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     command: bool,
     /// A task prompt's user message (`chat.task_turns`,

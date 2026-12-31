@@ -440,7 +440,7 @@ Kinds and payloads (v1):
 
 | kind | payload | completes when |
 |---|---|---|
-| `prompt` | `{"text": string, "files"?: [file_id], "command"?: {"statement", "signature"}}` ("Files" below; `command`, two strings: a `!` command, R9.19) | the provider confirms the turn ended (chat-v1 `complete`); `detail` is the turn's outcome, `"done"` or `"interrupted"`. A command of the agent's own (`/`) or a `!` command: once it was typed ([../agent-chat-api.md](../agent-chat-api.md) §3.7) |
+| `prompt` | `{"text": string, "files"?: [file_id], "command"?: {"statement", "signature"}}` ("Files" below; `command`, two strings: a `!` command, R9.19) | the provider confirms the turn ended (chat-v1 `complete`); `detail` is the turn's outcome, `"done"` or `"interrupted"`. A command of the agent's own (`/`) or a `!` command: once it was typed ([../agent-chat-api.md](../agent-chat-api.md) §3.7, §3.8) |
 | `interrupt` | `{}` | the provider reports the turn interrupted, or the turn was already over (`detail`); while a command's menu is open, the menu closed |
 | `stop` | `{}` | the agent process exits |
 | `approval` | `{"approval_id", "decision", "rule_id"?, "message"?, "answers"?}` (§6a) | the agent reports it applied the decision |
@@ -6214,7 +6214,9 @@ What differs from a run:
   older connection that stays ended, count as for a run (step 6).
 - **An id works once.** It is used up by every submit whose statement has passed
   the first four steps, whatever the answer was: `lease_held`, `stale_lease` and
-  `busy` too. One that was accepted gets its receipt again (§6).
+  `busy` too, and also when a refusal of the table below (the switch is off,
+  `files`, `deliver`) is the one that is told. One that was accepted gets its
+  receipt again (§6).
 - **The lease** is needed as for any prompt: the one held, `acquire`, or
   `takeover` with `expected_controller` (§F).
 - **It never waits**, on no side: a confirmed command must not run an hour later.
@@ -6253,8 +6255,11 @@ again takes a new `request_id`, a new statement and a new confirmation.
 **After a lost connection** the app sends `command_open` on the new one first,
 and then `receipt_query` for a `!` command that got no answer. From the
 `command_open` on, the host runs nothing that still arrives over the older
-connection. So "no receipt" then means that it never ran and never will, and only
-then the app may ask the person again. In another order the command could be held
+connection. It sees to that before it reads the next message of any connection,
+also when it refuses the `command_open`; one that it can't read, or of a device
+without `control`, does nothing. So an app may send both right after each other,
+and "no receipt" then means that the command never ran and never will. Only then
+the app may ask the person again. In another order the command could be held
 up on the old connection and run beside its repetition.
 
 **On the host.**

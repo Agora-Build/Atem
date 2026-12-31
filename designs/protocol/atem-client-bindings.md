@@ -720,7 +720,7 @@ and only then ask the person again.
 | `connection.send_command_run(command, now)` | answered with a `command`. The same statement again starts nothing |
 | `is_chat_command(text)` | whether the host takes a prompt for a `!` command: its first character that shows something is `!` |
 | `connection.chat_command_request(log, session_id, text, now)` | a `CommandRequest` for a `!` command. Refused as `command_run_request`, and for `a ! command starts with the !`, `a ! command is empty` and `a command is one line` |
-| `connection.submit_chat_command(command, now)` | the signed one, sent as its prompt. Refused (`Request`): `host feature not available`, `the statement's kind isn't chat`, `unknown session`, `the session's process is another one` |
+| `connection.submit_chat_command(command, now)` | the signed one, sent as its prompt. Refused (`Request`): `host feature not available`, `the statement's kind isn't chat`, `unknown session`, `the session's process is another one`, and `the signature doesn't fit` for a statement of another connection |
 | `connection.send_command_open(session_id, now)` | the session's runs, a `command_runs`, and from then on its `command` events on this connection, in place of the session before; none ends them |
 | `connection.send_command_stop(session_id, run_id, now)` | stops a run, any device's. Answered with a `command` |
 | `connection.send_command_read(session_id, run_id, from, now)` | a part of the output from the byte `from`, 0 or the `next` of the answer before. Answered with a `command_text` |
