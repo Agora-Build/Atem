@@ -391,8 +391,10 @@ impl Holder {
         passed.answers = std::mem::take(&mut self.answers);
         // Another statement than the last turn's locks this host.
         let locks = found.kept.locked_by().is_some() && found.kept.counter() != self.kept.counter();
-        // The first one after `atem cred lock` is that lock's copy, which a
-        // manager's app signs by itself: the unlock asked for since goes on.
+        // While `atem cred lock` holds the host and no statement does, it is
+        // that lock's copy, which a manager's app signs by itself: the unlock
+        // asked for since goes on. A manager's own lock then looks the same;
+        // no grant opens the keys before a newer statement clears it.
         let copy = self.standing.cause == CredCause::Command && self.kept.locked_by().is_none();
         passed.ends_unlocks = (locks && !copy) || found.out;
         let next = self.after(&found, locks, now);
