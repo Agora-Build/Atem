@@ -10,6 +10,9 @@
 //! | `command_stop {id, session_id, run_id}` | `command {re, session_id, run}` |
 //! | `command_read {id, session_id, run_id, from}` | `command_text {re, run_id, from, text, next}` ([`CommandText`]) |
 //!
+//! A `!` command of the chat has no message here: it is a prompt submit that
+//! carries its statement ([`read_chat_command`]).
+//!
 //! `commands` and `command` also come with no `re`, as events. Every message
 //! has an `id` of its own. Who may send them:
 //! [`crate::principal::Need::Command`], then [`crate::commands::check_rights`]
@@ -23,10 +26,13 @@ use base64::engine::general_purpose::STANDARD;
 use serde_json::{Map, Value, json};
 
 use super::keys::{exact, read_data, session, uuid};
-use super::wire::{is_session_id, is_uuid_v4};
+use super::wire::{COMMAND_FIELD, FILES_FIELD, is_session_id, is_uuid_v4};
 use crate::account_key::SignedStatement;
 use crate::canonical::MAX_SAFE_INTEGER;
-use crate::commands::{Command, CommandKind, MAX_STATEMENT_BYTES, check_text, has_control};
+use crate::commands::{
+    CHAT_NEEDS_CONFIRMATION, CHAT_NEVER_WAITS, CHAT_NO_FILES, Command, CommandKind,
+    MAX_STATEMENT_BYTES, check_chat_text, check_text, has_control,
+};
 use crate::membership::entry::id_ok;
 
 /// The feature a host lists in its welcome when it serves these requests.
@@ -135,6 +141,40 @@ fn signed(
         return Err(other);
     }
     Ok(signed)
+}
+
+/// The rules of a prompt submit that is a `!` command, whoever sent it: one
+/// whose text is ([`crate::commands::is_chat_command`]), or whose `payload`
+/// carries a `command`. `deliver`: the submit has one. `own_device`: it came
+/// from one of the owner's devices, which signs every one; a service or a
+/// browser grant has nobody to ask and sends the prompt alone.
+///
+/// The statement, for [`crate::commands::verify_chat_command`]. `Err` is the
+/// first rule broken, the `detail` of the `invalid_request`: no `command`, the
+/// text ([`crate::commands::check_chat_text`]), `files`, `deliver`, then the
+/// statement's own.
+pub fn read_chat_command(
+    payload: &Value,
+    deliver: bool,
+    own_device: bool,
+) -> Result<Option<SignedStatement>, &'static str> {
+    let command = payload.get(COMMAND_FIELD);
+    if own_device && command.is_none() {
+        return Err(CHAT_NEEDS_CONFIRMATION);
+    }
+    check_chat_text(payload["text"].as_str().ok_or("text")?)?;
+    if payload.get(FILES_FIELD).is_some() {
+        return Err(CHAT_NO_FILES);
+    }
+    if deliver {
+        return Err(CHAT_NEVER_WAITS);
+    }
+    let Some(command) = command else {
+        return Ok(None);
+    };
+    let command = command.as_object().filter(|c| c.len() == 2);
+    let command = command.ok_or(COMMAND_FIELD)?;
+    signed(command, "chat", "the statement's kind isn't chat").map(Some)
 }
 
 impl CommandsRequest {

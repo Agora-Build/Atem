@@ -2735,6 +2735,21 @@ fn only_who_runs_the_session_sends_a_command() {
     assert_error(&only(&mut rt, "v"), "forbidden");
 }
 
+/// A `!` command's signed prompt isn't served yet: refused as any message of
+/// another version, nothing recorded and no lease moved.
+#[test]
+fn a_signed_prompt_is_not_taken() {
+    let mut rt = setup();
+    for text in ["!ls", "run the tests"] {
+        let mut m = text_submit(&rt, None, 1, text);
+        m["data"]["payload"]["command"] = json!({"statement": "AA==", "signature": "AA=="});
+        rt.send("c1", &m);
+        assert_error(&only(&mut rt, "c1"), "unsupported_version");
+    }
+    assert!(rt.host.receipt(&rid(1)).is_none());
+    assert_eq!(rt.host.lease_holder(S1), None);
+}
+
 /// A command takes no files and is one line, and shell mode stays refused.
 #[test]
 fn a_command_with_files_and_shell_mode_are_refused() {

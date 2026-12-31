@@ -142,7 +142,7 @@ use super::wire::{
     TerminalRequest,
 };
 use crate::chat::history::valid_page_id;
-use atem_client::principal::{Authority, Op as ScopeOp};
+use atem_client::principal::{Authority, ScopeView};
 use atem_client::session::files::{ChatFile, FileState, check_file_ids};
 use atem_client::session::questions::Question;
 use serde_json::{Value, json};
@@ -242,15 +242,6 @@ pub const DETAIL_MENU_OPEN: &str = "a menu is open in the agent; close it, then 
 pub const DETAIL_MENU_CLOSED: &str = "the menu is closed";
 /// It didn't close the menu (`rejected`).
 pub const DETAIL_MENU_NOT_CLOSED: &str = "the menu didn't close; use the terminal";
-/// The ops a service or a browser grant needs, all of them, for a command of
-/// the agent's own: it can do whatever the agent's menus do.
-const COMMAND_OPS: [ScopeOp; 5] = [
-    ScopeOp::Prompt,
-    ScopeOp::Interrupt,
-    ScopeOp::Stop,
-    ScopeOp::Launch,
-    ScopeOp::Approval,
-];
 /// A `host-work` request its start check refused, or host-work withdrew
 /// (session-v1 R9.14 items 3, 4): `rejected` before any effect.
 pub const DETAIL_WITHDRAWN_BY_HOST: &str = "withdrawn by the host";
@@ -935,11 +926,11 @@ impl Attachment {
         self.scope.as_ref().is_none_or(|a| a.scope.is_none())
     }
     /// It may send commands of the agent's own: a service or a browser grant
-    /// only with all of `COMMAND_OPS`; `control` is checked as for any
+    /// only with all of `principal::COMMAND_OPS`; `control` is checked as for any
     /// prompt.
     fn may_command(&self) -> bool {
-        let ops = self.scope.as_ref().and_then(|a| a.scope.as_ref());
-        ops.is_none_or(|scope| COMMAND_OPS.iter().all(|op| scope.ops.contains(op)))
+        let scope = self.scope.as_ref().and_then(|a| a.scope.as_ref());
+        scope.is_none_or(ScopeView::may_command)
     }
     fn welcomed(&self) -> bool {
         self.controller_session.is_some()
@@ -4300,6 +4291,10 @@ impl<J: Journal> SessionHost<J> {
         // provenance (`submit_host_work`), and only it carries one.
         if is_host_work(&self.attachments[att].principal) != self.admitting.is_some() {
             return Err(ErrorCode::InvalidRequest);
+        }
+        // No `!` command runs yet, so none is taken for an ordinary prompt.
+        if payload.get(wire::COMMAND_FIELD).is_some() {
+            return Err(ErrorCode::UnsupportedVersion);
         }
         self.check_binding(att, b)?;
         // `deliver` (session-v1 §6): a mode this host takes (`queue`,

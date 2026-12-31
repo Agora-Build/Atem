@@ -5281,6 +5281,18 @@ mod commands_ops {
             refusal(attached.command_run_request(&log, SES_A, "ls", now())),
             NONE
         );
+        assert_eq!(
+            refusal(attached.chat_command_request(&log, SES_A, "!ls", now())),
+            NONE
+        );
+        let unsigned = atem_client::account_key::SignedStatement {
+            statement: Vec::new(),
+            signature: Vec::new(),
+        };
+        assert_eq!(
+            refusal(attached.submit_chat_command(&unsigned, now())),
+            NONE
+        );
         assert_eq!(refusal(attached.send_commands_set(None, now())), NONE);
         assert_eq!(
             refusal(attached.send_command_open(Some(SES_A), now())),
@@ -5384,6 +5396,153 @@ mod commands_ops {
         let sent = attached.send_commands_set(None, now()).unwrap();
         let got = ask(&mut attached, &mut wire, sent, now());
         assert!(!Commands::from_data(&got[0]).unwrap().on);
+    }
+
+    /// The errors in `events`, each its code and detail.
+    fn errors(events: &[Event]) -> Vec<(String, Option<String>)> {
+        let error = |e: &Event| match e {
+            Event::Error(e) => Some((e.code.clone(), e.detail.clone())),
+            _ => None,
+        };
+        events.iter().filter_map(error).collect()
+    }
+
+    /// A `!` command: the statement of the text without the blanks around it,
+    /// signed and sent as the prompt it says, which the host's own checks take.
+    /// Nothing of it can be told apart from what was signed, and `submit_prompt`
+    /// sends none.
+    #[test]
+    fn a_device_signs_a_chat_command() {
+        let world = World::new(&L);
+        serve(&world, honest);
+        let now = || world.mono();
+        let log = world.log(&L);
+        let phone = Device::native(&world, "dev-phone", log.clone());
+        let mut wire = world.tcp();
+        let mut attached = phone.connect(&mut wire).unwrap();
+        assert_eq!(
+            refusal(attached.chat_command_request(&log, SES_A, "!ls", now())),
+            "unknown session"
+        );
+        list(&mut attached, &mut wire, now());
+
+        let request = attached
+            .chat_command_request(&log, SES_A, "\n !git status \n", now())
+            .unwrap();
+        let command = request.statement().clone();
+        let CommandKind::Chat(asked) = command.kind.clone() else {
+            panic!("a chat command");
+        };
+        assert_eq!(
+            (&*asked.session_id, &*asked.process_gen, &*asked.text),
+            (SES_A, "22222222-2222-4222-8222-222222222222", "!git status")
+        );
+        let signed = sign(&world, "dev-phone", &request);
+        let (_, frame) = attached.submit_chat_command(&signed, now()).unwrap();
+        // It asked for the lease with it, and its receipt is `run_id`'s.
+        let events = exchange(&mut attached, &mut wire, &frame, now(), |e| {
+            has_receipt(e, ReceiptState::Completed)
+        });
+        assert!(events.iter().any(|e| matches!(e, Event::Session(m)
+            if matches!(&m.op, Op::Receipt(r) if r.request_id == command.run_id
+                && r.state == ReceiptState::Accepted && r.lease.is_some()))));
+        assert!(attached.lease(SES_A).unwrap().controls(now()));
+        // The next one goes under the lease it holds.
+        let request = attached
+            .chat_command_request(&log, SES_A, "!ls", now())
+            .unwrap();
+        let next = sign(&world, "dev-phone", &request);
+        let (_, frame) = attached.submit_chat_command(&next, now()).unwrap();
+        let events = exchange(&mut attached, &mut wire, &frame, now(), |e| {
+            has_receipt(e, ReceiptState::Completed)
+        });
+        assert_eq!(errors(&events), []);
+
+        // Refused before the person is asked.
+        for (text, why) in [
+            ("ls", "a ! command starts with the !"),
+            ("\u{a0}!ls", "text has a space other than the ordinary one"),
+            ("! ", "a ! command is empty"),
+            ("!ls\npwd", "a command is one line"),
+        ] {
+            let built = attached.chat_command_request(&log, SES_A, text, now());
+            assert_eq!(refusal(built), why, "{text:?}");
+        }
+        // The CMD tab's statement isn't sent as a prompt, nor this one there.
+        let request = attached
+            .command_run_request(&log, SES_A, "!ls", now())
+            .unwrap();
+        let run = sign(&world, "dev-phone", &request);
+        assert_eq!(
+            refusal(attached.submit_chat_command(&run, now())),
+            "the statement's kind isn't chat"
+        );
+        assert_eq!(
+            refusal(attached.send_command_run(&signed, now())),
+            "the statement's kind isn't run"
+        );
+        for text in ["!ls", " !ls", "\u{feff}!"] {
+            let sent = attached.submit_prompt(SES_A, OTHER, text, &[], None, now());
+            assert_eq!(
+                refusal(sent),
+                "a ! command needs its confirmation",
+                "{text:?}"
+            );
+        }
+
+        // A signature of another connection fits nothing here.
+        let mut wire = world.tcp();
+        let mut again = phone.connect(&mut wire).unwrap();
+        list(&mut again, &mut wire, now());
+        let (_, frame) = again.submit_chat_command(&signed, now()).unwrap();
+        let events = exchange(&mut again, &mut wire, &frame, now(), |e| {
+            !errors(e).is_empty()
+        });
+        let unfit = ("forbidden".into(), Some("the signature doesn't fit".into()));
+        assert_eq!(errors(&events), [unfit]);
+    }
+
+    /// A service has nobody to ask: with all five ops its `!` command is a
+    /// prompt as any other, without one of them it isn't sent.
+    #[test]
+    fn a_service_sends_a_chat_command_with_all_five_ops() {
+        let world = World::new(&L);
+        let now = || world.mono();
+        let log = world.log(&L);
+        let bot = Device::service(&world, "svc-discord", log.clone());
+        let mut wire = world.tcp();
+        let mut attached = bot.connect(&mut wire).unwrap();
+        list(&mut attached, &mut wire, now());
+        let sent = attached.submit_prompt(SES_A, RUN, " !ls", &[], None, now());
+        assert_eq!(refusal(sent), "a ! command needs all five permissions");
+
+        world.core.lock().unwrap().authority_override = Some(|authority| {
+            if let Some(scope) = authority.scope.as_mut() {
+                scope.ops.extend(atem_client::principal::COMMAND_OPS);
+            }
+        });
+        let mut wire = world.tcp();
+        let mut attached = bot.connect(&mut wire).unwrap();
+        list(&mut attached, &mut wire, now());
+        let (_, frame) = attached
+            .submit_prompt(SES_A, RUN, "!ls", &[], None, now())
+            .unwrap();
+        let events = exchange(&mut attached, &mut wire, &frame, now(), |e| {
+            has_receipt(e, ReceiptState::Completed)
+        });
+        assert_eq!(errors(&events), []);
+        // The host's own rules for one that isn't one line.
+        let (_, frame) = attached
+            .submit_prompt(SES_A, OTHER, "!ls\npwd", &[], None, now())
+            .unwrap();
+        let events = exchange(&mut attached, &mut wire, &frame, now(), |e| {
+            !errors(e).is_empty()
+        });
+        let one_line = (
+            "invalid_request".into(),
+            Some("a command is one line".into()),
+        );
+        assert_eq!(errors(&events), [one_line]);
     }
 
     /// Refused before the person is asked: a text outside the rule, the

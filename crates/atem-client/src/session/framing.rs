@@ -251,6 +251,12 @@ pub fn is_format(c: char) -> bool {
     c.general_category() == GeneralCategory::Format
 }
 
+/// A character that shows nothing at a text's start: white space, and what is
+/// [`is_format`], since the agents skip U+FEFF there as a space.
+pub fn is_blank(c: char) -> bool {
+    c.is_whitespace() || is_format(c)
+}
+
 /// Folds one line (see the module's notes).
 pub fn fold(line: &str) -> Folded {
     let nfkc: String = line.chars().filter(|c| !is_format(*c)).nfkc().collect();

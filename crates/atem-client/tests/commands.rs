@@ -5,16 +5,18 @@
 //! builder and of the host's verifier, each text's problem, a statement's age,
 //! and each message both ways, read or refused with its reason. What the
 //! vectors don't hold is tested by itself: every character there is that shows
-//! as nothing, rights a list takes away, what answers what, and what the
-//! host's builders refuse. The ops over a channel are in
+//! as nothing, rights a list takes away, what answers what, what the host's
+//! builders refuse, and the `!` commands of the chat: their text, their submit
+//! and their statement. The ops over a channel are in
 //! `tests/client_e2e.rs` (`commands_ops`).
 mod support;
 
 use atem_client::account_key::SignedStatement;
 use atem_client::channel::Principal;
 use atem_client::commands::{
-    Command, CommandKind, CommandRun, MAX_AHEAD_MS, MAX_DELAY_MS, Refusal, TextProblem,
-    check_rights, check_text, command_request, verify_command,
+    ChatSubmit, Command, CommandKind, CommandRun, MAX_AHEAD_MS, MAX_DELAY_MS, Refusal, TextProblem,
+    check_chat_text, check_rights, check_text, command_request, is_chat_command,
+    verify_chat_command, verify_command,
 };
 use atem_client::encoding::Hash32;
 use atem_client::membership::{Action, Entry, HostNow, Membership, Role, RolesChange, sign_entry};
@@ -22,7 +24,7 @@ use atem_client::principal::Need;
 use atem_client::provider::sign;
 use atem_client::session::commands::{
     COMMANDS_FEATURE, CommandChanged, CommandRuns, CommandText, Commands, CommandsRequest,
-    MAX_READ_BYTES, MAX_RUNS, Run, RunState, commands_allowed,
+    MAX_READ_BYTES, MAX_RUNS, Run, RunState, commands_allowed, read_chat_command,
 };
 use atem_client::session::r9::Incoming;
 use atem_client::{KeyId, KeyProvider, SoftwareKeys};
@@ -81,11 +83,17 @@ fn command_of(fields: &Value) -> Command {
         run_id: text("run_id"),
         kind: match s(&fields["kind"]) {
             "on" => CommandKind::On,
-            _ => CommandKind::Run(CommandRun {
-                session_id: text("session_id"),
-                process_gen: text("process_gen"),
-                text: text("text"),
-            }),
+            kind => {
+                let run = CommandRun {
+                    session_id: text("session_id"),
+                    process_gen: text("process_gen"),
+                    text: text("text"),
+                };
+                match kind {
+                    "chat" => CommandKind::Chat(run),
+                    _ => CommandKind::Run(run),
+                }
+            }
         },
     }
 }
@@ -197,6 +205,17 @@ fn run(signer: &str, text: &str) -> Command {
             process_gen: GEN.into(),
             text: text.into(),
         }),
+        ..on(signer)
+    }
+}
+
+/// The `!` command `text` of the chat.
+fn chat(signer: &str, text: &str) -> Command {
+    let CommandKind::Run(asked) = run(signer, text).kind else {
+        panic!("a run");
+    };
+    Command {
+        kind: CommandKind::Chat(asked),
         ..on(signer)
     }
 }
@@ -422,6 +441,219 @@ fn a_request_without_a_statement_needs_control_and_the_switch_manage() {
         check_rights(&list, &service, false),
         Err(Refusal::NeedsControl)
     );
+}
+
+// ------------------------------------------------------ `!` in the chat
+
+/// Its first character that isn't blank is `!`, whatever kind of blank: what
+/// isn't a `!` command may go to the agent as an ordinary message.
+#[test]
+fn what_is_a_chat_command() {
+    for text in [
+        "!ls",
+        "!",
+        "!!",
+        " !ls",
+        "\n\t!ls",
+        "\u{feff}!ls",
+        "\u{a0}\u{200b} !ls",
+    ] {
+        assert!(is_chat_command(text), "{text:?}");
+    }
+    for text in [
+        "",
+        " ",
+        "ls",
+        "ls !",
+        "/config",
+        "\\!ls",
+        "\u{ff01}ls",
+        "\u{1b}!ls",
+    ] {
+        assert!(!is_chat_command(text), "{text:?}");
+    }
+}
+
+/// A command's text first, then the page's three; the first one broken is told.
+#[test]
+fn a_chat_commands_text() {
+    for text in ["!ls", "!!", "! ls -l", "!echo naïve\tx", "!ls "] {
+        assert_eq!(check_chat_text(text), Ok(()), "{text:?}");
+        let command = chat("mgr-1", text);
+        assert_eq!(Command::parse(&command.encode()), Ok(command), "{text:?}");
+    }
+    for (text, why) in [
+        ("", "text is empty"),
+        (" \n", "a ! command starts with the !"),
+        ("ls\u{1b}", "text has a control character"),
+        ("!ls\r\n", "text has a control character"),
+        ("\u{feff}!ls", "text has a hidden character"),
+        ("ls", "a ! command starts with the !"),
+        (" !ls", "a ! command starts with the !"),
+        ("\u{ff01}ls", "a ! command starts with the !"),
+        ("!", "a ! command is empty"),
+        ("! \t", "a ! command is empty"),
+        ("!\n", "a ! command is empty"),
+        ("!ls\npwd", "a command is one line"),
+        ("!ls\n", "a command is one line"),
+    ] {
+        assert_eq!(check_chat_text(text), Err(why), "{text:?}");
+        let command = chat("mgr-1", text);
+        assert_eq!(Command::parse(&command.encode()), Err(why), "{text:?}");
+        let built = command_request(&device_list(), command);
+        assert_eq!(built.unwrap_err(), Refusal::Invalid(why), "{text:?}");
+    }
+}
+
+/// The payload of `signed`'s submit, `text` its prompt.
+fn payload(text: &str, signed: &SignedStatement) -> Value {
+    json!({"text": text, "command": {
+        "statement": STANDARD.encode(&signed.statement),
+        "signature": STANDARD.encode(&signed.signature),
+    }})
+}
+
+/// What the submit itself breaks, in the order it is told.
+#[test]
+fn the_submit_of_a_chat_command() {
+    let statement = signed(&chat("mgr-1", "!ls"));
+    let good = payload("!ls", &statement);
+    assert_eq!(read_chat_command(&good, false, true), Ok(Some(statement)));
+    // A service or a browser grant has nobody to ask.
+    let alone = json!({"text": "!ls"});
+    assert_eq!(read_chat_command(&alone, false, false), Ok(None));
+    let confirmation = Err("a ! command needs its confirmation");
+    assert_eq!(read_chat_command(&alone, false, true), confirmation);
+
+    let with = |fields: &[(&str, Value)]| {
+        let mut payload = good.clone();
+        for (key, value) in fields {
+            payload[*key] = value.clone();
+        }
+        payload
+    };
+    let of = |command: &Command| payload("!ls", &signed(command));
+    let text = |text: &str| ("text", json!(text));
+    let files = ("files", json!([ID]));
+    let extra = json!({"statement": "", "signature": "", "more": ""});
+    for (payload, deliver, why) in [
+        (
+            with(&[text("ls"), files.clone()]),
+            true,
+            "a ! command starts with the !",
+        ),
+        (
+            with(&[text(" !ls")]),
+            false,
+            "a ! command starts with the !",
+        ),
+        (with(&[text("!")]), false, "a ! command is empty"),
+        (with(&[text("!ls\npwd")]), false, "a command is one line"),
+        (with(&[files]), true, "a ! command takes no files"),
+        (with(&[]), true, "a ! command never waits"),
+        (with(&[("command", extra)]), false, "command"),
+        (
+            with(&[("command", json!({"statement": "?", "signature": ""}))]),
+            false,
+            "statement",
+        ),
+        (
+            of(&run("mgr-1", "!ls")),
+            false,
+            "the statement's kind isn't chat",
+        ),
+        (of(&on("mgr-1")), false, "the statement's kind isn't chat"),
+    ] {
+        for own_device in [true, false] {
+            let read = read_chat_command(&payload, deliver, own_device);
+            assert_eq!(read, Err(why), "{payload}");
+        }
+    }
+}
+
+/// The statement of a `!` command counts for the submit it says and for no
+/// other, and one kind never for another.
+#[test]
+fn a_chat_statement_fits_its_submit_only() {
+    let list = device_list();
+    let asked = ChatSubmit {
+        request_id: RUN,
+        session_id: SES,
+        process_gen: GEN,
+        text: "!ls",
+    };
+    let judge = |command: &Command, submit: &ChatSubmit<'_>| {
+        let principal = native(&command.signer);
+        verify_chat_command(&list, &principal, HOST, CHANNEL, &signed(command), submit)
+    };
+    // `control` is enough, as for a run.
+    for signer in ["mgr-1", "viewer-1"] {
+        let command = chat(signer, "!ls");
+        assert_eq!(judge(&command, &asked), Ok(command));
+    }
+    let command = chat("mgr-1", "!ls");
+    let unfit = Err(Refusal::SignatureDoesntFit);
+    for other in [
+        ChatSubmit {
+            request_id: OTHER_RUN,
+            ..asked
+        },
+        ChatSubmit {
+            session_id: OTHER_SES,
+            ..asked
+        },
+        ChatSubmit {
+            process_gen: ID,
+            ..asked
+        },
+        ChatSubmit {
+            text: "!ls ",
+            ..asked
+        },
+        ChatSubmit {
+            text: "!ls -l",
+            ..asked
+        },
+    ] {
+        assert_eq!(judge(&command, &other), unfit, "{other:?}");
+    }
+    // The CMD tab's, with the same text; and this one as the CMD tab's.
+    assert_eq!(judge(&run("mgr-1", "!ls"), &asked), unfit);
+    assert_eq!(judge(&on("mgr-1"), &asked), unfit);
+    let message = |op: &str, command: &Command| {
+        let signed = signed(command);
+        json!({"type": "session", "data": {"v": 1, "op": op, "id": ID,
+            "statement": STANDARD.encode(&signed.statement),
+            "signature": STANDARD.encode(&signed.signature)}})
+    };
+    let read = CommandsRequest::decode(message("command_run", &command).to_string().as_bytes());
+    assert_eq!(read, Err("the statement's kind isn't run"));
+    let mut set = message("commands_set", &command);
+    set["data"]["on"] = json!(true);
+    let read = CommandsRequest::decode(set.to_string().as_bytes());
+    assert_eq!(read, Err("the statement's kind isn't on"));
+    // Every check of a run's statement is this one's too.
+    let elsewhere = Command {
+        channel_id: "f".repeat(32),
+        ..command.clone()
+    };
+    assert_eq!(judge(&elsewhere, &asked), unfit);
+    let service = Principal::Service {
+        device_id: "svc-1".into(),
+    };
+    let signed = signed(&command);
+    let judged = verify_chat_command(&list, &service, HOST, CHANNEL, &signed, &asked);
+    assert_eq!(judged, unfit);
+    let viewer = chat("viewer-1", "!ls");
+    let judged = verify_chat_command(
+        &list_with_a_viewer(&keys()),
+        &native("viewer-1"),
+        HOST,
+        CHANNEL,
+        &signed_by(&viewer, "viewer-1"),
+        &asked,
+    );
+    assert_eq!(judged, Err(Refusal::NeedsControl));
 }
 
 #[test]

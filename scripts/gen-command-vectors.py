@@ -320,7 +320,7 @@ def parse(statement):
         raise invalid("age_ms isn't 8 bytes")
     out["age_ms"] = int.from_bytes(f[5], "big")
     rule("age_ms", lambda n: n <= MAX_SAFE_INTEGER, "age_ms is above 2^53-1")
-    rule("kind", lambda k: k in ("on", "run"), "kind isn't on or run")
+    rule("kind", lambda k: k in ("on", "run"), "kind isn't on, run or chat")
     if out["kind"] == "on":
         for name in ("session_id", "process_gen"):
             rule(name, lambda t: t == "", f"{name} isn't empty with on")
@@ -641,7 +641,7 @@ def build(directory):
             ("age_ms_of_7_bytes", raw("age_ms", b"\x00" * 7), "age_ms isn't 8 bytes"),
             ("age_ms_as_text", raw("age_ms", b"1200"), "age_ms isn't 8 bytes"),
             ("age_ms_above_2_53", encode(run(age_ms=MAX_SAFE_INTEGER + 1)), "age_ms is above 2^53-1"),
-            ("kind_off", encode(on(kind="off")), "kind isn't on or run"),
+            ("kind_off", encode(on(kind="off")), "kind isn't on, run or chat"),
             ("on_with_a_session", encode(on(session_id=SES)), "session_id isn't empty with on"),
             ("on_with_a_process_gen", encode(on(process_gen=GEN)), "process_gen isn't empty with on"),
             ("on_without_a_run_id", encode(on(run_id="")), "run_id isn't a lowercase UUID v4"),
