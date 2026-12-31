@@ -141,6 +141,29 @@ pub fn dialog_on_screen(text: &str) -> bool {
     said.contains("esc to cancel") && said.contains("do you want to") && !question_on_screen(text)
 }
 
+/// Who asks with a dialog of Claude Code's.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum Dialog {
+    Main,
+    Subagent,
+}
+
+/// Whose dialog the screen shows, when it shows one. A subagent's says so in its
+/// title, the first below the last rule at the left edge: "Bash command · from the
+/// general-purpose agent" (2.1.358). A narrow terminal breaks it in two lines.
+pub fn whose_dialog(text: &str) -> Dialog {
+    let lines: Vec<&str> = text.lines().collect();
+    let rule = |line: &&str| line.starts_with("────────") || line.starts_with("▔▔▔▔▔▔▔▔");
+    let first = lines.iter().rposition(rule).map_or(0, |at| at + 1);
+    let title = lines[first..].iter().filter(|line| !line.trim().is_empty());
+    let title: Vec<&str> = title.take(2).copied().collect();
+    let title = words(&title.join(" "));
+    match title.split_once("· from the ") {
+        Some((_, who)) if who.contains(" agent") => Dialog::Subagent,
+        _ => Dialog::Main,
+    }
+}
+
 /// What stands on the screen as one line in lower case: a narrow terminal breaks
 /// a dialog's lines anywhere between two words.
 fn words(text: &str) -> String {
@@ -654,6 +677,39 @@ mod tests {
         assert!(!question_on_screen(
             "● Would you like to proceed?\n───\n❯ \n───\n  ⏸ manual mode on · ? for shortcuts"
         ));
+    }
+
+    /// Whose dialog it is, as 2.1.358 draws a background agent's and the main
+    /// agent's, also when what the main agent asks speaks of agents.
+    #[test]
+    fn a_dialog_says_whether_a_subagent_asks() {
+        let rule = "─".repeat(40);
+        let dialog = |title: &str| {
+            format!(
+                "● Agent(Create back files)\n{rule}\n {title}\n Create a file\n╌╌╌╌╌╌╌╌\n touch a\n╌╌╌╌╌╌╌╌\n Do you want to proceed?\n ❯ 1. Yes\n   4. No\n\n tab to amend · esc to cancel"
+            )
+        };
+        for (title, whose) in [
+            ("Bash command", Dialog::Main),
+            (
+                "Bash command · from the general-purpose agent",
+                Dialog::Subagent,
+            ),
+            (
+                "Bash command · from the\n general-purpose agent",
+                Dialog::Subagent,
+            ),
+            ("Edit file\n notes from the agent.txt", Dialog::Main),
+        ] {
+            assert!(dialog_on_screen(&dialog(title)));
+            assert_eq!(whose_dialog(&dialog(title)), whose, "{title}");
+        }
+        let before = dialog("Bash command · from the general-purpose agent");
+        assert_eq!(
+            whose_dialog(&(before + "\n" + &dialog("Bash command"))),
+            Dialog::Main
+        );
+        assert_eq!(whose_dialog("no rule at all"), Dialog::Main);
     }
 
     #[test]

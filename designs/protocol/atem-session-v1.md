@@ -726,13 +726,14 @@ lease (appendix §G).
 | `outcome_unknown` | the terminal's answer and the remote answer crossed (`detail:"the terminal answered too; which answer won is unknown"`), the agent ended (`"agent exited"`), or it never confirmed (`"the agent did not confirm the decision"`) |
 
 - **How long it waits.** Claude's request 24 h, its dialog in the terminal
-  beside the card. One whose dialog hasn't come after 10 minutes, while the input
-  box is on the screen, ends then: Claude may show a background agent's dialog
-  only once the hook ended, or have none. Codex's 300 s: it shows its dialog only
-  afterwards. An answer in the last seconds is `rejected`.
+  beside the card. A background agent's dialog comes to the terminal only after
+  the wait: 10 minutes, and the input box on the screen, or the prefix and `a`
+  there (below). Until then it is answered from an app. Codex's 300 s: it shows its dialog only afterwards. An
+  answer in the last seconds is `rejected`.
 - **Closing without the remote answer** (`approval_closed`, the card goes
   away, push resolved): `answered_terminal` (answered in the agent's own
-  prompt first, below), `interrupted` (Esc, or the hook was killed),
+  prompt first, below), `interrupted` (Esc or a plain no there, or the hook was
+  killed),
   `timed_out` (the wait above), `released` (Atem gave the prompt back to the agent:
   input reached a Codex session, which hides its prompt while the hook
   waits, so any input — local, or the lease holder's — first answers the
@@ -752,15 +753,15 @@ lease (appendix §G).
   - in Codex from a dismissal ([agent-chat-host.md](../agent-chat-host.md),
     "Status");
   - from Claude's screen: a dialog stands in the place of its input box. Once a
-    dialog was up and the input box has been back for 2 s, every request that
-    waited while it was up is over, whatever ended it: a yes, a no, a no with
-    words, Ctrl+C, `/clear`, a turn stopped from an app;
+    request's dialog was up and the input box has been back for 2 s, the request
+    is over, whatever ended it: a yes, a no with words, `/clear`, a turn stopped
+    from an app;
   - from the result of a question or a plan, which closes its card at once;
   - when Claude's main agent, whose call it was, finishes its turn.
 
-  When several dialogs of Claude follow one another (its subagents' ones), the
-  card of one answered in the terminal closes when none is up any more. So a
-  card may close late. It never closes while its dialog waits.
+  Claude's dialog says whether a subagent asks, not which one. So the screen
+  closes a subagent's card only when no other subagent waits. A card may close
+  late. It never closes while its dialog waits.
 - **A takeover keeps the approval**: it moves the lease, and the approval stays
   pending.
 - **Hand-off deadline.** A handed-off answer the agent hasn't confirmed

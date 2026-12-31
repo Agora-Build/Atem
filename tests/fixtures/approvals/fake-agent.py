@@ -7,11 +7,12 @@
 #
 # Control files in $FAKE_DIR (written by the test):
 #   ask-<n>.json        a tool call needing permission ({tool_name, tool_input,
-#                       permission_suggestions?, quiet?, later?}): the hook
+#                       permission_suggestions?, quiet?, agent_id?}): the hook
 #                       runs with it (quiet: no tool_use entry in the
 #                       transcript, so a chat the shared fixtures model gets no
-#                       extra message; later: beside `box`, its dialog comes only
-#                       when the hook ended without an answer)
+#                       extra message; agent_id: a background agent asks, whose
+#                       dialog, beside `box`, comes only when the hook ended
+#                       without an answer, as Claude Code 2.1.358's)
 #                       An AskUserQuestion or an ExitPlanMode asks as Claude
 #                       Code 2.1.358 does: a yes without `updatedInput` leaves
 #                       it open ("bare <n>"), its PostToolUse has the answers (a
@@ -19,10 +20,11 @@
 #   terminal-yes-<n>    the user allows it in the agent's own dialog (Claude:
 #                       the tool runs, PostToolUse fires; a question's first
 #                       options are chosen)
-#   terminal-no-<n>     the user refuses it in the dialog (Claude writes its
-#                       rejection tool_result; the turn is interrupted)
-#   terminal-esc-<n>    as terminal-no, with the Esc's end of the waiting hook
-#                       ("escaped <n>")
+#   terminal-no-<n>     the user refuses it in the dialog with words of their own
+#                       (Claude writes its rejection tool_result; the turn and
+#                       the hook go on)
+#   terminal-esc-<n>    the user presses Esc there, or a plain no: Claude ends the
+#                       hook, too ("escaped <n>"), and the turn is interrupted
 #   kill-<n>            the hook is killed (the prompt was interrupted)
 #   stop-<n>            the hook is stopped (SIGSTOP): it never takes a decision
 #   exit                the agent exits
@@ -77,7 +79,7 @@
 #                       box's place until it is answered, by the hook or here,
 #                       and what is pasted meanwhile goes into it ("into the
 #                       question <text>")
-#   narrow              beside `box`: a question's last line is broken in two
+#   narrow              beside `box`: a dialog's longest line is broken in two
 #   stash               beside `box`: keys typed go into the box, and an Enter
 #                       there sends it ("typed <text>"). A "/" line has the list of commands on
 #                       the box, over the row that says "draft stashed". Ctrl+S sets its text aside ("stashed
@@ -328,7 +330,7 @@ def answered(n, ask):
     behavior = decision.get("behavior", "none")
     message = decision.get("message", "")
     events.write("answer %d %s %s\n" % (n, behavior, message))
-    if boxed and ask["later"] and behavior == "none":
+    if boxed and "agent_id" in request and behavior == "none":
         dialogs.append(n)
         draw()
     if boxed and n not in dialogs:
@@ -362,10 +364,10 @@ def asked_and_answered(n, request, given):
 def dialog_lines(request):
     """What Claude Code 2.1.358 shows, in fewer lines."""
     given = request["tool_input"]
+    end = "\r\n  " if os.path.exists(os.path.join(ctl, "narrow")) else " "
     if request["tool_name"] == "AskUserQuestion":
         first = given["questions"][0]
         rows = ["  %d. %s" % (i + 1, o["label"]) for i, o in enumerate(first["options"])]
-        end = "\r\n  " if os.path.exists(os.path.join(ctl, "narrow")) else " "
         return ["  Ask", "  " + first["question"]] + rows + [
             "  %d. Type something else" % (len(rows) + 1),
             "  \u2191/\u2193 to navigate \u00b7 enter to select \u00b7 esc to" + end + "cancel"]
@@ -373,7 +375,8 @@ def dialog_lines(request):
         return ["  Here is Claude's plan:"] + given["plan"].split("\n") + [
             "  Would you like to proceed?", "  1. Yes, and use auto mode",
             "  2. Yes, manually approve edits", "  3. Tell Claude what to change"]
-    return ["  Bash command", "  " + given.get("command", ""), "  Do you want to proceed?",
+    asker = " \u00b7 from the" + end + "general-purpose agent" if "agent_id" in request else ""
+    return ["  Bash command" + asker, "  " + given.get("command", ""), "  Do you want to proceed?",
             "  1. Yes", "  4. No", "  tab to amend \u00b7 esc to cancel"]
 
 SIGNED_OUT = "Not logged in \u00b7 Please run /login"
@@ -440,7 +443,7 @@ def draw(printed=""):
     if not boxed or questions:
         return
     if dialogs:
-        lines = dialog_lines(asks[dialogs[0]]["request"])
+        lines = [RULE] + dialog_lines(asks[dialogs[0]]["request"])
     elif menu:
         lines = ["    Verbose output                              off",
                  "    Theme                                       Dark mode \u203a",
@@ -740,8 +743,7 @@ while True:
             if n in asks:
                 continue
             request = json.load(open(os.path.join(ctl, name)))
-            quiet, later = request.pop("quiet", False), request.pop("later", False)
-            if not quiet:
+            if not request.pop("quiet", False):
                 log({"type": "assistant", "uuid": "t-%d" % n, "promptId": turn_id(),
                      "message": {"id": "msg-t-%d" % n, "role": "assistant", "content": [
                          {"type": "tool_use", "id": "toolu-%d" % n, "name": request["tool_name"],
@@ -758,8 +760,8 @@ while True:
                                     stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
             proc.stdin.write(json.dumps(payload).encode())
             proc.stdin.close()
-            asks[n] = {"proc": proc, "request": request, "done": False, "later": later}
-            if boxed and not later:
+            asks[n] = {"proc": proc, "request": request, "done": False}
+            if boxed and "agent_id" not in request:
                 dialogs.append(n)
                 draw()
             events.write("asked %d\n" % n)
@@ -786,8 +788,10 @@ while True:
                     events.write("escaped %d\n" % n)
                 dialog_gone(n)
                 tool_result(n, REJECTED, True)
-                log({"type": "user", "uuid": "i-%d" % n, "promptId": turn_id(), "message": {
-                    "role": "user", "content": [{"type": "text", "text": "[Request interrupted by user for tool use]"}]}})
+                if what == "terminal-esc":
+                    log({"type": "user", "uuid": "i-%d" % n, "promptId": turn_id(), "message": {
+                        "role": "user", "content": [
+                            {"type": "text", "text": "[Request interrupted by user for tool use]"}]}})
                 events.write("refused %d\n" % n)
             elif what == "kill":
                 ask["proc"].kill()

@@ -1159,11 +1159,12 @@ and a failure is a session notice (Codex starts anyway).
   counter before publishing under it, either step failing the hook; a start marker until published; a gap or an
   unreadable event is reported as lost, with a notice and a worker log line),
   so status and chat never act on a partial history.
-  Claude (spike on Claude Code 2.1.302): its own dialog shows while our
-  hook waits, typed text plus Enter answers it ("1. Yes"), a background
-  agent can ask after its parent turn's Stop (Notification ~6 s later),
-  PreToolUse exit 1 is let through, and parallel calls ask one after
-  another (never two dialogs of one agent at once). So for Claude: chat
+  Claude (checked on Claude Code 2.1.302 and 2.1.358): the main agent's dialog
+  shows while our hook waits, typed text plus Enter answers it ("1. Yes"),
+  a background agent can ask after its parent turn's Stop and its dialog shows
+  only once its hook has ended without an answer, PreToolUse exit 1 is let
+  through, and parallel calls ask one after another (never two dialogs of one
+  agent at once). So for Claude: chat
   prompts are held at paste and at the PTY writer while any of its
   approvals is open or Claude's dialog is on the screen (a prompt the
   broker admits while the status still says `ready`, before Claude's
@@ -1174,14 +1175,22 @@ and a failure is a session notice (Codex starts anyway).
   answered in Claude's own dialog, or one Claude gave up on by itself, stays
   open (its card pending, prompts held) until Claude's input box is back on the
   screen. The worker looks at every pass (`Approvals::on_screen`): a dialog marks
-  the requests that wait as shown, and the box alone, without a dialog, for 2 s
-  (`BOX_BACK`) closes them. A menu or the transcript view shows neither, so it
-  closes nothing; a dialog whose words Atem doesn't know marks nothing. A card
-  that ends `timed_out`, `released` or `not_delivered` says nothing of the
-  dialog, which takes the next Enter: the request holds prompts on
-  (`Approvals::stands`) until the box, a question's result, the turn's end or the
-  person at the terminal says that it is gone. A request that no dialog marked
-  for 10 minutes ends `timed_out` while the box is there alone (`NEVER_SHOWN`).
+  the requests that it may belong to as shown, and the box alone, without a
+  dialog, for 2 s (`BOX_BACK`) closes them. The title of a subagent's dialog says
+  so ("Bash command · from the general-purpose agent"): it marks the request of a
+  subagent (`agent_id`) when only one waits, and any other dialog marks the main
+  agent's. A menu or the transcript view shows neither, so it closes nothing; a
+  dialog whose words Atem doesn't know marks nothing. A request that no dialog
+  marked for 10 minutes ends `timed_out` while the box is there alone
+  (`NEVER_SHOWN`): with that a background agent's dialog comes.
+
+  A dialog may be up still, or come only now, when a card ended `timed_out`,
+  `released` or `not_delivered`, or by the box, and when a subagent's ended in any
+  way but an answer from an app. It would take the next Enter. So the request
+  holds prompts on (`Approvals::stands`) until a question's result, the turn's end
+  or the person at the terminal says that the dialog is gone, or the box does,
+  alone for 2 s after the hook's end. A hook that hangs counts as ended after 10 s
+  (`HOOK_ENDS`).
   A request ends, too, when the main agent that made it finishes its turn, which it
   can't while a call of its own waits. That is a
   `Stop` of the request's `session_id`, without `agent_id`, later than the
@@ -1190,7 +1199,8 @@ and a failure is a session notice (Codex starts anyway).
   (Code Mode's code makes its calls). Nothing else about a turn ends a wait: not a
   `StopFailure` (no such list), an interrupt or a new prompt. A subagent's
   request names it (`agent_id`), and no turn's end closes it.
-  The person at the terminal ends any of them with the prefix, then `a`. All of
+  The person at the terminal ends any of them with the prefix, then `a`; a
+  background agent's dialog comes then. All of
   these but the 10 minutes close the request `answered_terminal`. However it closes, an allow
   written for it and not yet taken is withdrawn first; one the hook took after
   the turn's end is reported `unknown`. So the key is found when it matters, a result with a

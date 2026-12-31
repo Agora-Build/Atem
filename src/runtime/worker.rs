@@ -666,6 +666,8 @@ struct Worker {
     /// (`chat::claude::question_on_screen`, `chat::codex::question_on_screen`):
     /// mid-turn messages are held (an Enter would pick an answer).
     question_on_screen: bool,
+    /// Whose dialog or question Claude Code's screen shows.
+    claudes_dialog: Option<crate::chat::claude::Dialog>,
     /// Claude Code's input box is on the screen.
     box_on_screen: bool,
     /// The agent asks one while it may read ready
@@ -1015,6 +1017,7 @@ pub async fn serve(spec: WorkerSpec, listener: UnixListener, options: WorkerOpti
         parser: vt100::Parser::new(rows, cols, crate::pty_session::SCROLLBACK_ROWS),
         dialog_on_screen: false,
         question_on_screen: false,
+        claudes_dialog: None,
         box_on_screen: false,
         ready_question_on_screen: false,
         typed: Typed::default(),
@@ -1468,6 +1471,9 @@ impl Worker {
                         }
                         self.question_on_screen = question(&contents);
                         self.ready_question_on_screen = ready_question(&contents);
+                        let claude = matches!(self.adapter, Some(ChatAdapter::Claude(_)));
+                        self.claudes_dialog = (claude && self.asks_on_screen())
+                            .then(|| crate::chat::claude::whose_dialog(&contents));
                         self.hold_prompts();
                         self.follow_draft();
                     }
@@ -2495,8 +2501,8 @@ impl Worker {
 
     /// A chat prompt must not be written now: the agent waits for an
     /// approval (Codex: a remote answer or its own dialog; Claude: one of
-    /// the worker's open approvals, whose dialog Claude shows the whole
-    /// time, also a background agent's after its parent's turn ended), or
+    /// the worker's open approvals, whose dialog is up, or for a background
+    /// agent's may come at any time, also after its parent's turn ended), or
     /// its dialog is on the screen. The session's status is the agent's own
     /// (for Claude, its Notification ~6 s later): a prompt the broker
     /// admits meanwhile is refused here, with nothing written.
@@ -2597,8 +2603,7 @@ impl Worker {
         }
         let mut events = a.poll(connected, evidence);
         if matches!(self.adapter, Some(ChatAdapter::Claude(_))) {
-            let dialog = self.dialog_on_screen || self.question_on_screen;
-            events.extend(a.on_screen(dialog, self.box_on_screen));
+            events.extend(a.on_screen(self.claudes_dialog, self.box_on_screen));
         }
         let hint = a.take_answer_hint();
         for id in a.take_gone() {

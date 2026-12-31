@@ -543,7 +543,7 @@ fn the_input_box_back_on_the_screen_closes_what_was_asked() {
     while ids.len() < 2 {
         ids.extend(events(&mut a, true).iter().map(request_id));
     }
-    let (dialog, input_box, neither) = ((true, false), (false, true), (false, false));
+    let (dialog, input_box, neither) = ((MAIN, false), (None, true), (None, false));
     let shows = |a: &mut Approvals, (dialog, input_box)| a.on_screen(dialog, input_box);
     // The dialog isn't drawn yet.
     shows(&mut a, input_box);
@@ -582,17 +582,19 @@ fn a_decision_not_taken_yet_goes_with_the_dialog() {
     let mut a = watcher(&s, Agent::Claude).with_box_back(Duration::ZERO);
     let mut sleeper = s.fake_request("slow", SECRET_BASH);
     let id = request_id(&events(&mut a, true)[0]);
-    a.on_screen(true, false);
+    a.on_screen(MAIN, false);
     let decided = a.decide(&id, ApprovalDecision::AllowOnce, None, None, None, None);
     assert_eq!(decided, None);
     let terminal = ApprovalCloseReason::AnsweredTerminal;
-    assert_eq!(a.on_screen(false, true), [closed(&id, terminal)]);
+    assert_eq!(a.on_screen(None, true), [closed(&id, terminal)]);
     let left = std::fs::read(s.approvals().join(format!("dec-{id}.json")));
     assert_eq!(left.unwrap(), b"", "no decision");
     sleeper.kill().unwrap();
     sleeper.wait().unwrap();
 }
 
+const MAIN: Option<Dialog> = Some(Dialog::Main);
+const SUBAGENT: Option<Dialog> = Some(Dialog::Subagent);
 const DAY: u64 = 24 * 60 * 60 * 1000;
 
 /// A card that ends without an answer says nothing of its dialog: the request
@@ -619,7 +621,7 @@ fn a_dialog_that_outlives_its_card_stands_on() {
                 mtime_ms_ago(&s.approvals().join("req-q.json"), DAY - 2000);
             }
             events(&mut a, true);
-            a.on_screen(true, false);
+            a.on_screen(MAIN, false);
             let ended = match end {
                 "timed out" => {
                     hook.kill().unwrap();
@@ -639,8 +641,13 @@ fn a_dialog_that_outlives_its_card_stands_on() {
                 }
             };
             assert_eq!(ended, std::slice::from_ref(reported), "{end}");
+            // Whatever the card did, the hook ends without an answer.
+            if end != "refused" {
+                let _ = hook.kill();
+                hook.wait().unwrap();
+            }
             assert!(a.poll(true, Vec::new()).is_empty());
-            assert!(a.on_screen(true, false).is_empty());
+            assert!(a.on_screen(MAIN, false).is_empty());
             assert!(a.stands("q") && a.take_gone().is_empty(), "{end}");
             let said = match gone {
                 "result" => {
@@ -648,19 +655,22 @@ fn a_dialog_that_outlives_its_card_stands_on() {
                     a.poll(true, Vec::new())
                 }
                 "turn" => a.poll(true, vec![finished("s1", now_ms())]),
-                "box" => a.on_screen(false, true),
+                "box" => a.on_screen(None, true),
                 _ => a.answered_here(),
             };
-            assert!(!a.stands("q"), "{end}, {gone}");
             // A refused answer left the request open: it ends as any other.
             if end == "refused" {
                 assert_eq!(said, std::slice::from_ref(&answered_here), "{gone}");
+                assert_eq!(a.stands("q"), gone == "box", "the hook runs still");
+                hook.kill().unwrap();
+                hook.wait().unwrap();
+                a.poll(true, Vec::new());
+                a.on_screen(None, true);
             } else {
                 assert!(said.is_empty(), "{end}, {gone}: {said:?}");
                 assert_eq!(a.take_gone(), ["q"], "{end}, {gone}");
             }
-            let _ = hook.kill();
-            hook.wait().unwrap();
+            assert!(!a.stands("q"), "{end}, {gone}");
             assert!(drained(&mut a).is_empty());
             assert!(s.files().is_empty(), "{end}, {gone}: {:?}", s.files());
         }
@@ -681,17 +691,17 @@ fn a_request_without_a_dialog_ends_after_ten_minutes() {
         hook
     };
     let mut hooks = vec![ask(&mut a, "shown", 11 * MINUTE)];
-    a.on_screen(true, false);
+    a.on_screen(MAIN, false);
     let shown = closed("shown", ApprovalCloseReason::AnsweredTerminal);
     hooks.push(ask(&mut a, "old", 10 * MINUTE));
     hooks.push(ask(&mut a, "young", 9 * MINUTE));
-    assert!(a.on_screen(false, false).is_empty(), "a menu, or a view");
+    assert!(a.on_screen(None, false).is_empty(), "a menu, or a view");
     let timed_out = closed("old", ApprovalCloseReason::TimedOut);
-    assert_eq!(a.on_screen(false, true), [shown, timed_out]);
+    assert_eq!(a.on_screen(None, true), [shown, timed_out]);
     let decision = std::fs::read(s.approvals().join("dec-old.json"));
     assert_eq!(decision.unwrap(), b"", "no decision");
     // Its dialog may come now.
-    assert!(a.stands("old") && a.on_screen(true, false).is_empty());
+    assert!(a.stands("old") && a.on_screen(MAIN, false).is_empty());
     assert!(a.stands("old") && a.stands("young"));
     for hook in &mut hooks {
         hook.kill().unwrap();
@@ -706,17 +716,146 @@ fn a_box_from_before_says_nothing_of_a_dialog() {
     const BACK: Duration = Duration::from_millis(150);
     let s = Session::new();
     let mut a = watcher(&s, Agent::Claude).with_box_back(BACK);
-    let hook = s.hook("claude", 30, SECRET_BASH);
-    let id = request_id(&events(&mut a, true)[0]);
-    a.on_screen(false, true);
+    let mut hook = s.fake_request("q", SECRET_BASH);
+    events(&mut a, true);
+    a.on_screen(None, true);
+    a.release("q");
+    // The hook sees the release up to two seconds later.
     std::thread::sleep(BACK * 2);
-    a.release(&id);
-    assert_eq!(printed(hook), "");
-    a.on_screen(false, true);
-    assert!(a.stands(&id));
+    a.poll(true, Vec::new());
+    a.on_screen(None, true);
+    assert!(a.answered_here().is_empty() && a.stands("q"));
+    hook.kill().unwrap();
+    hook.wait().unwrap();
+    a.poll(true, Vec::new());
+    a.on_screen(None, true);
+    assert!(a.stands("q"), "it has ended just now");
     std::thread::sleep(BACK * 2);
-    a.on_screen(false, true);
-    assert_eq!(a.take_gone(), [id]);
+    a.on_screen(None, true);
+    assert_eq!(a.take_gone(), ["q"]);
+}
+
+/// A hook that hangs doesn't hold messages for a day.
+#[test]
+fn a_hook_that_hangs_counts_as_ended() {
+    let s = Session::new();
+    let mut a = watcher(&s, Agent::Claude).with_box_back(Duration::ZERO);
+    let mut hook = s.fake_request("q", SECRET_BASH);
+    events(&mut a, true);
+    a.release("q");
+    a.poll(true, Vec::new());
+    assert!(a.on_screen(None, true).is_empty() && a.stands("q"));
+    let then = Instant::now().checked_sub(HOOK_ENDS).unwrap();
+    a.set("q", State::Standing(then));
+    a.poll(true, Vec::new());
+    a.on_screen(None, true);
+    assert_eq!(a.take_gone(), ["q"]);
+    hook.kill().unwrap();
+    hook.wait().unwrap();
+}
+
+/// A permission for `command`, asked by a subagent.
+fn background(command: &str) -> String {
+    serde_json::json!({"hook_event_name": "PermissionRequest", "session_id": "s1",
+        "agent_id": "a1", "tool_name": "Bash", "tool_input": {"command": command}})
+    .to_string()
+}
+
+/// A background agent's dialog comes once its hook has ended: the main agent's
+/// dialog says nothing of its request, and however its card ends without an answer
+/// from an app, the request holds messages until that dialog has come and gone.
+#[test]
+fn a_background_agents_dialog_comes_after_its_hook() {
+    const BACK: Duration = Duration::from_millis(150);
+    let terminal = ApprovalCloseReason::AnsweredTerminal;
+    for end in ["person", "box", "killed"] {
+        let s = Session::new();
+        let mut a = watcher(&s, Agent::Claude).with_box_back(BACK);
+        let mut hook = s.fake_request("back", &background("ls"));
+        let mut main = s.fake_request("main", SECRET_BASH);
+        while a.waiting() < 2 {
+            a.poll(true, Vec::new());
+        }
+        a.on_screen(MAIN, false);
+        a.on_screen(None, true);
+        std::thread::sleep(BACK * 2);
+        assert_eq!(a.on_screen(None, true), [closed("main", terminal)]);
+        let end_hook = |hook: &mut Child| {
+            hook.kill().unwrap();
+            hook.wait().unwrap();
+        };
+        end_hook(&mut main);
+        a.poll(true, Vec::new());
+        std::thread::sleep(BACK * 2);
+        a.on_screen(None, true);
+        assert_eq!(a.take_gone(), ["main"]);
+        assert!(a.stands("back"));
+        let card = match end {
+            "person" => a.answered_here(),
+            // Shown while its hook waits, as another agent's than a background one.
+            "box" => {
+                a.on_screen(SUBAGENT, false);
+                a.on_screen(None, true);
+                std::thread::sleep(BACK * 2);
+                a.on_screen(None, true)
+            }
+            _ => {
+                end_hook(&mut hook);
+                a.poll(true, Vec::new())
+            }
+        };
+        let reason = match end {
+            "killed" => ApprovalCloseReason::Interrupted,
+            _ => terminal,
+        };
+        assert_eq!(card, [closed("back", reason)], "{end}");
+        if end != "killed" {
+            end_hook(&mut hook);
+        }
+        a.poll(true, Vec::new());
+        a.on_screen(None, true);
+        assert!(a.stands("back"), "{end}: it may come now");
+        a.on_screen(SUBAGENT, false);
+        std::thread::sleep(BACK * 2);
+        a.on_screen(SUBAGENT, false);
+        a.on_screen(None, true);
+        assert!(a.stands("back") && a.take_gone().is_empty(), "{end}");
+        std::thread::sleep(BACK * 2);
+        assert!(a.on_screen(None, true).is_empty());
+        assert_eq!(a.take_gone(), ["back"], "{end}");
+        assert!(drained(&mut a).is_empty());
+    }
+}
+
+/// Of two subagents' requests the screen doesn't say which one's dialog is up: the
+/// one that waits for an app stays open.
+#[test]
+fn two_background_agents_requests_are_not_mixed_up() {
+    let s = Session::new();
+    let mut a = watcher(&s, Agent::Claude).with_box_back(Duration::ZERO);
+    let mut hooks = vec![s.fake_request("one", &background("ls"))];
+    events(&mut a, true);
+    // It may be the one of the other, whose request comes a moment later.
+    a.on_screen(SUBAGENT, false);
+    hooks.push(s.fake_request("two", &background("ls")));
+    events(&mut a, true);
+    a.on_screen(SUBAGENT, false);
+    assert!(a.on_screen(None, true).is_empty());
+    a.release("one");
+    let released = closed("one", ApprovalCloseReason::Released);
+    assert_eq!(a.poll(true, Vec::new()), [released]);
+    hooks[0].kill().unwrap();
+    hooks[0].wait().unwrap();
+    a.poll(true, Vec::new());
+    a.on_screen(SUBAGENT, false);
+    assert!(a.on_screen(None, true).is_empty());
+    assert_eq!(a.take_gone(), ["one"]);
+    // The only one now: a dialog of a subagent is its own.
+    a.on_screen(SUBAGENT, false);
+    let answered = closed("two", ApprovalCloseReason::AnsweredTerminal);
+    assert_eq!(a.on_screen(None, true), [answered]);
+    hooks[1].kill().unwrap();
+    hooks[1].wait().unwrap();
 }
 
 /// Claude Code shows its dialog whether or not the runtime runs: its hook waits
@@ -1120,7 +1259,7 @@ fn oversized_files_are_not_read() {
     let hook = s.hook("claude", 30, &big);
     known(&mut a, 1, true);
     assert_eq!(printed(hook), "");
-    assert!(drained(&mut a).is_empty());
+    in_the_terminal(&mut a);
     // An oversized post never matches.
     let hook = s.hook("claude", 30, SECRET_BASH);
     let id = request_id(&events(&mut a, true)[0]);
@@ -1139,7 +1278,14 @@ fn a_request_it_cannot_read_is_released() {
     let hook = s.hook("claude", 30, "not json");
     known(&mut a, 1, true);
     assert_eq!(printed(hook), "");
-    assert!(drained(&mut a).is_empty());
+    in_the_terminal(&mut a);
+}
+
+/// Nothing is said of a request that got no card, until its dialog is gone.
+fn in_the_terminal(a: &mut Approvals) {
+    assert!(a.poll(true, Vec::new()).is_empty() && a.waiting() == 1);
+    assert!(a.answered_here().is_empty());
+    assert!(drained(a).is_empty());
 }
 
 /// The worker polling as fast as it can while the hook claims and reads its

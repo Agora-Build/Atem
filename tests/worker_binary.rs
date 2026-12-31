@@ -1018,16 +1018,23 @@ fn a_message_into_a_turn_is_held_while_the_agent_asks() {
     t.assert_held_by(1, "pasted-at-the-question", "asking a question");
 }
 
-/// A question's card that ends without an answer says nothing of its dialog: a
-/// message waits until that is gone, also when a narrow terminal breaks its lines,
-/// and when the dialog comes only then (`late`: none came for ten minutes).
+/// A card that ends without an answer says nothing of its dialog: a message waits
+/// until that is gone, also when a narrow terminal breaks its lines. A background
+/// agent's comes only then: after ten minutes (`late`), or when the person at the
+/// terminal asks for it (the prefix `a`, `handed over`).
 #[test]
 #[cfg_attr(
     not(debug_assertions),
     ignore = "needs a debug build (ATEM_TEST_PTY_FAULTS)"
 )]
 fn a_message_waits_for_the_dialog_that_outlives_its_card() {
-    let ends = ["timed_out", "released", "not_delivered", "late"];
+    let ends = [
+        "timed_out",
+        "released",
+        "not_delivered",
+        "late",
+        "handed over",
+    ];
     std::thread::scope(|scope| {
         for (n, (end, narrow)) in ends
             .into_iter()
@@ -1048,10 +1055,14 @@ fn outlives_its_card(sid: &str, end: &str, narrow: bool) {
         std::fs::write(t.fake("narrow"), "").unwrap();
     }
     t.marker("hold_approvals", true);
+    let background = ["late", "handed over"].contains(&end);
     let question = json!({"question": "Tea or coffee?", "header": "", "multiSelect": false,
         "options": [{"label": "Tea", "description": ""}, {"label": "Coffee", "description": ""}]});
-    let ask = json!({"tool_name": "AskUserQuestion", "tool_input": {"questions": [question]},
-        "later": end == "late"});
+    let ask = if background {
+        json!({"tool_name": "Bash", "tool_input": {"command": "date"}, "agent_id": "a1"})
+    } else {
+        json!({"tool_name": "AskUserQuestion", "tool_input": {"questions": [question]}})
+    };
     std::fs::write(t.fake("ask-1.new"), ask.to_string()).unwrap();
     std::fs::rename(t.fake("ask-1.new"), t.fake("ask-1.json")).unwrap();
     let mut request = None;
@@ -1074,6 +1085,7 @@ fn outlives_its_card(sid: &str, end: &str, narrow: bool) {
     let id = seen.last().unwrap()["request_id"].clone();
     match end {
         "late" => {}
+        "handed over" => t.broker.send(json!({"op": "approvals_answered"})),
         "timed_out" => std::fs::write(t.fake("kill-1"), "").unwrap(),
         "released" => t
             .broker
@@ -1087,11 +1099,20 @@ fn outlives_its_card(sid: &str, end: &str, narrow: bool) {
     let seen = t.broker.until(|m, _| ended(m));
     let last = seen.last().unwrap();
     let how = last.get("reason").or(last.get("outcome"));
-    let expected = if end == "late" { "timed_out" } else { end };
+    let expected = match end {
+        "late" => "timed_out",
+        "handed over" => "answered_terminal",
+        _ => end,
+    };
     assert_eq!(how, Some(&json!(expected)), "{last}");
+    let (why, dialog) = if background {
+        ("approval dialog is open", "general-purpose agent")
+    } else {
+        ("asking a question", "Type something else")
+    };
     t.paste_claude(1, "too early");
-    t.assert_held_by(1, "too early", "asking a question");
-    t.screen_shows("Type something else");
+    t.assert_held_by(1, "too early", why);
+    t.screen_shows(dialog);
     std::fs::write(t.fake("terminal-no-1"), "").unwrap();
     t.broker
         .until(|m, _| m["op"] == "prompts_held" && m["why"].is_null());

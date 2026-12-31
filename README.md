@@ -116,7 +116,9 @@ atem agent stop <session>
   for the agent wait meanwhile, so none of them can press "Yes" for you. After an
   answer in the terminal they go in within seconds with Claude Code, and when the
   agent finishes its turn with Codex. If they still wait then, or you want them
-  in at once, press Ctrl+] and then `a`.
+  in at once, press Ctrl+] and then `a`. A permission that a background agent of
+  Claude Code asks for shows in the terminal only after 10 minutes, or after
+  Ctrl+] and `a`; until then answer it from an app.
 - **Run a shell command in a session's folder** from an Astation app, also while
   the agent works. It is off until you turn it on in Astation, on the host's
   page, and you confirm each command.
