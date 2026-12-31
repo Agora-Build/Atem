@@ -240,7 +240,8 @@ one-line `mktemp`/`mv` writer read by file time until 2026-10-29.)
     the entry's `promptId`; tool results (`tool_result`) are not shown.
     The entry of a skill or a command that starts a turn
     (`<command-message>…<command-name>/NAME</command-name>`) is the message
-    `/NAME arguments`.
+    `/NAME arguments`. A `!` command and its output are one message ("Shell
+    commands" below).
   - `assistant` entries → parts of an `assistant` message. Claude writes one
     reply as several lines sharing `message.id` (one per content block); the
     chat `messageId` is that `message.id`, and each line is one **part** whose
@@ -795,6 +796,37 @@ broker refuses them, nothing typed. Known limits: a command that Codex turns
 into a prompt of its own (`/init`) shows that prompt as well; one executing
 across a broker restart is `outcome_unknown`.
 
+### Shell commands
+
+A `!` command that the agent ran in its own shell is a person's message with
+`command: true` and the text `!…`. What it printed joins that message as the
+part `output`, so the message goes out again whole. Both come from the agent's
+own record, also for older messages, so a page and a restarted runtime have the
+same. Neither agent records one before it is over.
+
+- **Claude Code** records a `user` entry `<bash-input>…</bash-input>` and then one
+  `<bash-stdout>…</bash-stdout><bash-stderr>…</bash-stderr>` (captured with
+  2.1.358; its program also knows `<bash-stderr>…</bash-stderr>` alone, and a
+  `<bash-exit-code>` at the end). It answers in the command's turn. The entry
+  must be such a tag from start to end, and an output must be the next entry
+  with text after a command: any other text with such tags is a message like all
+  others. A person who sends exactly `<bash-input>ls</bash-input>` can't be told
+  from the command. Whether Claude writes `<`, `>` and `&` in the tags as
+  entities isn't captured: they are undone in a text that has no other `<`, `>`
+  or `&`.
+- **Codex** records a `CommandExecution` item with `source: "user_shell"`: the
+  command, both streams as one output and the exit code. It is a turn of its own
+  without an answer, or a part of the turn that runs. One that was stopped has
+  the output `command aborted by user` and the code -1, which isn't passed on.
+  The message `<user_shell_command>` that it writes for the model is a
+  `response_item`, which the reader never shows.
+
+The output's text (`src/chat/shell.rs`) is what the CMD tab would show
+([agent-hosting.md](agent-hosting.md) section 15): plain, without credentials'
+values. It is at most 16 KiB; of a longer one the middle is cut and a line there
+says how many bytes are missing. A command's preview in `last_message` is its
+text as sent, never the output.
+
 ## Message model (client-neutral)
 
 ```
@@ -803,7 +835,8 @@ message {
   role: "user" | "assistant",
   origin?: "local" | "remote",   // user messages only
   turnId,             // the prompt this message belongs to (Claude promptId)
-  command?: true,     // a command sent from the chat; its turnId is its own
+  command?: true,     // a `/` command sent from the chat, whose turnId is its
+                      // own, or a `!` command
   files?: [ { file_id, name, size, media_type, removed?: true } ],
                       // on user messages sent with files ("Files"); one of
                       // files alone has no parts
@@ -811,6 +844,7 @@ message {
                       // assistant messages and `complete` of that turn
   createdAt,          // RFC 3339 / unix ms, from the transcript
   parts: [ { id, kind: "text", markdown } | { id, kind: "tool", name, summary }
+         | { id: "output", kind: "output", text, exit_code? }   // of a `!` command
          | { id: "approval", kind: "approval", approval_id, tool, summary,
              always_rules: [{rule_id, label, scope}],
              questions? | plan?,  // Claude's (contract §6a)

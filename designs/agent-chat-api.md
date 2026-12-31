@@ -36,6 +36,14 @@ Atem runtime (host) ── Atem's link ── relay ── your client
   in the terminal) or `remote` (a chat/session-v1 prompt, then also with
   `requestId`). The user message of a task's prompt also carries `task`
   (feature `chat.task_turns`, section 2.2).
+- **A `!` command** is a user message with `command: true` and the text `!…`; what
+  it printed is one more part of it, `{"kind":"output","id":"output","text":"…",
+  "exit_code":0}`. `text` is plain (line breaks and tabs only), stderr after
+  stdout where the agent keeps them apart, without credentials' values, and at
+  most 16 KiB: of a longer one the middle is cut, with a line that says how much
+  is missing. It is empty when nothing was printed. `exit_code` (0 to 255) is
+  there only where the agent says it. Without the part the host doesn't know the
+  output.
 - Content comes from the agent's own session log (Claude transcript, Codex
   rollout), never from the screen. Atem never infers "done" from silence.
 - Chat rides your channel's session-v1 attachment. The channel is end to end
@@ -97,7 +105,8 @@ with text or files (files alone preview their names) as your chat history shows 
 `"last_message":{"message_id":"…","role":"assistant","at":1760500100000,"preview":"All 42 tests pass."}`.
 `preview` is one line of plain text, at most 160 Unicode scalar values cut
 back to a whole character (add your own ellipsis); a remote prompt reads as
-its sender's text (Atem's framing lines left out). A message of tool use
+its sender's text (Atem's framing lines left out), and a command as it was
+sent, never what it printed. A message of tool use
 only and an approval card, pending or final, never count: they move
 neither `message_id`, `at` nor the preview, and send no update, so a
 working agent's tool steps don't mark a chat unread (`activity` shows it
