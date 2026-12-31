@@ -5005,10 +5005,10 @@ fun main(args: Array<String>) {
             throwsCode("bad_signature") { request.finish(ByteArray(64) { 1 }) }
             throwsCode("bad_signature") { signCommand(signers, CommandRequest(log, statement, "mgr-old")) }
         }
-        eq(cmd["parse_refused"].arr().size, 37)
+        eq(cmd["parse_refused"].arr().size, 38)
         for (c in cmd["parse_refused"].arr()) refusedFor(c["why"].s(), c["name"].s()) { commandStatementRead(unhex(c["statement"].s())) }
         val frozen = hlFrozen()
-        eq(cmd["requests_refused"].arr().size, 11)
+        eq(cmd["requests_refused"].arr().size, 12)
         for (c in cmd["requests_refused"].arr()) {
             val refused = try {
                 CommandRequest(if (c["frozen"] == true) frozen else log, cmdStatement(c["fields"]), "k")
@@ -5018,7 +5018,7 @@ fun main(args: Array<String>) {
             }
             eq(refused, c["detail"], c["name"].s())
         }
-        eq(cmd["texts"].arr().size, 108)
+        eq(cmd["texts"].arr().size, 144)
         for (c in cmd["texts"].arr()) eq(commandTextProblem(c["text"].s())?.name?.lowercase(), c["problem"], c["name"].s())
     }
     check("commands: each message a host sends, read or refused with why") {

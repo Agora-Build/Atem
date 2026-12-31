@@ -607,20 +607,23 @@ or with `on` false, show no place for commands.
 
 1. While the person types, `command_text_problem(text)` says why a text can't
    run: `Empty`, `TooLong` (over 16 KiB), `ControlCharacter`, `HiddenCharacter`
-   (one that nobody sees) or `OtherSpace` (offer to put ordinary spaces in place
-   of the others), or none.
+   (one that nobody sees), `OtherSpace` (offer to put ordinary spaces in place
+   of the others) or `BlankAfterBackslash` (a space or a tab after the backslash
+   at a line's end), or none.
 2. Ask the open connection for the statement: `command_run_request(log,
    session_id, text, now)`, or `commands_on_request(log, now)` for the switch.
    The core fills in the rest, a new run id too.
 3. Show the person `request.statement()`: the whole text on a page of its own,
    with the host and the session (for the switch, the host). Write it from left
-   to right in every language, wrap long lines, and say how many lines there are
-   when they don't all fit.
+   to right in every language, wrap long lines, mark where a real line begins
+   (a number, say), and say how many lines there are when they don't all fit.
+   Smart quotes, smart dashes and autocorrect are off where it is typed.
 4. `sign_command(provider, request)`. The provider is asked with purpose
    `Command`, a fresh confirmation every time. For a signer that answers later,
    sign `request.sign_request()` yourself, then `request.finish(signature)`.
 5. `send_command_run(command, now)`, or `send_commands_set(signed, now)`. Keep
-   the statement's `run_id`: the runs are listed by it.
+   the statement's `run_id`: the runs are listed by it. A statement the host
+   refused is used up: build a new one, and ask the person again.
 
 A statement fits only the connection it was built on, and the host takes it for
 5 minutes after it was built: build it when the person asks for the page, and a
@@ -639,7 +642,7 @@ truth.
 | `request.sign_request()`, `request.finish(signature)` | the `SignRequest`: purpose `Command`, `label` `atem-command-v1`, `input` the statement itself, no `body_json`; the `CredSigned{statement, signature}` to send, low S, once the signature verifies (`Invalid{bad_signature}` otherwise) |
 | `sign_command(provider, request)` | both in one call. `Invalid{cancelled}` when the person declined, `Invalid{signing_failed}` when the provider failed otherwise. In JS `signCommand(store, request)` with a `SoftwareKeyStore`, for tests and tools only |
 | `connection.send_commands_set(on, now)` | the switch: on with a signed statement, off with none (`nil`, `null`), which asks nobody. Answered with a `commands` |
-| `connection.send_command_run(command, now)` | answered with a `command`. The same statement again answers with the run and starts nothing |
+| `connection.send_command_run(command, now)` | answered with a `command`. The same statement again starts nothing |
 | `connection.send_command_open(session_id, now)` | the session's runs, a `command_runs`, and from then on its `command` events on this connection, in place of the session before; none ends them |
 | `connection.send_command_stop(session_id, run_id, now)` | stops a run, any device's. Answered with a `command` |
 | `connection.send_command_read(session_id, run_id, from, now)` | a part of the output from the byte `from`, 0 or the `next` of the answer before. Answered with a `command_text` |
@@ -2782,8 +2785,8 @@ Rust, Kotlin, WASM, end to end; macOS: Swift, the package dry run).
 - **Commands of the owner** (`tests/commands.rs` in the core and the FFI; two
   conformance checks per language, of the 251 and 253 above):
   `session/commands-v1.json`'s 8 statements, read, built, signed with a fresh
-  confirmation and finished, the 37 the reader refuses and the 11 the builder
-  refuses before the person is asked; its 108 texts with their problem, or none;
+  confirmation and finished, the 38 the reader refuses and the 12 the builder
+  refuses before the person is asked; its 144 texts with their problem, or none;
   and the 17 messages of a host read, the 39 refused with the field that breaks
   its rule and those that aren't strict JSON; in the core, the 23 refusals of
   the host's check, the 8 ages and the app's messages too.

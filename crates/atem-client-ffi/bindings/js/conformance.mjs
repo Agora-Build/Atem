@@ -4346,15 +4346,15 @@ check("commands: each statement read, signed with a fresh confirmation and finis
     throwsCode(() => request.finish(new Uint8Array(64).fill(1)), "bad_signature");
     throwsCode(() => m.signCommand(store, new m.CommandRequest(log, statement, "mgr-old")), "bad_signature");
   }
-  eq(cmd.parse_refused.length, 37);
+  eq(cmd.parse_refused.length, 38);
   for (const c of cmd.parse_refused) refusedFor(() => m.commandStatementRead(unhex(c.statement)), c.why, c.name);
   const frozen = hlFrozen();
-  eq(cmd.requests_refused.length, 11);
+  eq(cmd.requests_refused.length, 12);
   for (const c of cmd.requests_refused) {
     const e = throwsCode(() => new m.CommandRequest(c.frozen ? frozen : log, cmdStatement(c.fields), "k"), c.detail);
     eq(e.kind, "request", c.name);
   }
-  eq(cmd.texts.length, 108);
+  eq(cmd.texts.length, 144);
   for (const c of cmd.texts) eq(m.commandTextProblem(c.text) ?? null, c.problem, c.name);
 });
 check("commands: each message a host sends, read or refused with why", () => {

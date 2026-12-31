@@ -114,6 +114,9 @@ pub enum TextProblem {
     /// A space other than the ordinary one (U+0020), which the shell doesn't
     /// take for a space.
     OtherSpace,
+    /// A space or a tab between a line's last backslash and its end: the line
+    /// reads as joined to the next, and isn't.
+    BlankAfterBackslash,
 }
 
 impl TextProblem {
@@ -125,13 +128,15 @@ impl TextProblem {
             TextProblem::ControlCharacter => "text has a control character",
             TextProblem::HiddenCharacter => "text has a hidden character",
             TextProblem::OtherSpace => "text has a space other than the ordinary one",
+            TextProblem::BlankAfterBackslash => "text has a space after the \\ at a line's end",
         }
     }
 }
 
 /// The rule of a command's text, so that what the person reads is what runs:
 /// 1 byte to 16 KiB, no control character but line feed and tab, no hidden
-/// character, no space but the ordinary one.
+/// character, no space but the ordinary one, no blank after the backslash that
+/// would join a line to the next.
 ///
 /// Hidden is what shows as nothing ([`is_blank_like`]): format characters, the
 /// direction marks among them, line and paragraph separators, variation
@@ -141,6 +146,9 @@ impl TextProblem {
 /// a visible one, the tags of a flag. The characters on both sides of a U+200C
 /// or a U+200D aren't ASCII, nor is the one before a variation selector: what
 /// the shell gives a meaning is ASCII, and none of them hides beside it.
+///
+/// Hidden are also characters whose glyph is empty, and a combining mark with
+/// nothing to stand on.
 pub fn check_text(text: &str) -> Result<(), TextProblem> {
     let space = |c: char| c.general_category() == GeneralCategory::SpaceSeparator;
     if text.is_empty() {
@@ -149,12 +157,12 @@ pub fn check_text(text: &str) -> Result<(), TextProblem> {
         Err(TextProblem::TooLong)
     } else if has_control(text) {
         Err(TextProblem::ControlCharacter)
-    } else if text.is_ascii() {
-        Ok(())
     } else if has_hidden(text) {
         Err(TextProblem::HiddenCharacter)
     } else if text.chars().any(|c| c != ' ' && space(c)) {
         Err(TextProblem::OtherSpace)
+    } else if has_blank_after_backslash(text) {
+        Err(TextProblem::BlankAfterBackslash)
     } else {
         Ok(())
     }
@@ -178,10 +186,58 @@ fn has_hidden(text: &str) -> bool {
         _ => tags[i],
     };
     chars.iter().enumerate().any(|(i, c)| {
-        is_blank_like(*c)
+        let hidden = is_blank_like(*c)
             && !matches!(c, '\n' | '\t')
             && c.general_category() != GeneralCategory::SpaceSeparator
-            && !needed(i)
+            && !needed(i);
+        hidden || has_empty_glyph(*c)
+    }) || has_stray_mark(&chars)
+}
+
+/// A character that fonts draw as nothing though Unicode has it as a visible
+/// one: a musical null notehead, the blanks of Egyptian hieroglyphs, the Khitan
+/// filler, U+FFFC, and the noncharacters.
+fn has_empty_glyph(c: char) -> bool {
+    matches!(
+        c,
+        '\u{fdd0}'..='\u{fdef}'
+            | '\u{fffc}'
+            | '\u{13441}'..='\u{13442}'
+            | '\u{16fe4}'
+            | '\u{1d159}'
+    ) || c as u32 & 0xfffe == 0xfffe
+}
+
+/// A combining mark at the start of the text or after a blank: the shell
+/// begins a word with it, a person sees a space. A pause mark of the Quran
+/// (U+06D6 to U+06DC) may stand between two spaces, where its text has it.
+fn has_stray_mark(chars: &[char]) -> bool {
+    let is_mark = |c: char| {
+        matches!(
+            c.general_category(),
+            GeneralCategory::NonspacingMark
+                | GeneralCategory::SpacingMark
+                | GeneralCategory::EnclosingMark
+        )
+    };
+    chars.iter().enumerate().any(|(i, c)| {
+        let before = i.checked_sub(1).map(|i| chars[i]);
+        let pause = matches!(c, '\u{6d6}'..='\u{6dc}')
+            && before == Some(' ')
+            && chars.get(i + 1) == Some(&' ');
+        is_mark(*c) && matches!(before, None | Some(' ' | '\t' | '\n')) && !pause
+    })
+}
+
+/// A line that ends with an odd number of backslashes and then blanks, and has
+/// a line after it: it reads as joined to that one, but the last backslash
+/// escapes the blank, and the next line runs by itself.
+fn has_blank_after_backslash(text: &str) -> bool {
+    let (lines, _last) = text.rsplit_once('\n').unwrap_or_default();
+    lines.split('\n').any(|line| {
+        let end = line.trim_end_matches([' ', '\t']);
+        let backslashes = end.len() - end.trim_end_matches('\\').len();
+        end.len() < line.len() && backslashes % 2 == 1
     })
 }
 
