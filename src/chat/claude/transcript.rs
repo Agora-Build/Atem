@@ -7,6 +7,7 @@ use std::path::{Path, PathBuf};
 use serde_json::Value;
 
 use crate::chat::adapter::{LogItem, Outcome, Part, ToolResultKind};
+use crate::chat::shell;
 
 const SEEN_CAP: usize = 10_000;
 /// Text of the user entry Claude writes when the user interrupts a turn.
@@ -34,6 +35,8 @@ pub struct TranscriptReader {
     seen_cap: usize,
     /// tool_use id → (name, input as compact JSON), for error results.
     tool_uses: VecDeque<(String, String, String)>,
+    /// The `!` command whose output the next entry has.
+    shell: Option<String>,
 }
 
 impl TranscriptReader {
@@ -47,6 +50,7 @@ impl TranscriptReader {
             turn_id: String::new(),
             seen_cap: SEEN_CAP,
             tool_uses: VecDeque::new(),
+            shell: None,
         }
     }
 
@@ -209,6 +213,23 @@ impl TranscriptReader {
             if !self.remember(uuid) {
                 return;
             }
+            // A message says where it came from, also one that has the tags
+            // of a `!` command for its text; a command and its output don't.
+            let message = ["origin", "promptSource"]
+                .iter()
+                .any(|k| v.get(k).is_some());
+            if let Some(id) = self.shell.take()
+                && !message
+                && let Some((text, exit_code)) = shell_output(&text)
+            {
+                out.push(LogItem::ShellOutput {
+                    id,
+                    turn_id: self.turn_id.clone(),
+                    text: shell::output(&text),
+                    exit_code,
+                });
+                return;
+            }
             self.tool_results(content, ts, out);
             // Esc during a reply, or deny/Esc at a permission prompt ("… for tool
             // use"); interruptedMessageId is present only in the first case.
@@ -224,6 +245,17 @@ impl TranscriptReader {
                 return;
             }
             self.turn_id = prompt_id.unwrap_or(uuid).to_string();
+            if let Some(command) = tagged(&text, "bash-input").filter(|_| !message) {
+                self.shell = Some(uuid.to_string());
+                out.push(LogItem::Shell {
+                    id: uuid.to_string(),
+                    turn_id: self.turn_id.clone(),
+                    // As it was typed: only the output is escaped.
+                    text: format!("!{command}"),
+                    created_at_ms: ts,
+                });
+                return;
+            }
             out.push(LogItem::UserMessage {
                 id: uuid.to_string(),
                 turn_id: self.turn_id.clone(),
@@ -302,6 +334,42 @@ impl TranscriptReader {
 /// when it ends.
 fn ends_a_command(text: &str) -> bool {
     text.starts_with("<local-command-stdout>") || text.starts_with("<local-command-stderr>")
+}
+
+/// What is in the tag `name`, when `text` is that and nothing else.
+fn tagged<'a>(text: &'a str, name: &str) -> Option<&'a str> {
+    let rest = text.strip_prefix(&format!("<{name}>"))?;
+    rest.strip_suffix(&format!("</{name}>"))
+}
+
+/// What a `!` command printed, and its exit code where one is told, when
+/// `text` is the entry of that: what went to stdout, then what went to
+/// stderr, which stands alone for a command that couldn't be started.
+fn shell_output(text: &str) -> Option<(String, Option<u8>)> {
+    let coded = (text.strip_suffix("</bash-exit-code>"))
+        .and_then(|text| text.rsplit_once("<bash-exit-code>"));
+    let (text, code) = coded.map_or((text, None), |(text, code)| (text, code.parse().ok()));
+    let (out, err) = match tagged(text, "bash-stderr") {
+        Some(err) => ("", err),
+        None => (text.strip_prefix("<bash-stdout>"))?
+            .strip_suffix("</bash-stderr>")?
+            .rsplit_once("</bash-stdout><bash-stderr>")?,
+    };
+    // Of a long output Claude Code keeps the start, and says so.
+    let kept = (out.strip_prefix("<persisted-output>\n"))
+        .and_then(|text| text.strip_suffix("</persisted-output>"));
+    let mut printed = without_entities(kept.unwrap_or(out));
+    if !printed.is_empty() && !printed.ends_with('\n') && !err.is_empty() {
+        printed.push('\n');
+    }
+    printed.push_str(&without_entities(err));
+    Some((printed, code))
+}
+
+/// `text` as a command printed it: Claude Code escapes these three in every
+/// output (2.1.358, captured).
+fn without_entities(text: &str) -> String {
+    (text.replace("&lt;", "<").replace("&gt;", ">")).replace("&amp;", "&")
 }
 
 /// What Claude Code records for a command it doesn't know (2.1.357).
@@ -620,6 +688,198 @@ mod tests {
         ] {
             assert_eq!(without_paste_tags(text), text);
         }
+    }
+
+    fn shell_line(uuid: &str, time: &str, content: &str) -> String {
+        let content = Value::from(content);
+        format!(
+            r#"{{"type":"user","uuid":"{uuid}","timestamp":"2026-12-31T{time}Z","message":{{"role":"user","content":{content}}}}}"#
+        ) + "\n"
+    }
+
+    fn shell(id: &str, text: &str, created_at_ms: i64) -> LogItem {
+        L::Shell {
+            id: id.into(),
+            turn_id: id.into(),
+            text: text.into(),
+            created_at_ms,
+        }
+    }
+
+    fn printed(id: &str, text: &str, exit_code: Option<u8>) -> LogItem {
+        L::ShellOutput {
+            id: id.into(),
+            turn_id: id.into(),
+            text: text.into(),
+            exit_code,
+        }
+    }
+
+    /// What Claude Code 2.1.358 records for `!` commands, once they are over
+    /// (captured): the command, then what it printed.
+    #[test]
+    fn a_shell_command_is_read_with_its_output() {
+        let ran = "<bash-input>echo started; sleep 4.13; echo it-went-to-its-end</bash-input>";
+        let (_d, mut r) = reader_with(&shell_line("u1", "06:07:37.297", ran));
+        let text = "!echo started; sleep 4.13; echo it-went-to-its-end";
+        assert_eq!(r.poll(), [shell("u1", text, 1_798_697_257_297)]);
+        let out =
+            "<bash-stdout>started\nit-went-to-its-end</bash-stdout><bash-stderr></bash-stderr>";
+        let two = "<bash-input>echo first-line\necho second-line</bash-input>";
+        let of_two =
+            "<bash-stdout>first-line\nsecond-line</bash-stdout><bash-stderr></bash-stderr>";
+        let answer = r#"{"type":"assistant","uuid":"a1","message":{"id":"m1","stop_reason":"end_turn","content":[{"type":"text","text":"It ran."}]}}"#;
+        let more = shell_line("u2", "06:07:41.452", out)
+            + answer
+            + "\n"
+            + &shell_line("u3", "06:08:00.000", two)
+            + &shell_line("u4", "06:08:00.022", of_two);
+        std::fs::OpenOptions::new()
+            .append(true)
+            .open(r.path())
+            .and_then(|mut f| f.write_all(more.as_bytes()))
+            .unwrap();
+        let items = r.poll();
+        assert_eq!(items[0], printed("u1", "started\nit-went-to-its-end", None));
+        // The answer is in the command's turn.
+        assert!(
+            matches!(&items[1], L::AssistantPart { turn_id, .. } if turn_id == "u1"),
+            "{items:?}"
+        );
+        assert!(matches!(&items[2], L::TurnEnded { turn_id, .. } if turn_id == "u1"));
+        assert_eq!(
+            items[3..],
+            [
+                shell(
+                    "u3",
+                    "!echo first-line\necho second-line",
+                    1_798_697_280_000
+                ),
+                printed("u3", "first-line\nsecond-line", None),
+            ]
+        );
+    }
+
+    #[test]
+    fn an_output_has_stdout_then_stderr() {
+        let out = |text: &str| shell_output(text).unwrap();
+        let both = |out: &str, err: &str| {
+            format!("<bash-stdout>{out}</bash-stdout><bash-stderr>{err}</bash-stderr>")
+        };
+        assert_eq!(out(&both("", "")), (String::new(), None));
+        assert_eq!(out(&both("a", "b\n")), ("a\nb\n".into(), None));
+        assert_eq!(out(&both("a\n", "b")), ("a\nb".into(), None));
+        assert_eq!(out(&both("", "b")), ("b".into(), None));
+        // A command that couldn't be started.
+        assert_eq!(
+            out("<bash-stderr>Command failed: no shell</bash-stderr>"),
+            ("Command failed: no shell".into(), None)
+        );
+        // The code, where Claude records one.
+        let coded = both("a", "") + "<bash-exit-code>3</bash-exit-code>";
+        assert_eq!(out(&coded), ("a".into(), Some(3)));
+        // What was printed is escaped once, whatever it was: one that failed
+        // has both its outputs in stderr (captured).
+        assert_eq!(
+            out(&both(
+                "",
+                "&lt;a&amp;b&gt;out&lt;/a&gt;\n&lt;a&amp;b&gt;err&lt;/a&gt;\n"
+            )),
+            ("<a&b>out</a>\n<a&b>err</a>\n".into(), None)
+        );
+        assert_eq!(
+            out(&both("&amp;lt;x&amp;gt; &amp;amp;amp;", "")),
+            ("&lt;x&gt; &amp;amp;".into(), None)
+        );
+        // A long one: its start, and what Claude Code says of it (captured).
+        let kept = "Output too large (164.9KB). Full output saved to: /tmp/results/b1.txt\n\n\
+                    Preview (first 2KB):\n1\n2\n3\n...\n";
+        let long = format!("<persisted-output>\n{kept}</persisted-output>");
+        assert_eq!(out(&both(&long, "")), (kept.into(), None));
+        for text in [
+            "",
+            "a",
+            "<bash-stdout>a</bash-stdout>",
+            &(both("a", "b") + "c"),
+        ] {
+            assert_eq!(shell_output(text), None, "{text}");
+        }
+    }
+
+    /// A command is read as it was typed, with what looks like an entity too
+    /// (captured).
+    #[test]
+    fn a_shell_command_is_not_unescaped() {
+        for command in ["echo '<a&b>out</a>'; exit 3", "echo '&lt;x&gt; &amp;amp;'"] {
+            let text = format!("<bash-input>{command}</bash-input>");
+            let (_d, mut r) = reader_with(&shell_line("u1", "06:00:00", &text));
+            let items = r.poll();
+            let text = match &items[..] {
+                [L::Shell { text, .. }] => text,
+                other => panic!("{other:?}"),
+            };
+            assert_eq!(*text, format!("!{command}"));
+        }
+    }
+
+    /// A message that is such a tag, typed or sent, says so in its entry, now
+    /// and when it was queued (captured): it is shown as it is, also the
+    /// output's after a command.
+    #[test]
+    fn a_typed_tag_is_a_message() {
+        let typed = "<bash-input>echo typed</bash-input>";
+        let output = "<bash-stdout>a</bash-stdout><bash-stderr></bash-stderr>";
+        for source in ["typed", "queued"] {
+            let message = |id: &str, text: &str| {
+                let mut entry: Value =
+                    serde_json::from_str(&shell_line(id, "07:22:48.243", text)).unwrap();
+                entry["permissionMode"] = "auto".into();
+                entry["origin"] = serde_json::json!({"kind": "human"});
+                entry["promptSource"] = source.into();
+                format!("{entry}\n")
+            };
+            let lines = message("u1", typed)
+                + &shell_line("u2", "07:22:49", "<bash-input>ls</bash-input>")
+                + &message("u3", output);
+            let (_d, mut r) = reader_with(&lines);
+            let items = r.poll();
+            let said = |item: &LogItem| match item {
+                L::UserMessage { text, .. } => Some(text.clone()),
+                _ => None,
+            };
+            let said: Vec<_> = items.iter().map(said).collect();
+            assert_eq!(said, [Some(typed.into()), None, Some(output.into())]);
+        }
+    }
+
+    /// A message with such tags in its text is a message, and so is one with
+    /// an output that no command stands before.
+    #[test]
+    fn a_message_about_the_tags_stays_a_message() {
+        let output = "<bash-stdout>a</bash-stdout><bash-stderr></bash-stderr>";
+        let texts = [
+            "What is <bash-input>ls</bash-input>?",
+            "<bash-input>ls</bash-input> prints nothing",
+            output,
+        ];
+        let mut lines: String = (texts.iter().enumerate())
+            .map(|(i, text)| shell_line(&format!("u{i}"), "06:00:00", text))
+            .collect();
+        lines += &shell_line("u3", "06:00:00", "<bash-input>ls</bash-input>");
+        lines += &shell_line("u4", "06:00:00", "And now?");
+        lines += &shell_line("u5", "06:00:00", output);
+        let (_d, mut r) = reader_with(&lines);
+        let items = r.poll();
+        let read: Vec<&str> = (items.iter())
+            .map(|item| match item {
+                L::UserMessage { text, .. } | L::Shell { text, .. } => text.as_str(),
+                other => panic!("{other:?}"),
+            })
+            .collect();
+        assert_eq!(
+            read,
+            [texts[0], texts[1], output, "!ls", "And now?", output]
+        );
     }
 
     /// Claude Code 2.1.302's record of input taken into a running turn at

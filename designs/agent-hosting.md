@@ -938,7 +938,9 @@ host-work-v1 §11.5). Each host is set up as above, plus:
 ## 15. Commands in a session's folder
 
 The owner runs a shell command in a session's folder from an Astation app. The
-runtime runs it, not the agent, which sees nothing of it. Who may, the
+runtime runs it, not the agent, which sees nothing of it. (A message that starts
+with `!` is run by the agent: [agent-chat-host.md](agent-chat-host.md), "A `!`
+command from the chat". The switch below allows both.) Who may, the
 signature, the messages, what is refused and how much of the output is kept are
 in [atem-session-v1.md](protocol/atem-session-v1.md) R9.19. This is the host's
 side.

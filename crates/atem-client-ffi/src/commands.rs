@@ -11,6 +11,10 @@
 //!   returns (`send_commands_set`, `send_command_run`); `sign_command` signs
 //!   and finishes in one call. A statement fits only the connection it was
 //!   built on, and the host takes it for five minutes.
+//! - **A `!` command of the chat**, which the agent runs and reads, is the same
+//!   with `ClientConnection::chat_command_request` and `submit_chat_command`,
+//!   whose answers are a prompt's receipts. [`is_chat_command`] says which text
+//!   is one.
 //! - `ClientConnection::send_command_open`, `send_command_stop` and
 //!   `send_command_read` need no statement, nor does turning commands off.
 //! - [`command_text_problem`] says while the person types why a text can't
@@ -73,6 +77,15 @@ pub fn command_text_problem(text: String) -> Option<CommandTextProblem> {
     })
 }
 
+/// Whether the host takes a prompt of this text for a `!` command of the chat
+/// (session-v1 R9.19): its first character that shows something is `!`. Show
+/// the look of a command by this rule; a device sends such a text with
+/// `ClientConnection::chat_command_request` and `submit_chat_command`.
+#[cfg_attr(feature = "uniffi", uniffi::export)]
+pub fn is_chat_command(text: String) -> bool {
+    core::is_chat_command(&text)
+}
+
 // ------------------------------------------------------- the statement
 
 io_record! {
@@ -99,12 +112,21 @@ io_record! {
     pub struct CommandRunStatement {
         pub session_id: String,
         pub process_gen: String,
-        /// Exactly what runs.
+        /// Exactly what runs. In the chat the whole prompt, with its `!`.
         pub text: String,
+        /// True: a `!` command of the chat, which the agent runs and reads.
+        /// False: the host runs it, and the agent sees nothing of it.
+        pub in_chat: bool,
     }
 }
 
 fn statement_info(command: &core::Command) -> CommandStatement {
+    let run = |run: &core::CommandRun, in_chat| CommandRunStatement {
+        session_id: run.session_id.clone(),
+        process_gen: run.process_gen.clone(),
+        text: run.text.clone(),
+        in_chat,
+    };
     CommandStatement {
         account: command.account.clone(),
         signer: command.signer.clone(),
@@ -114,11 +136,8 @@ fn statement_info(command: &core::Command) -> CommandStatement {
         run_id: command.run_id.clone(),
         run: match &command.kind {
             core::CommandKind::On => None,
-            core::CommandKind::Run(run) => Some(CommandRunStatement {
-                session_id: run.session_id.clone(),
-                process_gen: run.process_gen.clone(),
-                text: run.text.clone(),
-            }),
+            core::CommandKind::Run(asked) => Some(run(asked, false)),
+            core::CommandKind::Chat(asked) => Some(run(asked, true)),
         },
     }
 }
@@ -133,11 +152,17 @@ fn command_of(statement: CommandStatement) -> core::Command {
         run_id: statement.run_id,
         kind: match statement.run {
             None => core::CommandKind::On,
-            Some(run) => core::CommandKind::Run(core::CommandRun {
-                session_id: run.session_id,
-                process_gen: run.process_gen,
-                text: run.text,
-            }),
+            Some(asked) => {
+                let run = core::CommandRun {
+                    session_id: asked.session_id,
+                    process_gen: asked.process_gen,
+                    text: asked.text,
+                };
+                match asked.in_chat {
+                    true => core::CommandKind::Chat(run),
+                    false => core::CommandKind::Run(run),
+                }
+            }
         },
     }
 }

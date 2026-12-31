@@ -17,6 +17,7 @@
 //! lone surrogates anywhere in it.
 
 pub mod canonical;
+pub mod chat_command;
 #[cfg(test)]
 pub mod client;
 pub mod file_journal;

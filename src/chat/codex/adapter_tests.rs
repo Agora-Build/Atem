@@ -502,7 +502,10 @@ fn a_turn_already_running_at_the_resume_stays_live() {
         .collect();
     assert!(
         matches!(&live[..], [
-        LogItem::TurnStarted { turn_id },
+        LogItem::TurnStarted {
+            turn_id,
+            by_user: true,
+        },
         LogItem::UserMessage { id, .. },
     ] if turn_id == "<turn-6>" && id == "<id-12>"),
         "{live:?}"

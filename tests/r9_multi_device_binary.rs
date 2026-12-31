@@ -952,6 +952,7 @@ fn a_question_outlives_a_restart_of_the_runtime() {
     decided(&fake, 1);
     p.card(&mut router, &first, "answered");
     let second = ask(&mut router, &mut p, 2);
+    let asked = Instant::now();
     let third = id(&ask(&mut router, &mut p, 3));
 
     drop(router);
@@ -962,10 +963,14 @@ fn a_question_outlives_a_restart_of_the_runtime() {
     let mut router = Router::new(&rig.astation);
     let mut p = on(&mut router, &rig.log, "phone", &phone(), &sid);
     let again = p.asked(&mut router);
+    let age = asked.elapsed().as_millis() as u64;
     assert_eq!(again["approval_id"], second["approval_id"]);
     assert_eq!(again["questions"], second["questions"]);
     let at = |request: &Value| request["created_at"].as_u64().unwrap();
-    assert!(at(&again).abs_diff(at(&second)) < 1_000, "{again} {second}");
+    // It is as old as it was: the new runtime reckons that when it reads the
+    // worker's word, later on a slow machine, but not from the restart.
+    let most = (age / 2).max(1_000);
+    assert!(at(&again).abs_diff(at(&second)) < most, "{again} {second}");
     let card = p.card(&mut router, &first, "answered");
     assert_eq!(card["answers"], answer["answers"]);
     p.card(&mut router, &third, "closed");

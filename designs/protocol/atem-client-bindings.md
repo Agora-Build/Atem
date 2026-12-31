@@ -157,8 +157,10 @@ a client reads from each (`last_message`, `model`, `models`, `sign_in`,
 `fixtures/session/descriptors-v1.json`, session-v1 submits with and without
 `deliver` (a string; `queue` the only mode a host takes, any other value
 refused; never in the payload digest; refused beside a kind other than
-`prompt`) and `files` (a list of strings in a prompt's payload
-and its digest; 1 to 10 different UUID v4s) from
+`prompt`), `files` (a list of strings in a prompt's payload
+and its digest; 1 to 10 different UUID v4s) and `command` (a `!` command's
+statement and signature, two strings in them too, with the first rule its submit
+breaks) from
 `fixtures/session/submit-v1.json`, files in chat (the limits, the field a
 described file breaks, the name a disk name is sent under, and the messages that
 decode) from `fixtures/session/files-v1.json`, approval cards with questions or a
@@ -488,7 +490,8 @@ Effects and timers:
 - **`submit_prompt`** acquires the lease with the prompt (r8 §F) when none
   is held; keep `request_id` (a UUID v4) to `receipt_query` it after a
   reconnect. `files` are the ids of uploaded files, usually none ("Files in
-  chat" below). `deliver` (`Deliver::Queue`, `chat.queue`) marks it
+  chat" below). A text that starts with `!` has a call of its own on a device
+  ("Commands of the owner" below). `deliver` (`Deliver::Queue`, `chat.queue`) marks it
   `deliver: "queue"`: only to a host listing the feature (else refused
   before sealing). An
   admission parameter like `acquire`: a duplicate `request_id` returns the
@@ -655,6 +658,45 @@ or with `on` false, show no place for commands.
    the statement's `run_id`: the runs are listed by it. A statement the host
    refused is used up: build a new one, and ask the person again.
 
+**A `!` command in the chat**, which the agent runs and reads (session-v1 R9.19
+"`!` in the chat"), goes the same way with two calls of its own:
+
+1. `is_chat_command(text)` says, while the person types and when they send,
+   whether the text is one: show the look of a command by this rule and by no
+   other. For such a text, and only while the agent is ready, ask for
+   `chat_command_request(log, session_id, text, now)` with the whole text. The
+   core leaves out the blanks around it.
+2. Show `request.statement()` and sign it, as in steps 3 and 4 above.
+3. `submit_chat_command(command, now)`. It takes the session, the prompt and the
+   `request_id`, which is the statement's `run_id`, from what was signed, and
+   sends the prompt under the held lease or with `acquire`. The answers are a
+   prompt's receipts.
+
+An app that builds the `submit` itself, to take over the lease say, sends it with
+`send_json`: the payload is `{text, command: {statement, signature}}`, both in
+standard base64 from `request.finish`, and the `request_id`, the session, its
+process and the text are the statement's. Beside it goes what goes beside any
+prompt: `acquire`, `takeover` with `expected_controller`, or the binding's
+`lease_epoch`.
+
+No call sends a device's `!` command unsigned: `submit_prompt`, `send_json` and
+the core's `submit` alike refuse one (`Request`) with the host's words, before
+anything is sealed:
+
+- without a `command`: `a ! command needs its confirmation`. chat-v1's own
+  `submit`, which has no place for one, is always refused so: send every `!`
+  command as above;
+- with a `command` that isn't of this connection, or says another `request_id`,
+  session, process or text: `the signature doesn't fit`;
+- with a `command` beside a text that is no `!` command, or with one that breaks
+  a rule of R9.19, `files` or `deliver`: that rule's words.
+
+A service or a browser grant sends a `!` command as any other prompt, in either
+form, since nobody is there to ask, but only when its scope has all of `prompt`,
+`interrupt`, `stop`, `launch` and `approval` (`a ! command needs all five
+permissions` otherwise), and never with a `command` (`the signature doesn't
+fit`).
+
 A statement fits only the connection it was built on, and the host takes it for
 5 minutes after it was built: build it when the person asks for the page, and a
 new one when the page was open for longer. The host counts from the welcome, and
@@ -663,16 +705,22 @@ clock that goes on while the device sleeps and doesn't jump when the time is
 set (`ContinuousClock`, `elapsedRealtime`).
 
 After a lost connection, send `send_command_open` again and take its list as the
-truth.
+truth. For a `!` command that got no answer send `receipt_query` after it, never
+before it: from the `send_command_open` on, nothing that still arrives over the
+older connection runs. No receipt then means that it never ran and never will,
+and only then ask the person again.
 
 | call | effect |
 |---|---|
 | `connection.command_run_request(log, session_id, text, now)`, `connection.commands_on_request(log, now)` | a `CommandRequest` for this channel and this connection's key. Refused (`Request`) before the person is asked: `host feature not available`, `unknown session`, `the signer's auth_key isn't P-256`, and with the host's words a text outside the rule (`text has a hidden character`), a device without the right (`needs control`, `needs manage`) and another account's or a frozen log (`the signature doesn't fit`) |
-| `request.statement()`, `request.statement_bytes()` | `CommandStatement{account, signer, host_id, channel_id, age_ms, run_id, run}`, `run` `CommandRunStatement{session_id, process_gen, text}` or none for the switch: what is signed and what runs; its exact bytes |
+| `request.statement()`, `request.statement_bytes()` | `CommandStatement{account, signer, host_id, channel_id, age_ms, run_id, run}`, `run` `CommandRunStatement{session_id, process_gen, text, in_chat}` or none for the switch: what is signed and what runs, `in_chat` true for a `!` command of the chat; its exact bytes |
 | `request.sign_request()`, `request.finish(signature)` | the `SignRequest`: purpose `Command`, `label` `atem-command-v1`, `input` the statement itself, no `body_json`; the `CredSigned{statement, signature}` to send, low S, once the signature verifies (`Invalid{bad_signature}` otherwise) |
 | `sign_command(provider, request)` | both in one call. `Invalid{cancelled}` when the person declined, `Invalid{signing_failed}` when the provider failed otherwise. In JS `signCommand(store, request)` with a `SoftwareKeyStore`, for tests and tools only |
 | `connection.send_commands_set(on, now)` | the switch: on with a signed statement, off with none (`nil`, `null`), which asks nobody. Answered with a `commands` |
 | `connection.send_command_run(command, now)` | answered with a `command`. The same statement again starts nothing |
+| `is_chat_command(text)` | whether the host takes a prompt for a `!` command: its first character that shows something is `!` |
+| `connection.chat_command_request(log, session_id, text, now)` | a `CommandRequest` for a `!` command. Refused as `command_run_request`, and for `a ! command starts with the !`, `a ! command is empty` and `a command is one line` |
+| `connection.submit_chat_command(command, now)` | the signed one, sent as its prompt. Refused (`Request`): `host feature not available`, `the statement's kind isn't chat`, `unknown session`, `the session's process is another one`, and `the signature doesn't fit` for a statement of another connection |
 | `connection.send_command_open(session_id, now)` | the session's runs, a `command_runs`, and from then on its `command` events on this connection, in place of the session before; none ends them |
 | `connection.send_command_stop(session_id, run_id, now)` | stops a run, any device's. Answered with a `command` |
 | `connection.send_command_read(session_id, run_id, from, now)` | a part of the output from the byte `from`, 0 or the `next` of the answer before. Answered with a `command_text` |
@@ -703,14 +751,16 @@ exit_code, size}`, its `state` `Running`, `Exited` (the only one with an
   have the run id, the text and the device that were signed. Both close the
   channel.
 
-In JS the names are camelCase (`commandTextProblem`, `commandRunRequest`,
+In JS the names are camelCase (`commandTextProblem`, `isChatCommand`,
+`commandRunRequest`, `chatCommandRequest`, `submitChatCommand`,
 `sendCommandsSet`, `commandMessageRead`, …). A problem and a state are texts
 (`"hidden_character"`, `"timed_out"`), and a message is an object with `type`:
 `"commands"`, `"command"`, `"command_runs"` or `"command_text"`. An app never
 makes a `CommandRequest` itself; its constructor is for tests.
 
 Tests: `session/commands-v1.json` in the core's `tests/commands.rs`, the FFI's
-`tests/commands.rs` and two checks of each conformance suite. The connection's
+`tests/commands.rs` and two checks of each conformance suite; a `!` command's
+submit, `session/submit-v1.json`, in the core's `tests/session_submit.rs`. The connection's
 requests and sends run in the core's `tests/client_e2e.rs` and in the FFI's
 `tests/no_lock_during_signing.rs`. `python3 -I scripts/gen-command-vectors.py
 --check` checks the file independently.
@@ -2517,7 +2567,7 @@ errors: ProviderError.Cancelled{reason} | UnknownKey | OpenFailed | Failed{reaso
   | `UnlockGrantRoutine` | an unlock grant `unlock_check_request_auto` released (§2 "Credential requests, lock states and automatic unlock"): the same label, input and `body_json` as `UnlockGrant`, its `confirmations` empty. Asked only by `UnlockGrantRequest.sign_request()` and `sign_unlock_grant` for an `AutoRelease` verdict, never chosen by the app | routine: no confirmation; the Mac signs it in the background, its screen locked too, a phone while Astation is in the foreground |
   | `KeyState` | a manager's `atem-account-state-v2` (§2 "K rotation v2 (#234)"): `enabling` starts a kid's migration on every host, `on` finishes it; signed over its fields by the manager's P-256 `auth_key`; no `body_json` (the statement isn't JSON): the kid and the mode are `KeyStatementRequest.statement()` | routine: no confirmation; the Mac signs it in the background, a phone while Astation is in the foreground |
   | `KeyGrant` | a manager's `atem-grant-v2`: one listed kid's `K` sealed to one host's device key, answering its `key_needed` hint over its channel; no `body_json`: show the host and the kid from `statement()` | routine: it hands a key the account already shares to a host the device list holds current, so the Mac signs it in the background, a phone while Astation is in the foreground |
-  | `Command` | a shell command of the owner's, or turning commands on at a host (`atem-command-v1`, §2 "Commands of the owner"), signed over its fields by this device's P-256 `auth_key`; no `body_json`: show `statement()`, or read `input` with `command_statement_read`. Show the whole text on a page of the app's own; the system's window shows only its start | fresh, every time: never the 5-minute reuse |
+  | `Command` | a shell command of the owner's, a `!` command of the chat too, or turning commands on at a host (`atem-command-v1`, §2 "Commands of the owner"), signed over its fields by this device's P-256 `auth_key`; no `body_json`: show `statement()`, or read `input` with `command_statement_read`. Show the whole text on a page of the app's own; the system's window shows only its start | fresh, every time: never the 5-minute reuse |
 
   `fresh_confirmation` is true for every purpose but `Channel`,
   `NativeMail`, `HostSigning`, `ServiceControl`, `VerifierReport`,
@@ -2819,12 +2869,14 @@ Rust, Kotlin, WASM, end to end; macOS: Swift, the package dry run).
   with the field that breaks its rule.
 - **Commands of the owner** (`tests/commands.rs` in the core and the FFI; two
   conformance checks per language, of the 253 and 255 above):
-  `session/commands-v1.json`'s 8 statements, read, built, signed with a fresh
-  confirmation and finished, the 38 the reader refuses and the 12 the builder
+  `session/commands-v1.json`'s 13 statements, read, built, signed with a fresh
+  confirmation and finished, the 57 the reader refuses and the 18 the builder
   refuses before the person is asked; its 164 texts with their problem, or none;
+  the 31 texts that are a `!` command or aren't;
   and the 17 messages of a host read, the 39 refused with the field that breaks
-  its rule and those that aren't strict JSON; in the core, the 23 refusals of
-  the host's check, the 8 ages and the app's messages too.
+  its rule and those that aren't strict JSON; in the core, the 27 refusals of
+  the host's check, the 15 `!` commands judged against their submits, the 8 ages
+  and the app's messages too.
 - **Account Credentials** (`tests/credentials.rs` in the core and the FFI;
   seventeen conformance checks per language, of the 253 and 255 above):
   `credentials/credentials-v1.json` with `credentials/device-list-v1.json`

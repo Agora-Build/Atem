@@ -22,13 +22,13 @@ fn typed(t: Instant) -> Commands {
 fn menu(t: Instant) -> Commands {
     let mut c = typed(t);
     c.on_screen(None, t);
-    assert!(c.looked(t + DRAWN, false).expect("opened").ran);
+    assert!(c.looked(t + DRAWN, false, None).expect("opened").ran);
     assert!(c.menu(t + DRAWN, false));
     c
 }
 
 fn ran(c: &mut Commands, at: Instant) -> Option<bool> {
-    c.looked(at, false).map(|l| l.ran)
+    c.looked(at, false, None).map(|l| l.ran)
 }
 
 fn user(text: &str) -> LogItem {
@@ -156,6 +156,7 @@ fn another_prompts_turn_decides_nothing() {
     let t = Instant::now();
     let turn = LogItem::TurnStarted {
         turn_id: "t".into(),
+        by_user: true,
     };
     let mut c = typed(t);
     c.on_screen(Some("/x one"), t);
@@ -239,7 +240,7 @@ fn an_unknown_command_is_told_apart() {
     c.read(&[], &[unknown("y")]);
     assert_eq!(ran(&mut c, t), None, "another one, queued before");
     c.read(&[], &[unknown("x")]);
-    let looked = c.looked(t, false).expect("told");
+    let looked = c.looked(t, false, None).expect("told");
     assert_eq!((looked.ran, looked.left), (false, false));
     let mut c = Commands::default();
     c.typed(1, "r1".into(), "/x.".into(), 5);
@@ -249,17 +250,21 @@ fn an_unknown_command_is_told_apart() {
     let mut c = typed(t);
     c.on_screen(Some("/x one"), t + ms(100));
     assert!(
-        c.looked(t + LOOK - ms(1), false).is_none(),
+        c.looked(t + LOOK - ms(1), false, None).is_none(),
         "it may take it yet"
     );
-    let looked = c.looked(t + LOOK, false).expect("told");
+    let looked = c.looked(t + LOOK, false, None).expect("told");
     assert_eq!((looked.ran, looked.left), (false, true));
     assert_eq!(looked.look.answers(), Some(1));
     // As far as the box shows it; not the box's own hint.
     for (input, left) in [("/x o", true), ("Ask Codex to do anything", false)] {
         let mut c = typed(t);
         c.on_screen(Some(input), t);
-        assert_eq!(c.looked(t + LOOK, false).unwrap().left, left, "{input}");
+        assert_eq!(
+            c.looked(t + LOOK, false, None).unwrap().left,
+            left,
+            "{input}"
+        );
     }
 }
 
@@ -297,7 +302,7 @@ fn a_look_ends_without_its_broker() {
     assert!(c.written(1, t));
     assert!(!c.written(1, t + ms(10)), "the next broker's");
     c.not_written(1);
-    let looked = c.looked(t + LOOK, false).expect("over");
+    let looked = c.looked(t + LOOK, false, None).expect("over");
     assert!(looked.ran);
     assert_eq!(looked.look.answers(), None);
     assert!(!c.waits(t + LOOK, false));
@@ -390,4 +395,141 @@ fn a_menu_under_an_approval_is_not_closed() {
         c.close_step(t + ms(1000), true),
         Some(Close::Over(vec![7], false))
     );
+}
+
+/// `!ls -l` was typed and written at `t`, the box still empty.
+fn shell(t: Instant) -> Commands {
+    let mut c = Commands::default();
+    c.on_screen(Some(""), t);
+    c.typed(1, "r1".into(), "!ls -l".into(), 5);
+    assert!(c.written(1, t));
+    c
+}
+
+/// What is known of a `!` command while the box holds `seen`.
+fn bang(c: &mut Commands, at: Instant, seen: Option<InBox>) -> Option<bool> {
+    c.looked(at, false, seen.as_ref()).map(|l| l.ran)
+}
+
+fn stands(text: &str) -> Option<InBox> {
+    Some(InBox::Shell(text.into()))
+}
+
+fn wrote(text: &str) -> LogItem {
+    LogItem::Shell {
+        id: "u".into(),
+        turn_id: "t".into(),
+        text: text.into(),
+        created_at_ms: 6,
+    }
+}
+
+fn begins(by_user: bool) -> LogItem {
+    LogItem::TurnStarted {
+        turn_id: "t".into(),
+        by_user,
+    }
+}
+
+/// A `!` command ran once the agent says that it works, began a turn or wrote
+/// the command down; else when the box is empty after 2 s.
+#[test]
+fn a_shell_command_that_was_taken() {
+    let t = Instant::now();
+    let empty = || Some(InBox::Empty);
+    let mut c = shell(t);
+    c.works(t);
+    assert_eq!(
+        bang(&mut c, t + ms(100), empty()),
+        None,
+        "it said so before"
+    );
+    c.works(t + ms(150));
+    assert_eq!(bang(&mut c, t + ms(150), empty()), Some(true));
+    // Somebody typed right behind it: what works is the command.
+    let mut c = shell(t);
+    c.on_screen(None, t + ms(20));
+    assert_eq!(bang(&mut c, t + ms(20), Some(InBox::Other)), None);
+    c.works(t + ms(30));
+    assert_eq!(bang(&mut c, t + ms(30), Some(InBox::Other)), Some(true));
+    // The record comes first, whatever the box shows yet.
+    for item in [begins(false), wrote("! ls -l")] {
+        for seen in [empty(), stands("ls-l"), None] {
+            let mut c = shell(t);
+            c.on_screen(Some("ls -l"), t + ms(20));
+            c.read(&[], std::slice::from_ref(&item));
+            assert_eq!(bang(&mut c, t + ms(50), seen), Some(true));
+        }
+    }
+    let mut c = shell(t);
+    c.read(&[], &[wrote("!ls"), begins(true), user("!ls")]);
+    assert_eq!(bang(&mut c, t + LOOK - ms(1), empty()), None);
+    assert_eq!(bang(&mut c, t + LOOK, empty()), Some(true));
+}
+
+/// A message with its text is no command that ran: the agent took it for one. One
+/// from before it was typed is another.
+#[test]
+fn a_shell_command_that_went_as_a_message() {
+    let t = Instant::now();
+    let mut c = shell(t);
+    c.read(&[], &[begins(true), user("!ls -l")]);
+    assert_eq!(bang(&mut c, t, Some(InBox::Empty)), Some(false));
+    let mut c = shell(t);
+    let mut earlier = user("!ls -l");
+    if let LogItem::UserMessage { created_at_ms, .. } = &mut earlier {
+        *created_at_ms = 4;
+    }
+    c.read(&[], &[earlier]);
+    assert_eq!(bang(&mut c, t + LOOK, Some(InBox::Empty)), Some(true));
+}
+
+/// It opens no menu: a box that is gone while it runs means something else, and
+/// nothing is known until it is back.
+#[test]
+fn a_shell_command_opens_no_menu() {
+    let t = Instant::now();
+    let mut c = shell(t);
+    c.on_screen(None, t + ms(50));
+    assert!(!c.menu(t + ms(1000), false));
+    assert_eq!(bang(&mut c, t + LOOK, None), None);
+    assert!(c.waits(t + LOOK, false));
+    assert_eq!(bang(&mut c, t + ms(3000), Some(InBox::Empty)), Some(true));
+}
+
+/// Whatever stands in the box after the look, it isn't a command that ran: also
+/// another text, and a hint that isn't one. An agent that drew nothing since may
+/// still take it.
+#[test]
+fn a_shell_command_that_was_left() {
+    let t = Instant::now();
+    for seen in [
+        stands("ls-l"),
+        stands(""),
+        stands("!ls"),
+        Some(InBox::Other),
+    ] {
+        let mut c = shell(t);
+        c.on_screen(Some("ls -l"), t + ms(50));
+        if seen != Some(InBox::Other) {
+            c.works(t + ms(60));
+        }
+        assert!(c.waits(t + ms(100), false), "messages wait");
+        assert_eq!(bang(&mut c, t + LOOK - ms(1), seen.clone()), None);
+        assert_eq!(bang(&mut c, t + LOOK, seen.clone()), Some(false));
+        let mut c = shell(t);
+        assert_eq!(bang(&mut c, t + HANGS - ms(1), seen.clone()), None);
+        assert_eq!(bang(&mut c, t + HANGS, seen), Some(false));
+    }
+}
+
+/// Of one whose agent is gone only its record tells.
+#[test]
+fn an_exit_says_nothing_of_a_shell_command() {
+    let t = Instant::now();
+    let mut c = shell(t);
+    c.exited();
+    assert_eq!(bang(&mut c, t + LOOK, None), None);
+    c.read(&[], &[wrote("!ls -l")]);
+    assert_eq!(bang(&mut c, t + LOOK, None), Some(true));
 }

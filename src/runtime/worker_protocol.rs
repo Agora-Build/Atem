@@ -359,6 +359,9 @@ pub enum BrokerMsg {
         /// is consumed, never written (`write_result` with `consumed`).
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         release_approvals: bool,
+        /// The app's Stop (`interrupt`), not a key at a terminal.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        interrupt: bool,
     },
     /// A chat prompt: a bracketed paste plus Enter, under the same rules →
     /// `write_result`. Codex: consumed (never written) while an approval
@@ -651,6 +654,24 @@ impl BrokerMsg {
             input_epoch,
             not_after,
             release_approvals,
+            interrupt: false,
+        }
+    }
+
+    /// The app's Stop, by `write_until`'s rules.
+    pub fn interrupt(
+        seq: u64,
+        input_epoch: u64,
+        not_after: Option<u64>,
+        release_approvals: bool,
+    ) -> Self {
+        BrokerMsg::Write {
+            seq,
+            bytes: STANDARD.encode(b"\x1b"),
+            input_epoch,
+            not_after,
+            release_approvals,
+            interrupt: true,
         }
     }
 }
@@ -708,6 +729,9 @@ pub enum WorkerMsg {
         /// worker of an older build doesn't, and gets none.
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         commands: bool,
+        /// It follows a `!` command (`worker_shell`), as `commands`.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        shell: bool,
     },
     /// Raw PTY output (base64) starting at stream position `offset`.
     Output {
@@ -1337,6 +1361,7 @@ mod tests {
                 sign_in: true,
                 credentials: true,
                 commands: false,
+                shell: false,
             },
             WorkerMsg::SignIn { needed: false },
             WorkerMsg::CredentialRefresh { seq: 7 },

@@ -2773,6 +2773,8 @@ mod local_tests {
         include!("load_bridge_tests.rs");
         // The owner's commands (`command_pass.rs`), with them.
         include!("command_pass_tests.rs");
+        // The `!` commands of the chat, with those.
+        include!("chat_command_tests.rs");
     }
     /// Unlock custody's plumbing (#234, the custody plan's row 7), beside
     /// the rig.

@@ -164,7 +164,8 @@ const MENU_KEYS: [&str; 5] = [
 ];
 
 /// The lines of Codex's input box, while it is on the screen: from the last
-/// `›` line (a `!` for a shell command) to the empty line above its footer.
+/// `›` line (a `!` for a shell command) to the empty line above its footer, or
+/// to the rule Codex draws there when it doesn't know the terminal's colors.
 /// With no menu's footer after it (a menu's choice has a `›` too), nor anything
 /// of the conversation or a view's title (then it is a prompt sent before).
 pub fn box_lines(text: &str) -> Option<Range<usize>> {
@@ -179,6 +180,11 @@ pub fn box_lines(text: &str) -> Option<Range<usize>> {
     };
     if lines[first + 1..].iter().any(|l| not_below_it(l)) {
         return None;
+    }
+    // A draft's lines are indented, so none of them is the rule.
+    let rule = |l: &&str| l.starts_with('─') && l.trim_end().chars().all(|c| c == '─');
+    if let Some(rule) = lines[first + 1..].iter().position(rule) {
+        return Some(first..first + 1 + rule);
     }
     let blank = |i: &usize| lines[*i].trim().is_empty();
     let last = (first..lines.len()).rev().find(|i| !blank(i))?;

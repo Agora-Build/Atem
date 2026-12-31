@@ -183,14 +183,16 @@ fn a_message_joins_a_host_work_turn_a_plain_prompt_waits() {
 fn a_command_waits_for_no_task_and_no_task_sends_one() {
     let mut rt = setup();
     host_work(&mut rt, HW);
-    let mut data = prompt_data(HW, 1);
-    data["payload"]["text"] = json!("/compact");
-    submit_host_work(&mut rt, HW, data, provenance(TASK, SENDER));
-    assert_eq!(
-        error_code(&got(&mut rt, HOST_WORK_PRINCIPAL)),
-        "invalid_request"
-    );
-    assert!(rt.host.receipt(&rid(1)).is_none());
+    for text in ["/compact", "!ls", " \u{feff}\u{2800}\n!ls"] {
+        let mut data = prompt_data(HW, 1);
+        data["payload"]["text"] = json!(text);
+        submit_host_work(&mut rt, HW, data, provenance(TASK, SENDER));
+        assert_eq!(
+            error_code(&got(&mut rt, HOST_WORK_PRINCIPAL)),
+            "invalid_request"
+        );
+        assert!(rt.host.receipt(&rid(1)).is_none());
+    }
     // The runtime says that the turn is a task's.
     rt.host.set_wait_reason(S1, Some(WaitReason::Task));
     acquire(&mut rt, "c1", C1, true);

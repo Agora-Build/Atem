@@ -58,6 +58,21 @@ fn assistant(id: &str, at: i64, parts: Vec<Part>) -> ChatMessage {
     message(id, Role::Assistant, at, parts)
 }
 
+/// A `!` command: as it was sent, and what it printed changes nothing.
+#[test]
+fn a_shell_command_previews_as_it_was_sent() {
+    let sent = "![ -f *a* ] && echo `b` _c_";
+    let mut command = user("u1", 5, sent);
+    command.command = true;
+    let before = controller(&[command.clone()]);
+    assert_eq!(before.as_ref().map(LastMessage::preview), Some(sent));
+    command.parts.push(Part::Output {
+        text: "printed".into(),
+        exit_code: Some(0),
+    });
+    assert_eq!(controller(&[command]), before);
+}
+
 fn same(text: &str) -> String {
     text.to_string()
 }

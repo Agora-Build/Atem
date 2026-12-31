@@ -1,6 +1,8 @@
 //! Commands of the agent's own (`/`) typed from the chat, as the worker
 //! follows them (designs/agent-chat-api.md §3.7): what became of one just
-//! typed, the menu one may open, and closing that menu.
+//! typed, the menu one may open, and closing that menu. A `!` command opens
+//! none; whether the agent took it is told here too, the rest by
+//! `worker_shell`.
 //!
 //! **A menu** is open while the agent's input box (`input_box` of
 //! `chat::claude` and `chat::codex`) isn't on the screen after a command was
@@ -19,7 +21,9 @@
 //! comes back.
 
 use super::worker_protocol::BrokerMsg;
+use super::worker_shell::{HANGS, InBox, bare};
 use crate::chat::adapter::{AgentEvent, LogItem};
+use atem_client::commands::is_chat_command;
 use std::collections::VecDeque;
 use std::time::{Duration, Instant};
 
@@ -54,6 +58,8 @@ pub struct Look {
     written: Option<Instant>,
     /// It ran (or the agent queued it), or the agent doesn't know it.
     ran: Option<bool>,
+    /// A `!` command.
+    shell: bool,
 }
 
 impl Look {
@@ -68,7 +74,10 @@ impl Look {
     }
 
     fn is(&self, text: &str) -> bool {
-        self.text.split_whitespace().eq(text.split_whitespace())
+        match self.shell {
+            true => bare(&self.text) == bare(text),
+            false => self.text.split_whitespace().eq(text.split_whitespace()),
+        }
     }
 }
 
@@ -105,6 +114,9 @@ pub struct Commands {
     queued: usize,
     rested_since: Option<Instant>,
     look: Option<Look>,
+    /// When the agent last said that it works, and when it drew last.
+    works: Option<Instant>,
+    drawn: Option<Instant>,
     closing: Option<Closing>,
     /// Messages that came while it wasn't known what a command does, each with
     /// the terminal inputs counted until then.
@@ -115,6 +127,7 @@ impl Commands {
     /// The screen changed: what the input box holds, if it is there.
     pub fn on_screen(&mut self, input: Option<&str>, now: Instant) {
         self.input = input.map(str::to_string);
+        self.drawn = Some(now);
         if input.is_some() {
             self.known = true;
             self.gone_since = None;
@@ -124,6 +137,11 @@ impl Commands {
         if let Some(closing) = &mut self.closing {
             closing.drawn = true;
         }
+    }
+
+    /// The screen just drawn says that the agent works.
+    pub fn works(&mut self, now: Instant) {
+        self.works = Some(now);
     }
 
     pub fn box_is_there(&self) -> bool {
@@ -175,7 +193,9 @@ impl Commands {
 
     /// The command `text` goes to the agent.
     pub fn typed(&mut self, seq: u64, request_id: String, text: String, at_ms: i64) {
-        let watched = std::mem::replace(&mut self.watching, true);
+        let shell = is_chat_command(&text);
+        let watched = self.watching;
+        self.watching |= !shell;
         self.rested_since = None;
         self.look = Some(Look {
             seq,
@@ -186,6 +206,7 @@ impl Commands {
             watched,
             written: None,
             ran: None,
+            shell,
         });
     }
 
@@ -201,12 +222,12 @@ impl Commands {
         true
     }
 
-    /// The write `seq` didn't reach the agent.
-    pub fn not_written(&mut self, seq: u64) {
+    /// The write `seq` didn't reach the agent: the command it was.
+    pub fn not_written(&mut self, seq: u64) -> Option<Look> {
         let not_written = |look: &mut Look| look.seq == seq && look.written.is_none();
-        if let Some(look) = self.look.take_if(not_written) {
-            self.watching = look.watched;
-        }
+        let look = self.look.take_if(not_written)?;
+        self.watching = look.watched;
+        Some(look)
     }
 
     /// What the agent reported: what waits in its queue, and whether it tells
@@ -224,6 +245,23 @@ impl Commands {
             }
         }
         let Some(look) = &mut self.look else { return };
+        if look.shell {
+            // Codex tells its begin, Claude Code its end. A message with its text is
+            // the agent's word that it took it for one.
+            let tells = |item: &LogItem| match item {
+                LogItem::TurnStarted { by_user, .. } => (!by_user).then_some(true),
+                LogItem::Shell { text, .. } => look.is(text).then_some(true),
+                LogItem::UserMessage {
+                    text,
+                    created_at_ms,
+                    ..
+                } => (look.is(text) && *created_at_ms >= look.at_ms).then_some(false),
+                _ => None,
+            };
+            let told = log.iter().find_map(tells);
+            look.ran = look.ran.or(told);
+            return;
+        }
         let turn = events.iter().any(
             |event| matches!(event, AgentEvent::PromptSubmitted { text, .. } if look.is(text)),
         ) || log
@@ -245,9 +283,10 @@ impl Commands {
         }
     }
 
-    /// The agent exited: a command typed is why.
+    /// The agent exited: a command typed is why. Of a `!` command only a record
+    /// tells.
     pub fn exited(&mut self) {
-        if let Some(look) = &mut self.look {
+        if let Some(look) = self.look.as_mut().filter(|look| !look.shell) {
             look.ran.get_or_insert(true);
         }
         self.input = None;
@@ -266,13 +305,28 @@ impl Commands {
 
     /// The command whose look is over, and whether the agent took it. One it
     /// didn't take is still in its input box when `left` says so; while it is
-    /// there, nothing is decided before the time is over.
-    pub fn looked(&mut self, now: Instant, held: bool) -> Option<Looked> {
+    /// there, nothing is decided before the time is over. `in_box`: what the box
+    /// holds, for a `!` command.
+    pub fn looked(&mut self, now: Instant, held: bool, in_box: Option<&InBox>) -> Option<Looked> {
         let look = self.look.as_ref()?;
         let written = look.written?;
         let left = look.left_in(self.input.as_deref());
-        let over = now.saturating_duration_since(written) >= LOOK;
+        let since = now.saturating_duration_since(written);
+        let over = since >= LOOK;
         let ran = match look.ran {
+            Some(ran) if look.shell => ran,
+            None if look.shell => {
+                let after = |at: Option<Instant>| at.is_some_and(|at| at > written);
+                match in_box? {
+                    // Another text was typed behind the command.
+                    InBox::Empty | InBox::Other if after(self.works) => true,
+                    InBox::Empty if over => true,
+                    // What stands there never ran, once the agent drew it.
+                    InBox::Empty => return None,
+                    _ if over && (after(self.drawn) || since >= HANGS) => false,
+                    _ => return None,
+                }
+            }
             _ if left && !over => return None,
             Some(ran) => ran,
             None if over => !left,

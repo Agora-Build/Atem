@@ -9,8 +9,9 @@
 //!   working: also a compaction's, which has no prompt);
 //! - `event_msg item_completed{turn_id, item}`: `UserMessage` →
 //!   `LogItem::UserMessage`, `AgentMessage` (either phase, empty text
-//!   skipped) → a text part, `CommandExecution` → a tool part; every other
-//!   item (`Reasoning`, `ContextCompaction`, …) is skipped;
+//!   skipped) → a text part, `CommandExecution` → a tool part, or, from the
+//!   source `user_shell`, a person's `!` command and what it printed; every
+//!   other item (`Reasoning`, `ContextCompaction`, …) is skipped;
 //! - `event_msg task_complete{turn_id}` → `TurnEnded` done, `turn_aborted`
 //!   → `TurnEnded` interrupted.
 //!
@@ -31,6 +32,7 @@ use serde_json::Value;
 
 use crate::chat::adapter::{LogItem, Outcome, Part};
 use crate::chat::claude::transcript::{parse_rfc3339_ms, summarize_tool};
+use crate::chat::shell;
 
 const SEEN_CAP: usize = 10_000;
 /// Bytes read per poll (the rest waits for the next).
@@ -260,6 +262,7 @@ impl RolloutReader {
                 self.active = Some(turn_id.to_string());
                 out.push(LogItem::TurnStarted {
                     turn_id: turn_id.to_string(),
+                    by_user,
                 });
             }
             "task_complete" | "turn_aborted" => {
@@ -345,6 +348,24 @@ impl RolloutReader {
                         error: false,
                     });
                 }
+            }
+            _ if item.get("source").and_then(Value::as_str) == Some("user_shell") => {
+                let started = payload.get("started_at_ms").and_then(Value::as_i64);
+                out.push(LogItem::Shell {
+                    id: id.to_string(),
+                    turn_id: turn_id.clone(),
+                    text: format!("!{}", command_text(item)),
+                    created_at_ms: started.unwrap_or(ts),
+                });
+                let printed = item.get("aggregated_output").and_then(Value::as_str);
+                let code = item.get("exit_code").and_then(Value::as_u64);
+                out.push(LogItem::ShellOutput {
+                    id: id.to_string(),
+                    turn_id,
+                    text: shell::output(printed.unwrap_or_default()),
+                    // A command that was stopped has -1.
+                    exit_code: code.and_then(|code| u8::try_from(code).ok()),
+                });
             }
             _ => {
                 let command = command_text(item);
@@ -443,7 +464,7 @@ mod tests {
         items
             .iter()
             .filter_map(|i| match i {
-                L::TurnStarted { turn_id } => Some((turn_id.clone(), "start")),
+                L::TurnStarted { turn_id, .. } => Some((turn_id.clone(), "start")),
                 L::TurnEnded {
                     turn_id,
                     outcome: Outcome::Done,
@@ -457,6 +478,101 @@ mod tests {
                 _ => None,
             })
             .collect()
+    }
+
+    /// What Codex 0.180 records for `!` commands (captured): one that went to
+    /// its end, and one that Escape stopped.
+    #[test]
+    fn a_shell_command_is_a_persons_message_with_its_output() {
+        let event = |payload: Value| serde_json::json!({"type": "event_msg", "payload": payload});
+        let item = |turn: &str, id: &str, command: &str, status: &str, out: &str, code: i64| {
+            event(serde_json::json!({
+                "type": "item_completed", "turn_id": turn,
+                "item": {
+                    "type": "CommandExecution", "id": id,
+                    "command": ["/usr/bin/zsh", "-lc", command],
+                    "parsed_cmd": [{"type": "unknown", "cmd": command}],
+                    "source": "user_shell", "status": status,
+                    "aggregated_output": out, "exit_code": code,
+                },
+                "started_at_ms": 1_798_697_257_635_i64, "completed_at_ms": 1_798_697_261_785_i64,
+            }))
+        };
+        let started = |turn: &str| {
+            let by = serde_json::json!({"turn_id": turn, "turn_trigger": null});
+            event(
+                serde_json::json!({"type": "task_started", "turn_id": turn, "turn_attribution": by}),
+            )
+        };
+        let told = |text: &str| {
+            let content = serde_json::json!([{"type": "input_text", "text": text}]);
+            let message =
+                serde_json::json!({"type": "message", "role": "user", "content": content});
+            serde_json::json!({"type": "response_item", "payload": message})
+        };
+        let records = [
+            started("t1"),
+            item(
+                "t1",
+                "i1",
+                "echo started; echo end",
+                "completed",
+                "started\nend\n",
+                0,
+            ),
+            told(
+                "<user_shell_command>\n<command>\necho started; echo end\n</command>\n<result>\nExit code: 0\nDuration: 4.1498 seconds\nOutput:\nstarted\nend\n\n</result>\n</user_shell_command>",
+            ),
+            event(
+                serde_json::json!({"type": "task_complete", "turn_id": "t1", "last_agent_message": null}),
+            ),
+            started("t2"),
+            told(
+                "<user_shell_command>\n<command>\nsleep 23.72\n</command>\n<result>\nExit code: -1\nDuration: 0.0000 seconds\nOutput:\ncommand aborted by user\n</result>\n</user_shell_command>",
+            ),
+            item(
+                "t2",
+                "i2",
+                "sleep 23.72",
+                "failed",
+                "command aborted by user",
+                -1,
+            ),
+            event(
+                serde_json::json!({"type": "turn_aborted", "turn_id": "t2", "reason": "interrupted"}),
+            ),
+        ];
+        let lines: String = records.iter().map(|r| format!("{r}\n")).collect();
+        let (_d, mut r) = reader_with(&lines);
+        let items = r.poll();
+        let shell = |id: &str, turn: &str, text: &str| L::Shell {
+            id: id.into(),
+            turn_id: turn.into(),
+            text: text.into(),
+            created_at_ms: 1_798_697_257_635,
+        };
+        let printed = |id: &str, turn: &str, text: &str, exit_code: Option<u8>| L::ShellOutput {
+            id: id.into(),
+            turn_id: turn.into(),
+            text: text.into(),
+            exit_code,
+        };
+        assert_eq!(
+            items[1..3],
+            [
+                shell("i1", "t1", "!echo started; echo end"),
+                printed("i1", "t1", "started\nend\n", Some(0)),
+            ]
+        );
+        assert_eq!(
+            items[5..7],
+            [
+                shell("i2", "t2", "!sleep 23.72"),
+                printed("i2", "t2", "command aborted by user", None),
+            ]
+        );
+        assert_eq!(items.len(), 8, "{items:?}");
+        assert_eq!(turns(&items)[3], ("t2".into(), "interrupted"));
     }
 
     #[test]
@@ -572,7 +688,7 @@ mod tests {
         // the summary (a response_item assistant message) is never chat
         let after: Vec<&LogItem> = items
             .iter()
-            .skip_while(|i| !matches!(i, L::TurnStarted { turn_id } if turn_id == "<turn-8>"))
+            .skip_while(|i| !matches!(i, L::TurnStarted { turn_id, .. } if turn_id == "<turn-8>"))
             .collect();
         assert_eq!(after.len(), 2, "{after:?}");
         assert!(!format!("{items:?}").contains("Current Prog"));

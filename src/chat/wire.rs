@@ -64,6 +64,12 @@ enum PartBody<'a> {
         name: &'a str,
         summary: &'a str,
     },
+    Output {
+        id: &'a str,
+        text: &'a str,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        exit_code: Option<u8>,
+    },
     Approval {
         id: &'a str,
         approval_id: &'a str,
@@ -100,7 +106,7 @@ struct MessageBody<'a> {
     request_id: Option<&'a str>,
     created_at: i64,
     parts: Vec<PartBody<'a>>,
-    /// A command of the agent's own sent from the chat (§3.7).
+    /// A command of the agent's own, or a `!` command (§3.7, §3.8).
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     command: bool,
     /// A task prompt's user message (`chat.task_turns`,
@@ -197,6 +203,11 @@ fn part_body(p: &Part) -> PartBody<'_> {
     match p {
         Part::Text { id, markdown } => PartBody::Text { id, markdown },
         Part::Tool { id, name, summary } => PartBody::Tool { id, name, summary },
+        Part::Output { text, exit_code } => PartBody::Output {
+            id: p.id(),
+            text,
+            exit_code: *exit_code,
+        },
         Part::Approval(c) => PartBody::Approval {
             id: &c.id,
             approval_id: &c.approval_id,

@@ -26,6 +26,7 @@
 //! is reconciled with the session host's table (`reconcile_turn`) once the
 //! adopted chat arrives (`adopted_chat`), at most `RECONCILE_MS` after.
 
+use super::chat_command::Door;
 use super::fixtures::{HostEvent, HostUnderTest, HostWorkAttempt, Setup};
 use super::host::{
     AdoptedChat, Attach, ChatReply, DispatchReport, Effect, HostConfig, HostContext, HostInterrupt,
@@ -1277,6 +1278,14 @@ impl<J: Journal> FakeRuntime<J> {
     pub fn send_on(&mut self, attachment: &str, json: &Value) {
         let msg = wire::decode(&serde_json::to_vec(json).unwrap());
         let fx = self.host.receive_decoded(attachment, msg, self.now);
+        self.apply(fx);
+    }
+
+    /// Sends a `!` command through its door (`SessionHost::receive_command`).
+    pub fn send_command(&mut self, client: &str, json: &Value, door: Door) {
+        let att = self.attachment(client);
+        let msg = wire::decode(&serde_json::to_vec(json).unwrap()).unwrap();
+        let fx = self.host.receive_command(&att, msg, door, self.now);
         self.apply(fx);
     }
 

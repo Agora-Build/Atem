@@ -260,6 +260,8 @@ pub struct WorkerInfo {
     pub credentials: bool,
     /// It takes commands typed from the chat.
     pub commands: bool,
+    /// And `!` commands.
+    pub shell: bool,
 }
 
 /// The broker's connection to one worker. Messages to it go out in the order
@@ -346,6 +348,18 @@ impl WorkerHandle {
             not_after,
             release_approvals,
         ))
+    }
+
+    /// The app's Stop: an Escape, by `write_until`'s rules.
+    pub fn interrupt(
+        &self,
+        seq: u64,
+        input_epoch: u64,
+        not_after: Option<u64>,
+        release_approvals: bool,
+    ) -> Result<()> {
+        let stop = BrokerMsg::interrupt(seq, input_epoch, not_after, release_approvals);
+        self.send(&stop)
     }
 
     /// A bracketed paste plus Enter, under the same rule → `write_result`.
@@ -615,6 +629,7 @@ impl WorkerHandle {
                 sign_in,
                 credentials,
                 commands,
+                shell,
             } => WorkerInfo {
                 session_id,
                 process_gen,
@@ -633,6 +648,7 @@ impl WorkerHandle {
                 sign_in,
                 credentials,
                 commands,
+                shell,
             },
             WorkerMsg::Error { text } => bail!("the worker refused: {text}"),
             other => bail!("the worker sent {other:?} before hello"),

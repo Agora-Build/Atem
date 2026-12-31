@@ -36,7 +36,10 @@ use crate::channel::{
     Accepted, AwaitAccept, Channel, ChannelError, HostHead, Initiator, NATIVE_LIFETIME_MS,
     Principal, Signed,
 };
-use crate::commands::{Command, CommandKind, CommandRequest, CommandRun, command_request};
+use crate::commands::{
+    CHAT_NEEDS_ALL_FIVE, CHAT_NEEDS_CONFIRMATION, ChatSubmit, Command, CommandKind, CommandRequest,
+    CommandRun, Refusal, command_request, is_chat_command,
+};
 use crate::custody::unlock::UnlockRequest;
 use crate::domain::SigningInput;
 use crate::error::Error;
@@ -48,7 +51,7 @@ use crate::session::client::{
     ChatClient, LeaseClient, LeaseRequest, RegistryClient, RegistryOutcome, ReplyOutcome,
     RequestRefused,
 };
-use crate::session::commands::{CommandsRequest, commands_allowed};
+use crate::session::commands::{CommandsRequest, commands_allowed, read_chat_command};
 use crate::session::creds::{CredAnswer, CredsRequest};
 use crate::session::files::{ChatFile, PIECE_BYTES, check_file_ids};
 use crate::session::new_id;
@@ -785,7 +788,8 @@ impl Attached {
     /// [`crate::session::items::Request`] (`message_publish` among them,
     /// which has no method of its own), are checked first, as their own
     /// methods check them: against the features the host advertised, with
-    /// their request tracked until the host answers.
+    /// their request tracked until the host answers. So is a prompt that is a
+    /// `!` command, in session-v1 or chat-v1 ([`Self::submit_prompt`]).
     pub fn send(&mut self, message: &Value, now_ms: u64) -> Result<Vec<u8>, ConnectError> {
         let data = &message["data"];
         if message["type"] == "session" && data["op"] == "unlock_get" {
@@ -845,6 +849,24 @@ impl Attached {
             && !self.lists_session_model()
         {
             return Err(ConnectError::Request("host feature not available"));
+        }
+        // A prompt that is a `!` command, which chat-v1's submit has no place
+        // to sign.
+        if data["op"] == "submit" {
+            fn text(v: &Value) -> &str {
+                v.as_str().unwrap_or_default()
+            }
+            let target = &data["binding"]["target"];
+            let target = (text(&target["session_id"]), text(&target["process_gen"]));
+            if message["type"] == "session" && data["kind"] == "prompt" {
+                let deliver = data.get("deliver").is_some();
+                let request_id = text(&data["request_id"]);
+                self.check_chat_command(request_id, target, &data["payload"], deliver)?;
+            }
+            if message["type"] == "agentChat" {
+                let payload = json!({ "text": data["text"] });
+                self.check_chat_command("", target, &payload, false)?;
+            }
         }
         // A prompt's `deliver: "X"` only to a host listing `chat.X` (an
         // older host would read it as a plain prompt; a mode this core
@@ -1015,6 +1037,13 @@ impl Attached {
     /// agent can't take it. `files` are the ids of uploaded files
     /// ([`Self::send_file_open`]), usually none; beside them `text` may be
     /// empty.
+    ///
+    /// A text that is a `!` command ([`crate::commands::is_chat_command`]) is
+    /// refused here from one of the owner's devices, which confirms and signs it
+    /// ([`Self::chat_command_request`], [`Self::submit_chat_command`]), and from
+    /// a service or a browser grant without all of
+    /// [`crate::principal::COMMAND_OPS`]. [`Self::submit`] and [`Self::send`]
+    /// refuse it too, unless it carries the statement that says it.
     pub fn submit_prompt(
         &mut self,
         session_id: &str,
@@ -1034,10 +1063,59 @@ impl Attached {
             }
             payload[wire::FILES_FIELD] = json!(files);
         }
+        self.submit_payload(session_id, request_id, payload, deliver, now_ms)
+    }
+
+    /// A `!` command, which the agent runs: the signed statement of
+    /// [`Self::chat_command_request`], sent as the prompt it says. Its
+    /// `request_id` is the statement's `run_id`. Under the held lease, or with
+    /// `acquire`, as [`Self::submit_prompt`]. A refused one is used up: build a
+    /// new statement and ask the person again.
+    pub fn submit_chat_command(
+        &mut self,
+        signed: &SignedStatement,
+        now_ms: u64,
+    ) -> Result<(String, Vec<u8>), ConnectError> {
+        if !commands_allowed(&self.welcome.features) {
+            return Err(ConnectError::Request("host feature not available"));
+        }
+        let command = Command::parse(&signed.statement).map_err(ConnectError::Request)?;
+        let CommandKind::Chat(chat) = &command.kind else {
+            return Err(ConnectError::Request("the statement's kind isn't chat"));
+        };
+        let target = self
+            .target(&chat.session_id)
+            .ok_or(ConnectError::Request("unknown session"))?;
+        if target.process_gen != chat.process_gen {
+            return Err(ConnectError::Request(
+                "the session's process is another one",
+            ));
+        }
+        let payload = json!({
+            "text": chat.text,
+            wire::COMMAND_FIELD: {
+                "statement": STANDARD.encode(&signed.statement),
+                "signature": STANDARD.encode(&signed.signature),
+            },
+        });
+        self.submit_payload(&chat.session_id, &command.run_id, payload, None, now_ms)
+    }
+
+    /// A `prompt` submit: under the held lease, or with `acquire`.
+    fn submit_payload(
+        &mut self,
+        session_id: &str,
+        request_id: &str,
+        payload: Value,
+        deliver: Option<Deliver>,
+        now_ms: u64,
+    ) -> Result<(String, Vec<u8>), ConnectError> {
         let id = new_id();
         let held = self
             .binding(session_id, now_ms)
             .ok_or(ConnectError::Request("unknown session"))?;
+        let target = (&*held.target.session_id, &*held.target.process_gen);
+        self.check_chat_command(request_id, target, &payload, deliver.is_some())?;
         let acquire = held.lease_epoch.is_none();
         if acquire {
             self.note_lease(session_id, &id, LeaseRequest::Send, now_ms)?;
@@ -1054,6 +1132,55 @@ impl Attached {
         };
         let frame = self.seal_op(&id, op, now_ms)?;
         Ok((id, frame))
+    }
+
+    /// A prompt that is a `!` command, or that carries a `command`, before it
+    /// goes out: refused as the host would, so that none leaves a device
+    /// without the statement of this connection that says it, whichever call
+    /// the app uses. `target` is the session and its process. The signature
+    /// itself is the host's to check.
+    fn check_chat_command(
+        &self,
+        request_id: &str,
+        (session_id, process_gen): (&str, &str),
+        payload: &Value,
+        deliver: bool,
+    ) -> Result<(), ConnectError> {
+        let text = payload["text"].as_str().unwrap_or_default();
+        let carried = payload.get(wire::COMMAND_FIELD).is_some();
+        if !carried && !is_chat_command(text) {
+            return Ok(());
+        }
+        let unfit = ConnectError::Request(Refusal::SignatureDoesntFit.detail());
+        let w = &self.welcome;
+        if w.client_kind != ClientKind::Native {
+            return match &w.scope {
+                Some(scope) if scope.may_command() && carried => Err(unfit),
+                Some(scope) if scope.may_command() => Ok(()),
+                _ => Err(ConnectError::Request(CHAT_NEEDS_ALL_FIVE)),
+            };
+        }
+        let signed = read_chat_command(payload, deliver, true)
+            .and_then(|signed| signed.ok_or(CHAT_NEEDS_CONFIRMATION))
+            .map_err(ConnectError::Request)?;
+        if !commands_allowed(&w.features) {
+            return Err(ConnectError::Request("host feature not available"));
+        }
+        let command = Command::parse(&signed.statement).map_err(ConnectError::Request)?;
+        let submit = ChatSubmit {
+            request_id,
+            session_id,
+            process_gen,
+            text,
+        };
+        let here = w.principal.strip_prefix("member:") == Some(&*command.signer)
+            && command.account == w.account_id
+            && command.host_id == w.atem_device_id
+            && command.channel_id == w.channel_id;
+        match here && command.says(&submit) {
+            true => Ok(()),
+            false => Err(unfit),
+        }
     }
 
     /// `file_open`: starts `file`'s upload for a prompt of this session, or
@@ -1175,6 +1302,10 @@ impl Attached {
         let binding = self
             .binding(session_id, now_ms)
             .ok_or(ConnectError::Request("unknown session"))?;
+        if kind == ReceiptKind::Prompt {
+            let target = (&*binding.target.session_id, &*binding.target.process_gen);
+            self.check_chat_command(request_id, target, &payload, false)?;
+        }
         let op = Op::Submit {
             binding,
             request_id: request_id.into(),
@@ -1626,15 +1757,38 @@ impl Attached {
         text: &str,
         now_ms: u64,
     ) -> Result<CommandRequest, ConnectError> {
+        let run = self.command_run(session_id, text)?;
+        self.command_request(list, CommandKind::Run(run), now_ms)
+    }
+
+    /// The statement of a `!` command, which the agent of the session
+    /// `session_id` runs and reads: `text` is the whole prompt with its `!`, the
+    /// blanks around it left out. Show the person the text of
+    /// [`CommandRequest::statement`], then sign and send it
+    /// ([`Attached::submit_chat_command`]). Ask only while the agent is ready.
+    /// Refused as [`Attached::command_run_request`], and for a text that is no
+    /// `!` command of one line ([`crate::commands::check_chat_text`]).
+    pub fn chat_command_request(
+        &self,
+        list: &Membership,
+        session_id: &str,
+        text: &str,
+        now_ms: u64,
+    ) -> Result<CommandRequest, ConnectError> {
+        let run = self.command_run(session_id, text.trim_matches([' ', '\t', '\n']))?;
+        self.command_request(list, CommandKind::Chat(run), now_ms)
+    }
+
+    /// `text` in the session `session_id`, as the registry holds it.
+    fn command_run(&self, session_id: &str, text: &str) -> Result<CommandRun, ConnectError> {
         let target = self
             .target(session_id)
             .ok_or(ConnectError::Request("unknown session"))?;
-        let run = CommandRun {
+        Ok(CommandRun {
             session_id: target.session_id,
             process_gen: target.process_gen,
             text: text.to_owned(),
-        };
-        self.command_request(list, CommandKind::Run(run), now_ms)
+        })
     }
 
     fn command_request(

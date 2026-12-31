@@ -2,19 +2,22 @@
 //! `designs/protocol/fixtures/session/commands-v1.json` (written and checked
 //! by `scripts/gen-command-vectors.py`): each statement written, signed, read
 //! and verified byte for byte, each refusal of its reader, of the app's
-//! builder and of the host's verifier, each text's problem, a statement's age,
-//! and each message both ways, read or refused with its reason. What the
-//! vectors don't hold is tested by itself: every character there is that shows
-//! as nothing, rights a list takes away, what answers what, and what the
-//! host's builders refuse. The ops over a channel are in
+//! builder and of the host's verifier, a `!` command's statement against its
+//! submit, each text's problem, a statement's age, and each message both ways,
+//! read or refused with its reason. What the vectors don't hold is tested by
+//! itself: every character there is that shows as nothing, which text is a `!`
+//! command, rights a list takes away, what answers what, and what the host's
+//! builders refuse. (The submit of a `!` command: `tests/session_submit.rs`.)
+//! The ops over a channel are in
 //! `tests/client_e2e.rs` (`commands_ops`).
 mod support;
 
 use atem_client::account_key::SignedStatement;
 use atem_client::channel::Principal;
 use atem_client::commands::{
-    Command, CommandKind, CommandRun, MAX_AHEAD_MS, MAX_DELAY_MS, Refusal, TextProblem,
-    check_rights, check_text, command_request, verify_command,
+    ChatSubmit, Command, CommandKind, CommandRun, MAX_AHEAD_MS, MAX_DELAY_MS, Refusal, TextProblem,
+    check_rights, check_text, command_request, is_chat_command, verify_chat_command,
+    verify_command,
 };
 use atem_client::encoding::Hash32;
 use atem_client::membership::{Action, Entry, HostNow, Membership, Role, RolesChange, sign_entry};
@@ -81,11 +84,17 @@ fn command_of(fields: &Value) -> Command {
         run_id: text("run_id"),
         kind: match s(&fields["kind"]) {
             "on" => CommandKind::On,
-            _ => CommandKind::Run(CommandRun {
-                session_id: text("session_id"),
-                process_gen: text("process_gen"),
-                text: text("text"),
-            }),
+            kind => {
+                let run = CommandRun {
+                    session_id: text("session_id"),
+                    process_gen: text("process_gen"),
+                    text: text("text"),
+                };
+                match kind {
+                    "chat" => CommandKind::Chat(run),
+                    _ => CommandKind::Run(run),
+                }
+            }
         },
     }
 }
@@ -289,7 +298,7 @@ fn the_vectors_statements() {
         let judged = verify_command(&list, &native(&command.signer), HOST, CHANNEL, &vector);
         assert_eq!(judged, Ok(command), "{name}");
     }
-    assert_eq!(all(&v["statements"]).len(), 8);
+    assert_eq!(all(&v["statements"]).len(), 13);
 }
 
 #[test]
@@ -299,7 +308,7 @@ fn the_vectors_statements_the_reader_refuses() {
         let read = Command::parse(&unhex(&case["statement"]));
         assert_eq!(read, Err(s(&case["why"])), "{}", case["name"]);
     }
-    assert_eq!(all(&v["parse_refused"]).len(), 38);
+    assert_eq!(all(&v["parse_refused"]).len(), 57);
 }
 
 /// Refused before the person is asked.
@@ -315,7 +324,7 @@ fn the_vectors_requests_the_builder_refuses() {
             case["name"]
         );
     }
-    assert_eq!(all(&v["requests_refused"]).len(), 12);
+    assert_eq!(all(&v["requests_refused"]).len(), 18);
 }
 
 #[test]
@@ -337,7 +346,7 @@ fn the_vectors_statements_the_host_refuses() {
             case["name"]
         );
     }
-    assert_eq!(all(&v["verify_refused"]).len(), 23);
+    assert_eq!(all(&v["verify_refused"]).len(), 27);
 }
 
 /// Both count from the channel's welcome: a statement is taken for five
@@ -422,6 +431,54 @@ fn a_request_without_a_statement_needs_control_and_the_switch_manage() {
         check_rights(&list, &service, false),
         Err(Refusal::NeedsControl)
     );
+}
+
+// ------------------------------------------------------ `!` in the chat
+
+/// The first character of it that shows is `!`, whatever stands before it: what
+/// isn't a `!` command may go to the agent as an ordinary message.
+#[test]
+fn the_vectors_chat_texts() {
+    let v = vectors();
+    for case in all(&v["chat_texts"]) {
+        let is = is_chat_command(s(&case["text"]));
+        assert_eq!(json!(is), case["chat"], "{}", case["name"]);
+    }
+    assert_eq!(all(&v["chat_texts"]).len(), 31);
+    let blank = atem_client::identity::is_blank_like;
+    for c in ('\0'..=char::MAX).filter(|c| *c != '!') {
+        assert_eq!(is_chat_command(&format!("{c}!ls")), blank(c), "{c:?}");
+    }
+}
+
+/// The statement of a `!` command counts for the submit it says and for no
+/// other, and one kind never for another.
+#[test]
+fn the_vectors_chat_submits() {
+    let v = vectors();
+    for case in all(&v["chat_submits"]) {
+        let device_id = s(&case["principal"]["device_id"]).to_owned();
+        let principal = match s(&case["principal"]["kind"]) {
+            "native" => Principal::Native { device_id },
+            _ => Principal::Service { device_id },
+        };
+        let submit = ChatSubmit {
+            request_id: s(&case["submit"]["request_id"]),
+            session_id: s(&case["submit"]["session_id"]),
+            process_gen: s(&case["submit"]["process_gen"]),
+            text: s(&case["submit"]["text"]),
+        };
+        let (host_id, channel_id) = (s(&case["host_id"]), s(&case["channel_id"]));
+        let signed = signed_in(case);
+        let list = list_of(case);
+        let judged = verify_chat_command(&list, &principal, host_id, channel_id, &signed, &submit);
+        let want = case["code"].as_str().map(|_| expected(case));
+        assert_eq!(judged.clone().err().map(words), want, "{}", case["name"]);
+        if let Ok(command) = judged {
+            assert_eq!(Command::parse(&signed.statement), Ok(command));
+        }
+    }
+    assert_eq!(all(&v["chat_submits"]).len(), 15);
 }
 
 #[test]
@@ -588,7 +645,7 @@ fn the_vectors_messages() {
         assert_eq!(read, Err(s(&case["why"])), "{}", case["name"]);
     }
     let counts = ["requests", "requests_malformed", "read", "refused"].map(|k| all(&v[k]).len());
-    assert_eq!(counts, [8, 20, 17, 39]);
+    assert_eq!(counts, [8, 22, 17, 39]);
     // A number above 2^53-1 is no strict JSON.
     for case in all(&v["not_strict"]) {
         let plain = s(&case["message_json"]).as_bytes();

@@ -10,7 +10,8 @@
 //! or final, never count, so a working agent's tool steps move nothing a
 //! chat list shows (its `activity` says it is working); a message that
 //! gains a text part later counts from then on. A message's preview is its
-//! text, with Markdown's markers removed (link and code text kept); a user
+//! text, with Markdown's markers removed (link and code text kept) unless it is
+//! a command, whose output never counts; a user
 //! message's own lines of Atem's (the framing lines, which hold the
 //! session's tags) are left out first, so a remote prompt previews its
 //! sender's text; one of files alone previews their names. One whose text leaves nothing (empty, or Atem's
@@ -102,7 +103,11 @@ impl<'a> History<'a> {
             return None;
         }
         let redacted = self.redacted[i].get_or_init(|| redact_message(m, self.atem_line));
-        let preview = finish(redacted, viewer).or_else(|| file_names(m, viewer))?;
+        let preview = match m.command {
+            // As it was sent: it is no Markdown.
+            true => cut(&one_line(&(viewer.mask)(redacted))),
+            false => finish(redacted, viewer).or_else(|| file_names(m, viewer)),
+        }?;
         let role = match m.role {
             Role::User => MessageRole::User,
             Role::Assistant => MessageRole::Assistant,
@@ -129,7 +134,7 @@ fn has_text(m: &ChatMessage) -> bool {
         match part {
             Part::Text { id, .. } if id != TRUNCATED_ID => text = true,
             Part::Approval(_) => return false,
-            Part::Text { .. } | Part::Tool { .. } => {}
+            Part::Text { .. } | Part::Tool { .. } | Part::Output { .. } => {}
         }
     }
     text
