@@ -2631,7 +2631,12 @@ impl Worker {
     /// Goes on typing the answer to Codex's question, and says what became of
     /// the questions (`worker_codex_asks`).
     fn follow_asks(&mut self) {
-        let free = self.asks.typing() && self.input_is_free();
+        let typing = self.asks.typing();
+        if typing {
+            // Codex's hook tells of a question before it stands on the screen.
+            self.poll_chat();
+        }
+        let free = typing && self.input_is_free();
         let (keys, events) = self.asks.step(free, Instant::now(), now_ms());
         if let Some(keys) = keys {
             self.press(&keys);

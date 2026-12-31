@@ -1337,6 +1337,39 @@ fn codexs_question_outlives_a_restart_of_the_runtime() {
     );
 }
 
+/// An answer that is a message, and at that moment Codex asks something that stops
+/// it: its hook tells before its view stands there, and the message keeps out.
+#[test]
+fn an_answer_that_is_a_message_never_goes_into_another_question() {
+    let (rig, sid, fake, _terminal) = codex_rig(110);
+    let mut router = Router::new(&rig.astation);
+    let mut p = on(&mut router, &rig.log, "phone", &phone(), &sid);
+    let option = |at: u32| json!({"decision": "answer", "answers": [{"options": [at]}]});
+    codex_asks_beside(&fake, 1);
+    let drink = approval_id(&p.asked(&mut router));
+    p.asked(&mut router);
+    std::fs::write(fake.join("hold"), "").unwrap();
+    codex_asks(&fake, 2);
+    agent_event(&fake, "asks 2");
+    let given = p.answer(&mut router, &sid, &drink, option(1));
+    std::thread::sleep(Duration::from_millis(300));
+    std::fs::remove_file(fake.join("hold")).unwrap();
+    let stops = p.asked(&mut router);
+    assert_eq!(stops["tool"], "request_user_input", "{}", events_of(&fake));
+    p.receipt(&mut router, &given, "rejected");
+    let drink = approval_id(&p.asked(&mut router));
+    assert_eq!(keys_of(&fake, 2), Vec::<String>::new());
+    let answers = json!({"decision": "answer", "answers": [{"options": [0]}, {"options": [1]}]});
+    let given = p.answer(&mut router, &sid, &approval_id(&stops), answers);
+    p.receipt(&mut router, &given, "completed");
+    // The box is back.
+    std::thread::sleep(Duration::from_millis(500));
+    let given = p.answer(&mut router, &sid, &drink, option(1));
+    p.receipt(&mut router, &given, "completed");
+    let coffee = ("call-1 0".to_string(), "Coffee".to_string());
+    assert_eq!(replies_of(&fake, 1), [coffee]);
+}
+
 /// "Implement this plan?": its card comes after the turn's end, the status is
 /// `waiting` and a message waits. A yes is Codex's first entry. A no with words
 /// sends them ahead of what waits.

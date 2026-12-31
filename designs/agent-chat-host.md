@@ -1266,7 +1266,9 @@ so the session's worker types the answer.
 - **What is asked and answered** comes from the hooks: `PreToolUse` has the call and
   its questions, `PostToolUse` what Codex got. The card opens with the question on
   the screen and ends with what Codex got, whoever answered; or with the turn, the
-  process, or the input box back on the screen for 2 s.
+  process, or the input box back on the screen for 2 s. The hooks are read again
+  before each key, so the answer to a question Codex doesn't wait for never goes
+  into one that has just come.
 - **The screen** (`chat::codex::questions::look`) shows which question of the call
   stands there, which option is marked and what the notes hold. It is compared
   without spaces and line breaks, so it reads the same in a narrow terminal. A view

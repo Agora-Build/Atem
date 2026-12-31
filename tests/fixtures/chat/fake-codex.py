@@ -36,6 +36,8 @@
 #                  has its answer (PostToolUse, "told <n> <answers>") or an Esc
 #                  interrupts the turn. `refused`: no view and no PostToolUse
 #                  ("refused <n>")
+#   hold           while it exists Codex hangs: it takes no key and draws
+#                  nothing, and goes on with what was typed once it is gone
 #   mark           while a view stands: the number of the option to mark, as if
 #                  chosen by a key Atem didn't see
 #   resolve        the view is given up without an answer, as Codex does after
@@ -532,7 +534,8 @@ while True:
         if not data:
             break
         buf += data
-    while buf:
+    held = os.path.exists(os.path.join(ctl, "hold"))
+    while buf and not held:
         if view:
             rest = view.take(buf)
             if rest is None:
@@ -591,7 +594,8 @@ while True:
                 composer += buf[:1]
             buf = buf[1:]
         draw()
-    draw()
+    if not held:
+        draw()
     if os.path.exists(os.path.join(ctl, "exit")):
         break
     question = os.path.exists(os.path.join(ctl, "question"))
