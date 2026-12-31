@@ -770,6 +770,64 @@ fn an_answer_must_name_this_sessions_pending_approval_and_an_offered_rule() {
     }
 }
 
+/// An answer to a question Codex doesn't wait for goes in as a message: what one
+/// would wait for refuses it, and the card stays. Not a task (it asked), and not
+/// a no alone, which types nothing.
+#[test]
+fn an_answer_that_is_a_message_is_refused_while_one_would_wait() {
+    let mut rt = setup();
+    let e = list_and_hold(&mut rt, "c1");
+    let ask = |rt: &mut FakeRuntime, tool: &str| {
+        let info = ApprovalInfo {
+            tool: tool.into(),
+            questions: Some(vec![question("Tea?")]),
+            ..info(Vec::new())
+        };
+        let now = rt.now();
+        let (id, fx) = rt.host.open_approval(S1, P1, info, now);
+        rt.apply(fx);
+        got(rt, "c1");
+        id.unwrap()
+    };
+    let chosen =
+        |id: &str| json!({"approval_id": id, "decision": "answer", "answers": [{"options": [0]}]});
+    let later = ask(&mut rt, "request_user_input_async");
+    for (reason, detail) in [
+        (WaitReason::Typing, DETAIL_UNSENT_INPUT),
+        (WaitReason::Approval, DETAIL_APPROVAL_WAITING),
+        (WaitReason::Question, DETAIL_QUESTION_ON_SCREEN),
+        (WaitReason::ReadyQuestion, DETAIL_QUESTION_ON_SCREEN),
+        (WaitReason::Menu, DETAIL_MENU_OPEN),
+    ] {
+        rt.host.set_wait_reason(S1, Some(reason));
+        let m = answer(&rt, "c1", e, 10, chosen(&later));
+        rt.send("c1", &m);
+        let refused = got(&mut rt, "c1").remove(0);
+        assert_eq!(
+            (&refused["code"], &refused["detail"]),
+            (&json!("busy"), &json!(detail))
+        );
+        assert!(rt.host.receipt(&rid(10)).is_none());
+    }
+    let accepted = |rt: &mut FakeRuntime, n: u64, payload: Value| {
+        let m = answer(rt, "c1", e, n, payload);
+        rt.send("c1", &m);
+        got(rt, "c1");
+        assert!(rt.host.receipt(&rid(n)).is_some(), "{n}");
+    };
+    // Still at the menu.
+    accepted(
+        &mut rt,
+        11,
+        json!({"approval_id": later, "decision": "deny"}),
+    );
+    let stops = ask(&mut rt, "request_user_input");
+    accepted(&mut rt, 12, chosen(&stops));
+    let later = ask(&mut rt, "request_user_input_async");
+    rt.host.set_wait_reason(S1, Some(WaitReason::Task));
+    accepted(&mut rt, 13, chosen(&later));
+}
+
 // ── host: closing ──
 
 #[test]

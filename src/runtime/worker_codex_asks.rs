@@ -21,6 +21,7 @@
 use std::time::{Duration, Instant};
 
 use super::worker_approvals::{BOX_BACK, Event};
+use super::worker_codex_async::AsyncAsks;
 use super::worker_protocol::ApplyOutcome;
 use crate::chat::approvals::{ASK, PLAN, asked, shown_answers, summary};
 use crate::chat::codex::plan::{self, Menu, menu};
@@ -31,7 +32,7 @@ use crate::session_protocol::wire::{ApprovalCloseReason, ApprovalDecision};
 use atem_client::session::questions::QuestionAnswer;
 
 /// How long the screen may take to show what a key did. No key is sent twice.
-const SHOWN: Duration = Duration::from_secs(2);
+pub(super) const SHOWN: Duration = Duration::from_secs(2);
 /// How long Codex may take to say what it got, after the last key.
 const TOLD: Duration = Duration::from_secs(10);
 /// Keys of the person's this recent may not be on the screen yet.
@@ -131,11 +132,15 @@ struct Typing {
 pub struct Asks {
     questions: Vec<Question>,
     typing: Option<Typing>,
-    /// When a key of the person's went to the terminal.
+    /// When a key of the person's went to the terminal that types something, and
+    /// when any did.
     persons_key: Option<Instant>,
+    any_key: Option<Instant>,
+    /// Those Codex doesn't wait for.
+    later: AsyncAsks,
 }
 
-fn new_id() -> String {
+pub(super) fn new_id() -> String {
     uuid::Uuid::new_v4().to_string()
 }
 
@@ -282,7 +287,7 @@ impl Question {
 }
 
 impl Asks {
-    pub fn sign(&mut self, sign: Sign, now: Instant) -> Vec<Event> {
+    pub fn sign(&mut self, sign: Sign, now: Instant, now_ms: i64) -> Vec<Event> {
         match sign {
             Sign::Asked { .. } | Sign::Plan { .. } => {
                 if let Some(new) = Question::new(sign, now)
@@ -293,7 +298,12 @@ impl Asks {
                 Vec::new()
             }
             Sign::Got { call, response } => self.got(&call, &response),
-            Sign::Prompt { text } => self.prompted(&text),
+            Sign::Prompt { text } => {
+                let mut events = self.prompted(&text);
+                events.extend(self.later.prompted(&text));
+                events
+            }
+            Sign::Later { questions, at_ms } => self.later.asked(questions, at_ms, now_ms),
             Sign::TurnOver { turn, interrupted } => {
                 // A plan's menu comes only now.
                 for q in self.questions.iter_mut().filter(|q| q.is_plan()) {
@@ -346,11 +356,13 @@ impl Asks {
 
     /// The agent ended, or its conversation.
     pub fn ended(&mut self) -> Vec<Event> {
-        self.over(|_| true, ApprovalCloseReason::ProcessEnded)
+        let mut events = self.over(|_| true, ApprovalCloseReason::ProcessEnded);
+        events.extend(self.later.ended());
+        events
     }
 
     /// The person at the terminal says it was answered there. A question that
-    /// is on the screen wasn't.
+    /// is on the screen wasn't, and one Codex doesn't wait for isn't meant.
     pub fn answered_here(&mut self) -> Vec<Event> {
         self.over(|q| q.view.is_none(), ApprovalCloseReason::AnsweredTerminal)
     }
@@ -442,8 +454,12 @@ impl Asks {
     }
 
     /// A key of the person's goes to the terminal. While an answer is typed, the
-    /// person goes on instead.
-    pub fn person_types(&mut self, now: Instant, now_ms: i64) -> Vec<Event> {
+    /// person goes on instead, if the key `types` something.
+    pub fn person_types(&mut self, types: bool, now: Instant, now_ms: i64) -> Vec<Event> {
+        self.any_key = Some(now);
+        if !types {
+            return Vec::new();
+        }
         self.persons_key = Some(now);
         match &self.typing {
             Some(typing) if typing.next != Next::Told => {
@@ -467,6 +483,12 @@ impl Asks {
         now: Instant,
         now_ms: i64,
     ) -> Option<Vec<Event>> {
+        let later = self
+            .later
+            .decide(request_id, decision, message, answers, now);
+        if later.is_some() {
+            return later;
+        }
         let q = (self.questions.iter_mut()).find(|q| q.request_id == request_id)?;
         if q.state != State::Open {
             return Some(vec![q.applied(ApplyOutcome::NotDelivered)]);
@@ -538,6 +560,9 @@ impl Asks {
 
     /// The host has no card for it (any more).
     pub fn release(&mut self, request_id: &str) -> Vec<Event> {
+        if let Some(released) = self.later.release(request_id) {
+            return vec![released];
+        }
         let q = self.questions.iter_mut();
         let q = q.filter(|q| q.state == State::Open && q.request_id == request_id);
         q.map(|q| {
@@ -550,12 +575,13 @@ impl Asks {
     /// The cards a new broker opens again.
     pub fn again(&self, now_ms: i64) -> Vec<Event> {
         let open = self.questions.iter().filter(|q| q.state == State::Open);
-        open.flat_map(|q| q.told(now_ms)).collect()
+        let stop = open.flat_map(|q| q.told(now_ms));
+        stop.chain(self.later.again(now_ms)).collect()
     }
 
     /// An answer is being typed: the worker looks more often.
     pub fn typing(&self) -> bool {
-        self.typing.is_some()
+        self.typing.is_some() || self.later.typing()
     }
 
     /// No message may go in: a question stands on the screen, or comes.
@@ -609,7 +635,16 @@ impl Asks {
         }
         let (keys, more) = self.next_key(free, now, now_ms);
         events.extend(more);
-        (keys, events)
+        // The person's last key may have opened a question in the terminal.
+        let rests = |at: Instant| now.duration_since(at) >= PERSONS_KEY;
+        let free = free
+            && keys.is_none()
+            && self.typing.is_none()
+            && !self.holds(now)
+            && self.any_key.is_none_or(rests);
+        let (message, more) = self.later.step(free, now, now_ms);
+        events.extend(more);
+        (keys.or(message), events)
     }
 
     fn next_key(&mut self, free: bool, now: Instant, now_ms: i64) -> (Option<Vec<u8>>, Vec<Event>) {
@@ -709,7 +744,7 @@ impl Asks {
 }
 
 /// `text` for a paste: nothing in it ends that.
-fn typeable(text: &str) -> String {
+pub(super) fn typeable(text: &str) -> String {
     let typed = |c: &char| !c.is_control() || matches!(c, '\n' | '\t');
     text.chars().filter(typed).collect()
 }

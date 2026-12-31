@@ -146,7 +146,7 @@ impl T {
     }
 
     fn sign(&mut self, sign: Sign) {
-        let events = self.asks.sign(sign, self.now);
+        let events = self.asks.sign(sign, self.now, 0);
         self.events.extend(events);
     }
 
@@ -396,7 +396,7 @@ fn a_key_of_the_persons_ends_the_typing() {
     let mut t = T::new();
     t.answers(&[option(1), option(1)]);
     assert!(t.step());
-    let events = t.asks.person_types(t.now, 4_000);
+    let events = t.asks.person_types(true, t.now, 4_000);
     t.events.extend(events);
     t.codex.press(b"2");
     t.draws();
@@ -409,7 +409,7 @@ fn a_key_of_the_persons_ends_the_typing() {
 
     // Just before the answer: the screen doesn't show it yet.
     let mut t = T::new();
-    t.asks.person_types(t.now, 4_000);
+    t.asks.person_types(true, t.now, 4_000);
     t.now += TICK;
     t.answers(&[option(1), option(1)]);
     t.runs(SOON);

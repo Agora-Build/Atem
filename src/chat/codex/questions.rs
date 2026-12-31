@@ -9,6 +9,7 @@
 use atem_client::session::questions::{Question, QuestionAnswer};
 use serde_json::Value;
 
+use super::async_questions::AsyncQuestion;
 use crate::chat::approvals::{ASK, asked};
 
 /// Codex's arguments that let it ask outside Plan mode too (0.180). It counts
@@ -55,8 +56,13 @@ pub enum Sign {
         text: String,
         at_ms: i64,
     },
-    /// A prompt or a message went in.
+    /// A prompt or a message went in, as Codex got it.
     Prompt { text: String },
+    /// Codex asks and works on (`super::async_questions`).
+    Later {
+        questions: Vec<AsyncQuestion>,
+        at_ms: i64,
+    },
     /// Codex is in another conversation.
     Another,
 }

@@ -43,6 +43,7 @@ use crate::chat::approvals::{CODEX_TIMEOUT, ENV, shell_quote};
 use crate::config::write_keeping;
 
 pub mod adapter;
+pub mod async_questions;
 pub mod plan;
 pub mod questions;
 pub mod rollout;
@@ -146,11 +147,11 @@ pub fn question_on_screen(text: &str) -> bool {
 }
 
 /// The screen shows a prompt Codex asks while it reads ready (its plan or
-/// rate-limit prompt): any chat prompt's or `model` switch's Enter would
-/// pick an answer (on the plan prompt, start coding), so every one is held,
-/// as during an approval dialog.
+/// rate-limit prompt, or a question it doesn't wait for, opened by the person):
+/// any chat prompt's or `model` switch's Enter would pick an answer (on the plan
+/// prompt, start coding), so every one is held, as during an approval dialog.
 pub fn ready_question_on_screen(text: &str) -> bool {
-    shows(&READY_QUESTION_ON_SCREEN, text)
+    shows(&READY_QUESTION_ON_SCREEN, text) || async_questions::open_on_screen(text)
 }
 
 /// The keys Codex names under a menu, each a part of its own of the footer

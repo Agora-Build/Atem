@@ -43,6 +43,15 @@
 #   plan-<n>       the running turn ends with this plan ("planned <n>"), and
 #                  Codex 0.180's "Implement this plan?" takes every key
 #                  ("menu <n> <key>")
+#   later-<n>.json {questions}: a `request_user_input_async` call (call-<n>) of
+#                  the running turn, as Codex 0.180 handles it: its hooks, then
+#                  its item, and the turn goes on ("later <n>"). The composer
+#                  says how many are open, until the turn ends; Shift+Left opens
+#                  the first one in its place (its look is from Codex's source),
+#                  where Enter sends the marked choice as a message in Codex's
+#                  own form, and Shift+Right goes back ("open <key>")
+#   reply          the one it names ("call-<n> <place>") is answered with its
+#                  first choice, as if there
 #   box            its composer is drawn as Codex 0.180.0 draws it, empty with
 #                  its hint; Up brings back what was sent or emptied with
 #                  Ctrl+C before. While the file says "stuck", Ctrl+C does
@@ -173,8 +182,18 @@ def allowed(n, request):
                 "status": "completed", "aggregated_output": "ok", "exit_code": 0})
 
 
+# The open questions Codex doesn't wait for: (id, title, choices).
+later = []
+
+
+def replied(text):
+    """What a message answers is open no more."""
+    later[:] = [q for q in later if json.dumps(q[0]) not in text]
+
+
 def submit(text):
     global started, turn, n_turns
+    replied(text)
     if not started:
         started = True
         fire("SessionStart", {"source": "startup"})
@@ -194,6 +213,7 @@ n_steered = 0
 def steer(text):
     """Input submitted while a turn runs joins it (Codex 0.173)."""
     global n_steered
+    replied(text)
     n_steered += 1
     fire("UserPromptSubmit", {"turn_id": turn, "prompt": text, "permission_mode": "default"})
     record("response_item", {"type": "message", "id": "msg-steer-%d" % n_steered, "role": "user",
@@ -205,6 +225,7 @@ def steer(text):
 
 def end(aborted):
     global turn
+    later.clear()
     if aborted:
         fire("Interrupt", {"turn_id": turn})
         record("event_msg", {"type": "turn_aborted", "turn_id": turn, "reason": "interrupted"})
@@ -404,6 +425,68 @@ class Menu:
         return rest
 
 
+class Later:
+    """An open question Codex doesn't wait for (codex-cli 0.180.0's source)."""
+
+    def __init__(self):
+        self.marked = 0
+
+    def lines(self):
+        _, title, choices = later[0]
+        out = ["\u2022 Queued follow-up inputs", ""] + ["  1 of %d" % len(later)] * (len(later) > 1)
+        out += ["  " + title, ""]
+        for i, choice in enumerate(choices + ["Other"]):
+            out.append("  %s %d. %s" % ("\u203a" if i == self.marked else " ", i + 1, choice))
+        return out + ["", "  enter submit   ctrl+] skip   shift+\u2192 main prompt"]
+
+    def take(self, buf):
+        global view
+        if buf.startswith(START):
+            e = buf.find(END)
+            if e < 0:
+                return None
+            events.write("open paste %s\n" % json.dumps(buf[len(START):e].decode("utf-8", "replace")))
+            return buf[e + len(END):]
+        for keys in (b"\x1b[1;2C", b"\x1b[B"):
+            if buf.startswith(keys):
+                break
+            if keys.startswith(buf):
+                return None
+        else:
+            keys = buf[:1]
+        events.write("open %r\n" % keys.decode("latin-1"))
+        if keys == b"\x1b[B":
+            self.marked += 1
+        elif keys == b"\x1b[1;2C":
+            view = None
+        elif keys == b"\r":
+            view = None
+            reply(later[0], self.marked)
+        return buf[len(keys):]
+
+
+def reply(question, at):
+    """An open question gets its choice `at`."""
+    which, title, choices = question
+    text = json.dumps([{"answer": choices[at], "question": title, "questionItemId": which}])
+    text = "<send_user_message_question_reply>\n%s\n</send_user_message_question_reply>" % text
+    steer(text) if turn else submit(text)
+
+
+def asked_later(n, questions):
+    call = {"turn_id": turn, "tool_name": "request_user_input_async", "tool_use_id": "call-%d" % n,
+            "tool_input": {"questions": questions}}
+    fire("PreToolUse", call)
+    fire("PostToolUse", dict(call, tool_response={"accepted": True}))
+    said = ["\n- ".join([q["title"]] + (q["options"] or [])) for q in questions]
+    item(turn, {"type": "AgentMessage", "id": "call-%d" % n, "phase": "final_answer", "delivery": "async",
+                "content": [{"type": "Text", "text": "\n\n".join(said)}], "questions": questions})
+    for at, q in enumerate(questions):
+        which = json.dumps(["request_user_input_async", "call-%d" % n, at], separators=(",", ":"))
+        later.append((which, q["title"], q["options"] or []))
+    events.write("later %d\n" % n)
+
+
 def planned(n, text):
     global turn, view
     item(turn, {"type": "Plan", "id": "plan-%d" % n, "text": text})
@@ -417,7 +500,8 @@ view = None
 
 
 def draw():
-    """The composer at the bottom, the cursor where the next letter goes."""
+    """The composer at the bottom, between the rules Codex draws in a terminal
+    whose colors it doesn't know, the cursor where the next letter goes."""
     global drawn
     if view:
         drawn = None
@@ -426,13 +510,16 @@ def draw():
             view.shown = shown
             os.write(1, ("\x1b[2J\x1b[H" + shown).encode("utf-8"))
         return
-    if asking or box_mode() is None or drawn == composer:
+    if asking or box_mode() is None or drawn == (composer, len(later)):
         return
-    drawn = composer
+    drawn = (composer, len(later))
+    over = ["\u2022 Queued follow-up inputs", "  ? %d questions" % len(later), "    shift+\u2190 to answer"]
+    rule = "\u2500" * 40
+    over = (over if later else []) + [rule]
     text = composer.decode("utf-8", "replace").replace("\n", "\r\n  ")
     hint = "\x1b[2mAsk Codex to do anything\x1b[22m"
-    os.write(1, ("\x1b[2J\x1b[H\u203a %s\r\n\r\n  GPT-6.2 Sol low\x1b[1;1H\u203a %s"
-                 % (text or hint, text)).encode("utf-8"))
+    os.write(1, ("\x1b[2J\x1b[H%s\u203a %s\r\n%s\r\n  GPT-6.2 Sol low\x1b[%d;1H\u203a %s"
+                 % ("".join(l + "\r\n" for l in over), text or hint, rule, len(over) + 1, text)).encode("utf-8"))
 
 
 asks = {}
@@ -459,6 +546,8 @@ while True:
                 break
             composer += buf[len(START):e]
             buf = buf[e + len(END):]
+        elif later and buf.startswith(b"\x1b[1;2D"):
+            buf, view = buf[6:], Later()
         elif box_mode() and buf.startswith(b"\x1b[A"):
             buf, up = buf[3:], min(up + 1, len(history))
             composer = history[-up] if up else composer
@@ -526,6 +615,9 @@ while True:
             else:
                 view = View(n, given["questions"])
                 events.write("asks %d\n" % n)
+        if turn and name.startswith("later-") and name not in requested:
+            requested.add(name)
+            asked_later(int(name[6:-5]), json.load(open(os.path.join(ctl, name)))["questions"])
         if turn and not view and name.startswith("plan-") and name not in requested:
             requested.add(name)
             planned(int(name[5:]), open(os.path.join(ctl, name)).read())
@@ -537,6 +629,10 @@ while True:
         os.remove(resolve)
         view.tell({})
         os.write(1, b"\x1b[2J\x1b[H\xe2\x80\xba \r\n")
+    if os.path.exists(os.path.join(ctl, "reply")):
+        named = open(os.path.join(ctl, "reply")).read().split()
+        os.remove(os.path.join(ctl, "reply"))
+        reply(next(q for q in later if [str(v) for v in json.loads(q[0])[1:]] == named), 0)
     complete = os.path.join(ctl, "complete")
     if turn and not view and os.path.exists(complete):
         os.remove(complete)

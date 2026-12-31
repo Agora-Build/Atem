@@ -212,7 +212,8 @@ pub const DETAIL_TURN_DONE: &str = "done";
 /// (no turn of its own is known).
 pub const DETAIL_DELIVERED_WHILE_BUSY: &str = "delivered while busy";
 /// The refusals (`busy`) of what is never kept ([`WaitReason::refusal`]): a
-/// command, a `model` switch, a prompt without `deliver`.
+/// command, a `model` switch, a prompt without `deliver`, an answer to a question
+/// Codex doesn't wait for.
 pub const DETAIL_TASK_RUNNING: &str = "a task is running; send when it ends";
 pub const DETAIL_APPROVAL_WAITING: &str = "an approval is waiting; answer it, then send";
 /// Somebody typed in the terminal and didn't send it.
@@ -1015,6 +1016,16 @@ impl WaitReason {
             WaitReason::Task if command => Some(DETAIL_TASK_RUNNING),
             WaitReason::Approval if command => Some(DETAIL_APPROVAL_WAITING),
             _ => None,
+        }
+    }
+
+    /// The same for an answer that goes in as a message. A task that runs is not
+    /// in its way: it asked.
+    fn refuses_an_answer(self) -> Option<&'static str> {
+        match self {
+            WaitReason::Typing => Some(DETAIL_UNSENT_INPUT),
+            WaitReason::Task => None,
+            other => other.refusal(true),
         }
     }
 }
@@ -4448,6 +4459,15 @@ impl<J: Journal> SessionHost<J> {
             }
             if approval.busy {
                 self.refused.detail = Some(DETAIL_ANSWERED_THERE);
+                return Err(ErrorCode::Busy);
+            }
+            // An answer to a question Codex doesn't wait for goes in as a
+            // message, but isn't kept as one: what is in its way now refuses it.
+            let message = approval.request.tool == crate::chat::codex::async_questions::TOOL
+                && (answer.answers.is_some() || answer.message.is_some());
+            let reason = self.sessions[&sid].reason.filter(|_| message);
+            if let Some(detail) = reason.and_then(WaitReason::refuses_an_answer) {
+                self.refused.detail = Some(detail);
                 return Err(ErrorCode::Busy);
             }
         }

@@ -74,6 +74,7 @@ use std::path::{Component, Path, PathBuf};
 
 use serde_json::Value;
 
+use super::async_questions;
 use super::questions::{self, Sign};
 use super::rollout::RolloutReader;
 use crate::chat::adapter::{
@@ -496,7 +497,7 @@ impl CodexAdapter {
                 if let Some(text) = hook.prompt {
                     self.turn_open = true;
                     out.push(AgentEvent::PromptSubmitted {
-                        text,
+                        text: async_questions::shown(text),
                         turn_id: hook.turn_id,
                         at_ms: Some(hook.at_ms),
                     });

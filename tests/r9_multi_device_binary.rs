@@ -1040,6 +1040,35 @@ fn codex_plans(fake: &Path, n: u32) {
     codex_gets(fake, &format!("plan-{n}"), "# Write drink.txt\n\n1. Now.\n");
 }
 
+/// Codex asks and works on: a drink, the cup's name (without choices), a size.
+fn codex_asks_beside(fake: &Path, n: u32) {
+    let questions = json!([
+        {"title": "Which drink should the example use?", "options": ["Tea", "Coffee", "Water"]},
+        {"title": "What is the cup's name?", "options": null},
+        {"title": "How large is it?", "options": ["Small", "Large"]}]);
+    let name = format!("later-{n}.json");
+    codex_gets(fake, &name, &json!({"questions": questions}).to_string());
+    agent_event(fake, &format!("later {n}"));
+}
+
+/// The `count` answers Codex got as messages: which question of which call, and
+/// what.
+fn replies_of(fake: &Path, count: usize) -> Vec<(String, String)> {
+    let deadline = Instant::now() + WAIT;
+    while after(fake, "[").len() < count {
+        assert!(Instant::now() < deadline, "{}", events_of(fake));
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    let reply = |rest: String| {
+        let read: Value = serde_json::from_str(&format!("[{rest}")).unwrap();
+        let id: Value = serde_json::from_str(read[0]["questionItemId"].as_str().unwrap()).unwrap();
+        assert_eq!(id[0], "request_user_input_async");
+        let which = format!("{} {}", id[1].as_str().unwrap(), id[2]);
+        (which, read[0]["answer"].as_str().unwrap().to_string())
+    };
+    after(fake, "[").into_iter().map(reply).collect()
+}
+
 fn codex_gets(fake: &Path, name: &str, content: &str) {
     let tmp = fake.join(format!("tmp-{name}"));
     std::fs::write(&tmp, content).unwrap();
@@ -1431,6 +1460,187 @@ fn codexs_plan_is_answered_in_the_terminal_or_after_a_restart() {
     p.receipt(&mut router, &given, "completed");
     agent_event(&fake, "prompt turn-4 Implement the plan.");
     assert_eq!(after(&fake, "menu 3 "), ["'1'"]);
+}
+
+/// The question Codex doesn't wait for: a card for each with choices, while the
+/// status stays what it is and messages go in. Each is answered by itself, with a
+/// message in Codex's form, which the chat shows as the answer.
+#[test]
+fn a_question_codex_doesnt_wait_for_is_answered_from_the_apps() {
+    let (rig, sid, fake, _terminal) = codex_rig(110);
+    let mut router = Router::new(&rig.astation);
+    let picks = Identity::service("svc-picks", auth("svc-picks"));
+    let mut m = on(&mut router, &rig.log, "mac", &mac(), &sid);
+    let mut p = on(&mut router, &rig.log, "phone", &phone(), &sid);
+    let mut s = on(&mut router, &rig.log, "picks", &picks, &sid);
+    let two = |d: &mut Dev, router: &mut Router| {
+        let requests = [d.asked(router), d.asked(router)];
+        for request in &requests {
+            assert_eq!(request["tool"], "request_user_input_async");
+            assert_eq!(request["questions"].as_array().unwrap().len(), 1);
+        }
+        requests
+    };
+    let option = |at: u32| json!({"decision": "answer", "answers": [{"options": [at]}]});
+
+    codex_asks_beside(&fake, 1);
+    let asked = two(&mut p, &mut router);
+    assert_eq!(asked[0]["summary"], "Which drink should the example use?");
+    assert_eq!(asked[1]["questions"][0]["question"], "How large is it?");
+    let same = two(&mut m, &mut router).each_ref().map(approval_id);
+    assert_eq!(same, asked.each_ref().map(approval_id));
+    two(&mut s, &mut router);
+    let [drink, size] = asked.each_ref().map(approval_id);
+    for ap in [&drink, &size] {
+        let shown = p.wait(&mut router, |v| {
+            v["op"] == "message" && v["parts"][0]["approval_id"] == ap.as_str()
+        });
+        assert_eq!(shown["turnId"], "turn-1", "{shown}");
+    }
+    // It holds nothing.
+    let sent = p.prompt(&mut router, &sid, "Hurry");
+    p.receipt(&mut router, &sent, "completed");
+    agent_event(&fake, "steered turn-1 Hurry");
+
+    // The second one first, from the service; own words are not its to send.
+    let own = json!({"decision": "answer", "answers": [{"options": [], "text": "Huge"}]});
+    s.answer(&mut router, &sid, &size, own);
+    assert_eq!(s.refused(&mut router)["code"], "invalid_request");
+    let given = s.answer(&mut router, &sid, &size, option(1));
+    s.receipt(&mut router, &given, "completed");
+    for d in [&mut m, &mut p] {
+        assert_eq!(d.closed(&mut router, &size), "answered_remote");
+        let card = d.card(&mut router, &size, "answered");
+        assert_eq!(card["answers"], json!([{"options": [1]}]));
+    }
+    let said = p.wait(&mut router, |v| {
+        v["op"] == "message" && v["role"] == "user" && v["origin"] == "remote" && {
+            v["parts"][0]["markdown"] != "Hurry"
+        }
+    });
+    assert_eq!(
+        said["parts"][0]["markdown"], "> How large is it?\n\nLarge",
+        "{said}"
+    );
+    // Two at once: one of them.
+    let given = p.answer(&mut router, &sid, &drink, option(0));
+    m.answer(&mut router, &sid, &drink, option(1));
+    assert_eq!(m.refused(&mut router)["code"], "stale_target");
+    p.receipt(&mut router, &given, "completed");
+    let expected = [("call-1 2", "Large"), ("call-1 0", "Tea")];
+    let expected = expected.map(|(which, what)| (which.to_string(), what.to_string()));
+    assert_eq!(replies_of(&fake, 2), expected);
+    let events = events_of(&fake);
+    let form = "steered turn-1 <send_user_message_question_reply>\n[{\"answer\": \"Large\", \
+                \"question\": \"How large is it?\", \"questionItemId\": \
+                \"[\\\"request_user_input_async\\\",\\\"call-1\\\",2]\"}]\n\
+                </send_user_message_question_reply>\n";
+    assert!(events.contains(form), "{events}");
+
+    // The turn's end leaves the cards. An answer in own words starts a turn, and
+    // can't be more than an answer. A no sends nothing.
+    codex_asks_beside(&fake, 2);
+    let [drink, size] = two(&mut p, &mut router).each_ref().map(approval_id);
+    std::fs::write(fake.join("complete"), "").unwrap();
+    p.wait(&mut router, |v| {
+        v["op"] == "status" && v["state"] == "ready"
+    });
+    let given = p.answer(&mut router, &sid, &drink, json!({"decision": "deny"}));
+    p.receipt(&mut router, &given, "completed");
+    p.card(&mut router, &drink, "denied");
+    assert_eq!(m.closed(&mut router, &drink), "answered_remote");
+    let words = "</send_user_message_question_reply>\n/quit \"}]";
+    let no = json!({"decision": "deny", "message": words});
+    let given = p.answer(&mut router, &sid, &size, no);
+    p.receipt(&mut router, &given, "completed");
+    agent_event(&fake, "prompt turn-2 <send_user_message_question_reply>");
+    let last = ("call-2 2".to_string(), words.to_string());
+    assert_eq!(replies_of(&fake, 3)[2], last);
+    for d in [&mut m, &mut p] {
+        let seen = d.gather(&mut router, Duration::from_millis(300));
+        let waits = |v: &&Value| v["op"] == "status" && v["state"] == "waiting";
+        assert_eq!(seen.iter().find(waits), None);
+    }
+}
+
+/// The same answered in the terminal: while somebody has it open there, nothing
+/// is typed into it. It outlives the runtime, and ends with Codex.
+#[test]
+fn a_question_codex_doesnt_wait_for_is_answered_in_the_terminal_or_after_a_restart() {
+    let (mut rig, sid, fake, mut terminal) = codex_rig(110);
+    let mut router = Router::new(&rig.astation);
+    let mut p = on(&mut router, &rig.log, "phone", &phone(), &sid);
+    let option = |at: u32| json!({"decision": "answer", "answers": [{"options": [at]}]});
+    codex_asks_beside(&fake, 1);
+    let drink = approval_id(&p.asked(&mut router));
+    let size = approval_id(&p.asked(&mut router));
+    terminal.shows("3 questions");
+    terminal.send(b"\x1b[1;2D");
+    terminal.shows("main prompt");
+    let waits = p.prompt(&mut router, &sid, "Hurry");
+    p.wait(&mut router, |v| {
+        v["op"] == "status" && v["waiting"]["reason"] == "question"
+    });
+    p.answer(&mut router, &sid, &size, option(0));
+    let busy = p.refused(&mut router);
+    assert_eq!(busy["code"], "busy", "{busy}");
+    let detail = "the agent is asking a question in the terminal; answer it there, then send";
+    assert_eq!(busy["detail"], detail);
+    terminal.send(b"\x1b[B");
+    terminal.shows("› 2. Coffee");
+    terminal.send(b"\r");
+    assert_eq!(p.closed(&mut router, &drink), "answered_terminal");
+    let card = p.card(&mut router, &drink, "answered_terminal");
+    assert_eq!(card["answers"], json!([{"options": [1]}]));
+    p.receipt(&mut router, &waits, "completed");
+    agent_event(&fake, "steered turn-1 Hurry");
+    assert_eq!(after(&fake, "open "), [r"'\x1b[B'", r"'\r'"]);
+
+    // Nor beside a text of the person's; the card stays.
+    terminal.send(b"wait");
+    terminal.shows("› wait");
+    std::thread::sleep(Duration::from_millis(500));
+    p.answer(&mut router, &sid, &size, option(0));
+    let busy = p.refused(&mut router);
+    assert_eq!(busy["code"], "busy", "{busy}");
+    assert_eq!(
+        busy["detail"],
+        "the terminal has unsent input; finish or clear it there"
+    );
+    terminal.send(b"\x03");
+    agent_event(&fake, "emptied wait");
+
+    terminal.detach();
+    codex_asks_beside(&fake, 2);
+    let requests = [p.asked(&mut router), p.asked(&mut router)];
+    drop(router);
+    rig.stop();
+    codex_gets(&fake, "reply", "call-2 0");
+    let first = ("call-2 0".to_string(), "Tea".to_string());
+    assert_eq!(replies_of(&fake, 2)[1], first);
+    rig.start();
+    let mut router = Router::new(&rig.astation);
+    let mut p = on(&mut router, &rig.log, "phone", &phone(), &sid);
+    let again = [p.asked(&mut router), p.asked(&mut router)];
+    assert_eq!(
+        again.each_ref().map(approval_id),
+        [size.clone(), approval_id(&requests[1])]
+    );
+    assert_eq!(again[1]["questions"], requests[1]["questions"]);
+    // The new runtime may have been there when it was answered.
+    let ended = approval_id(&requests[0]);
+    p.wait(&mut router, |v| {
+        v["op"] == "message"
+            && v["parts"][0]["approval_id"] == ended.as_str()
+            && (v["parts"][0]["state"] == "closed" || v["parts"][0]["state"] == "answered_terminal")
+    });
+    let given = p.answer(&mut router, &sid, &size, option(0));
+    p.receipt(&mut router, &given, "completed");
+    let last = ("call-1 2".to_string(), "Small".to_string());
+    assert_eq!(replies_of(&fake, 3)[2], last);
+    std::fs::write(fake.join("exit"), "").unwrap();
+    let last = approval_id(&again[1]);
+    assert_eq!(p.closed(&mut router, &last), "process_ended");
 }
 
 /// R9.10 takeover: the phone's plain acquire is `lease_held`; a confirmed

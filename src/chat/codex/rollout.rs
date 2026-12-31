@@ -9,9 +9,10 @@
 //!   working: also a compaction's, which has no prompt);
 //! - `event_msg item_completed{turn_id, item}`: `UserMessage` →
 //!   `LogItem::UserMessage`, `AgentMessage` (either phase, empty text
-//!   skipped) → a text part, `CommandExecution` → a tool part, `Plan` → a
-//!   `Sign::Plan` (`take_signs`); every other item (`Reasoning`,
-//!   `ContextCompaction`, …) is skipped;
+//!   skipped) → a text part, and a `Sign::Later` when it asks something with
+//!   choices (`take_signs`), `CommandExecution` → a tool part, `Plan` → a
+//!   `Sign::Plan`; every other item (`Reasoning`, `ContextCompaction`, …) is
+//!   skipped;
 //! - `event_msg task_complete{turn_id}` → `TurnEnded` done, `turn_aborted`
 //!   → `TurnEnded` interrupted.
 //!
@@ -32,6 +33,7 @@ use serde_json::Value;
 
 use crate::chat::adapter::{LogItem, Outcome, Part};
 use crate::chat::claude::transcript::{parse_rfc3339_ms, summarize_tool};
+use crate::chat::codex::async_questions::{self, AsyncQuestion};
 use crate::chat::codex::questions::Sign;
 
 const SEEN_CAP: usize = 10_000;
@@ -81,7 +83,7 @@ impl RolloutReader {
         }
     }
 
-    /// The plans and prompts read since the last call.
+    /// The questions, plans and prompts read since the last call.
     pub fn take_signs(&mut self) -> Vec<Sign> {
         std::mem::take(&mut self.signs)
     }
@@ -336,7 +338,7 @@ impl RolloutReader {
                 out.push(LogItem::UserMessage {
                     id: id.to_string(),
                     turn_id,
-                    text,
+                    text: async_questions::shown(text),
                     created_at_ms: ts,
                 });
             }
@@ -351,6 +353,11 @@ impl RolloutReader {
                 });
             }
             "AgentMessage" => {
+                let questions = AsyncQuestion::read(item);
+                if !questions.is_empty() {
+                    let at_ms = ts;
+                    self.signs.push(Sign::Later { questions, at_ms });
+                }
                 let texts: Vec<&str> = texts(item).into_iter().filter(|t| !t.is_empty()).collect();
                 let multi = texts.len() > 1;
                 for (i, text) in texts.into_iter().enumerate() {

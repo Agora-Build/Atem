@@ -649,9 +649,9 @@ lease (appendix §G).
   Bounds §1.
 - **Questions and plans.** What the agent asks the person comes as an approval
   too: Claude Code's `AskUserQuestion` and `ExitPlanMode`, Codex's
-  `request_user_input` and its "Implement this plan?" (`tool: "plan"`), more on
-  both below. The card has one of two more fields, never both and never `null`,
-  and `always_rules: []`:
+  `request_user_input` and `request_user_input_async` and its "Implement this
+  plan?" (`tool: "plan"`), more on these below. The card has one of two more
+  fields, never both and never `null`, and `always_rules: []`:
 
 | field | bounds |
 |---|---|
@@ -690,8 +690,8 @@ lease (appendix §G).
   sent in a mode that asks less (`auto`, `acceptEdits`, `bypassPermissions`), it
   sets none, and Claude goes back to that mode by itself. (Known limit: no hook
   tells the host of a switch to `default` after which no prompt was sent before
-  plan mode.) `deny` refuses either; a wish for the plan is its `message`. The app and the host
-  check an answer against its card with one function of the shared core.
+  plan mode.) `deny` refuses either; a wish for the plan is its `message`. The app
+  and the host check an answer against its card with one function of the shared core.
 - **Codex's question** stops it, and Atem types the answer into Codex's own view
   in the terminal. So:
   - The card comes once the question is on the screen; `multi_select` is `false`.
@@ -707,6 +707,27 @@ lease (appendix §G).
     There an entry may be an option with words, or nothing.
   - Outside Plan mode Codex goes on without an answer after about 2 minutes. That
     is `timed_out`.
+- **A question Codex doesn't wait for** (`tool: "request_user_input_async"`) leaves
+  it at work, and the answer goes to it as a message. So:
+  - Each question with choices has a card of its own: several at once for one turn,
+    answered in any order. One without choices has none: it is a message of Codex's
+    in the chat, and any message answers it. A session has 8 of these cards at most;
+    a question beyond them is in the chat only.
+  - The status stays `working` or `ready`, and no message waits for the card. It
+    stays when the turn ends, and when the terminal shows the question no more.
+  - The answer goes into the running turn, or starts one. The chat shows it as the
+    user's message: `> ` with the question, an empty line, the answer. `completed`
+    says that it was written.
+  - It isn't kept as a message is. What a message would wait for refuses it `busy`,
+    with the `detail` a command gets then (§J), or `the terminal has unsent input;
+    finish or clear it there`; only a task doesn't, since the question may be its
+    own. The card stays. If something comes in its way after the admission, the
+    receipt is `rejected` with `somebody is answering in the terminal`, and the
+    question comes again as a new approval.
+  - `deny` closes the card and nothing goes to Codex. The `message` of a `deny` is
+    the answer, as own words.
+  - Without an app it closes `answered_terminal` with the `answers`, `timed_out`
+    after 24 h, or `process_ended`, also when Codex begins another conversation.
 - **Codex's plan** has its menu in the terminal after the turn, and Atem types the
   answer there, as for the question (`busy` too). So:
   - The card comes after the turn's `complete`. The status is `waiting` until it is
@@ -759,7 +780,8 @@ lease (appendix §G).
   the wait: 10 minutes, and the input box on the screen, or the prefix and `a`
   there (below). Until then it is answered from an app. A permission request of
   Codex's 300 s: it shows its dialog only afterwards. An answer in the last seconds
-  is `rejected`. Codex's question and plan wait as long as Codex does.
+  is `rejected`. Codex's question and plan wait as long as Codex does; the
+  card of a question it doesn't wait for stays for 24 h.
 - **Closing without the remote answer** (`approval_closed`, the card goes
   away, push resolved): `answered_terminal` (answered in the agent's own
   prompt first, below), `interrupted` (Esc or a plain no there, or the hook was
@@ -1855,7 +1877,7 @@ wait for the same thing.
 | `task` | runs a task, whoever sent it (its turn may run, also after a restart). A turn that only takes something in, such as another agent's message, a reply or a result, is no task: the message joins it as any working turn. Also, when no reason below applies, while a rollback task is next, which goes before the messages ("Order") |
 | `typing` | has text in its terminal's input that nobody has sent, which the message would join. A draft set aside in Claude Code (Ctrl+S) holds nothing up while the input is empty. Claude Code may put it back after the next message, so the one after that waits until the input is seen: with the draft, which is such text, or still empty |
 | `approval` | waits for an approval, a card or its own dialog |
-| `question` | asks something else on its screen, which an Enter would answer: Claude's `AskUserQuestion` or `ExitPlanMode` selector; Codex's `request_user_input` view, its "Implement this plan?" and "Approaching rate limits" prompts, its permissions and network-access requests and its prompt to send input to a terminal |
+| `question` | asks something else on its screen, which an Enter would answer: Claude's `AskUserQuestion` or `ExitPlanMode` selector; Codex's `request_user_input` view, its "Implement this plan?" and "Approaching rate limits" prompts, a question it doesn't wait for (§6a) while somebody has it open there, its permissions and network-access requests and its prompt to send input to a terminal |
 | `menu` | has a menu open in its terminal ([../agent-chat-api.md](../agent-chat-api.md) §3.7). An `interrupt` closes it, and the message then goes by itself |
 | `agent` | isn't ready for another reason, such as starting |
 
@@ -1946,20 +1968,18 @@ when its sender isn't back within 60 s, or after a crash (§H).
 **Files.** A kept message's files stay while it waits and for 7 days from when
 it was given (§6 "Files").
 
-**Every other prompt held**. Codex 0.173's "Implement this plan?" prompt ("Yes,
-implement this plan" / "No, stay in Plan mode") and its rate-limit prompt
-("Approaching rate limits": "Switch to another model now" / "Keep current
-model") show after a turn has ended, while Codex reads `ready`: any Enter picks
-the highlighted answer (on the plan prompt, Codex starts coding). While either
-is on the screen (matched on the whole screen, each pattern needing all of its
-strings; from the binary's UI strings, not a captured screen), every §6 prompt
-without `deliver`, every chat-v1 text `submit` and every `model` switch is
-refused `busy` at admission with `the agent is asking a question in the
-terminal; answer it there, then send`, nothing recorded, no lease moved, as an
-approval dialog holds them; one already on its way is held at the terminal's
-write boundary and comes back `rejected`. Host work waits meanwhile. A question of a
-running turn refuses only commands: such a prompt or `model` switch is taken as
-at any time while the agent works (§6).
+**Every other prompt held**. Codex asks some things while it reads `ready`:
+"Implement this plan?" and its rate-limit prompt ("Approaching rate limits")
+after a turn has ended, and a question it doesn't wait for (§6a) when somebody
+opens it in the terminal. Any Enter answers it (on the plan prompt, Codex starts
+coding). While one of them is on the screen, every §6 prompt without `deliver`,
+every chat-v1 text `submit` and every `model` switch is refused `busy` at
+admission with `the agent is asking a question in the terminal; answer it there,
+then send`, nothing recorded, no lease moved, as an approval dialog holds them;
+one already on its way is held at the terminal's write boundary and comes back
+`rejected`. Host work waits meanwhile. A question of a running turn refuses only
+commands: such a prompt or `model` switch is taken as at any time while the
+agent works (§6).
 
 **Where the message shows** (chat-v1 history and `session.last_message`). The
 agent records a text given while it works as the user's message, `origin:

@@ -2043,10 +2043,9 @@ impl Worker {
     /// too, and a dialog or a question on the screen takes its answer.
     fn typed_at_the_terminal(&mut self, seq: u64, bytes: &[u8]) {
         self.types(seq, bytes);
-        if bytes == b"\x1b" || crate::pty_session::may_leave_a_draft(bytes) {
-            let events = self.asks.person_types(Instant::now(), now_ms());
-            self.tell_of_asks(events);
-        }
+        let types = bytes == b"\x1b" || crate::pty_session::may_leave_a_draft(bytes);
+        let events = self.asks.person_types(types, Instant::now(), now_ms());
+        self.tell_of_asks(events);
         let state = self.chat.status().state;
         let input_count = self.input.input_count();
         let counts = crate::pty_session::may_leave_a_draft(bytes);
@@ -2640,9 +2639,9 @@ impl Worker {
         self.tell_of_asks(events);
     }
 
-    /// A message can go into the agent's input box: it stands there empty, and
-    /// nothing else takes the keys. A question or a plan that has a card doesn't
-    /// count: its own answer may be that message.
+    /// A message can go into the agent's input box: it stands there empty, no
+    /// command is on its way, and nothing else takes the keys. A question or a plan
+    /// that has a card doesn't count: its own answer may be that message.
     fn input_is_free(&self) -> bool {
         let dialog = match &self.adapter {
             Some(ChatAdapter::Codex(codex)) => codex.dialog_open(),
@@ -2651,6 +2650,7 @@ impl Worker {
         let empty = |seen: Seen| seen.input == Input::Empty;
         !dialog
             && !self.asks_on_screen()
+            && !(self.commands).waits(Instant::now(), self.held_why().is_some())
             && self.open_approvals.values().all(|asks| *asks)
             && !self.chat.status().menu
             && self.aside.is_none()
@@ -2739,7 +2739,10 @@ impl Worker {
                     request_id, info, ..
                 } => {
                     let asks = info.questions.is_some() || info.plan.is_some();
-                    self.open_approvals.insert(request_id.clone(), asks);
+                    // Codex doesn't wait for this one, and nothing else does.
+                    if info.tool != crate::chat::codex::async_questions::TOOL {
+                        self.open_approvals.insert(request_id.clone(), asks);
+                    }
                 }
                 ApprovalEvent::Closed { request_id, .. }
                 | ApprovalEvent::Applied { request_id, .. } => {
@@ -2956,7 +2959,7 @@ impl Worker {
         let mut asked = Vec::new();
         let signed = !signs.is_empty();
         for sign in signs {
-            asked.extend(self.asks.sign(sign, Instant::now()));
+            asked.extend(self.asks.sign(sign, Instant::now(), now));
         }
         // The question may be on the screen already.
         if signed {
