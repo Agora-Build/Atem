@@ -4324,7 +4324,8 @@ check("host lock: the host verifies its own, a past manager's only when it takes
 const cmd = JSON.parse(readFileSync(join(fixturesDir, "session", "commands-v1.json"), "utf8"));
 const cmdStatement = (f) => ({
   account: f.account, signer: f.signer, hostId: f.host_id, channelId: f.channel_id,
-  run: f.kind === "on" ? null : { sessionId: f.session_id, processGen: f.process_gen, runId: f.run_id, text: f.text },
+  ageMs: f.age_ms, runId: f.run_id,
+  run: f.kind === "on" ? null : { sessionId: f.session_id, processGen: f.process_gen, text: f.text },
 });
 check("commands: each statement read, signed with a fresh confirmation and finished, or refused with why", () => {
   const log = credLog();
@@ -4342,21 +4343,19 @@ check("commands: each statement read, signed with a fresh confirmation and finis
     for (const signed of [request.finish(unhex(c.signature)), m.signCommand(store, request)]) {
       eq([hex(signed.statement), hex(signed.signature)], [c.statement, c.signature], c.name);
     }
-    if (statement.run) eq(m.commandTextProblem(statement.run.text) ?? null, null, c.name);
     throwsCode(() => request.finish(new Uint8Array(64).fill(1)), "bad_signature");
     throwsCode(() => m.signCommand(store, new m.CommandRequest(log, statement, "mgr-old")), "bad_signature");
   }
-  eq(cmd.parse_refused.length, 41);
+  eq(cmd.parse_refused.length, 37);
   for (const c of cmd.parse_refused) refusedFor(() => m.commandStatementRead(unhex(c.statement)), c.why, c.name);
   const frozen = hlFrozen();
-  eq(cmd.requests_refused.length, 8);
+  eq(cmd.requests_refused.length, 11);
   for (const c of cmd.requests_refused) {
     const e = throwsCode(() => new m.CommandRequest(c.frozen ? frozen : log, cmdStatement(c.fields), "k"), c.detail);
     eq(e.kind, "request", c.name);
   }
-  for (const [text, problem] of [["", "empty"], ["\u00e9".repeat(8193), "too_long"], ["ls\r", "control_character"], ["ls \u202e", "direction_character"]]) {
-    eq(m.commandTextProblem(text), problem);
-  }
+  eq(cmd.texts.length, 108);
+  for (const c of cmd.texts) eq(m.commandTextProblem(c.text) ?? null, c.problem, c.name);
 });
 check("commands: each message a host sends, read or refused with why", () => {
   const camel = (k) => k.replace(/_./g, (c) => c[1].toUpperCase());
@@ -4371,10 +4370,11 @@ check("commands: each message a host sends, read or refused with why", () => {
     if (want.runs) want.runs = want.runs.map(run);
     same(m.commandMessageRead(str(c.message)), want, c.name);
   }
-  eq(cmd.refused.length, 37);
+  eq(cmd.refused.length, 39);
   for (const c of cmd.refused) refusedFor(() => m.commandMessageRead(str(c.message)), c.why, c.name);
   for (const c of cmd.requests) refusedFor(() => m.commandMessageRead(str(c.message)), "op", c.name);
-  throwsCode(() => m.commandMessageRead("not json"), "not_strict_json");
+  eq(cmd.not_strict.length, 4);
+  for (const c of cmd.not_strict) throwsCode(() => m.commandMessageRead(c.message_json), "not_strict_json");
 });
 
 // ------------------------------------------------------- unlock custody

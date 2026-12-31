@@ -606,26 +606,36 @@ or with `on` false, show no place for commands.
 **Run one, or turn them on:**
 
 1. While the person types, `command_text_problem(text)` says why a text can't
-   run: `Empty`, `TooLong` (over 16 KiB), `ControlCharacter` or
-   `DirectionCharacter`, or none.
+   run: `Empty`, `TooLong` (over 16 KiB), `ControlCharacter`, `HiddenCharacter`
+   (one that nobody sees) or `OtherSpace` (offer to put ordinary spaces in place
+   of the others), or none.
 2. Ask the open connection for the statement: `command_run_request(log,
-   session_id, text)`, or `commands_on_request(log)` for the switch. The core
-   fills in the rest, a new run id too.
+   session_id, text, now)`, or `commands_on_request(log, now)` for the switch.
+   The core fills in the rest, a new run id too.
 3. Show the person `request.statement()`: the whole text on a page of its own,
-   with the host and the session (for the switch, the host).
+   with the host and the session (for the switch, the host). Write it from left
+   to right in every language, wrap long lines, and say how many lines there are
+   when they don't all fit.
 4. `sign_command(provider, request)`. The provider is asked with purpose
    `Command`, a fresh confirmation every time. For a signer that answers later,
    sign `request.sign_request()` yourself, then `request.finish(signature)`.
 5. `send_command_run(command, now)`, or `send_commands_set(signed, now)`. Keep
    the statement's `run_id`: the runs are listed by it.
 
-A statement fits only the connection it was built on. After a lost one, send
-`send_command_open` again and take its list as the truth.
+A statement fits only the connection it was built on, and the host takes it for
+5 minutes after it was built: build it when the person asks for the page, and a
+new one when the page was open for longer. The host counts from the welcome, and
+the core from the `now` of the call that attached. So `now` must come from a
+clock that goes on while the device sleeps and doesn't jump when the time is
+set (`ContinuousClock`, `elapsedRealtime`).
+
+After a lost connection, send `send_command_open` again and take its list as the
+truth.
 
 | call | effect |
 |---|---|
-| `connection.command_run_request(log, session_id, text)`, `connection.commands_on_request(log)` | a `CommandRequest` for this channel and this connection's key. Refused (`Request`) before the person is asked: `host feature not available`, `unknown session`, and with the host's words a text outside the rule (`text has a control character`), a device without the right (`needs control`, `needs manage`) and another account's or a frozen log (`the signature doesn't fit`) |
-| `request.statement()`, `request.statement_bytes()` | `CommandStatement{account, signer, host_id, channel_id, run}`, `run` `CommandRunStatement{session_id, process_gen, run_id, text}` or none for the switch: what is signed and what runs; its exact bytes |
+| `connection.command_run_request(log, session_id, text, now)`, `connection.commands_on_request(log, now)` | a `CommandRequest` for this channel and this connection's key. Refused (`Request`) before the person is asked: `host feature not available`, `unknown session`, `the signer's auth_key isn't P-256`, and with the host's words a text outside the rule (`text has a hidden character`), a device without the right (`needs control`, `needs manage`) and another account's or a frozen log (`the signature doesn't fit`) |
+| `request.statement()`, `request.statement_bytes()` | `CommandStatement{account, signer, host_id, channel_id, age_ms, run_id, run}`, `run` `CommandRunStatement{session_id, process_gen, text}` or none for the switch: what is signed and what runs; its exact bytes |
 | `request.sign_request()`, `request.finish(signature)` | the `SignRequest`: purpose `Command`, `label` `atem-command-v1`, `input` the statement itself, no `body_json`; the `CredSigned{statement, signature}` to send, low S, once the signature verifies (`Invalid{bad_signature}` otherwise) |
 | `sign_command(provider, request)` | both in one call. `Invalid{cancelled}` when the person declined, `Invalid{signing_failed}` when the provider failed otherwise. In JS `signCommand(store, request)` with a `SoftwareKeyStore`, for tests and tools only |
 | `connection.send_commands_set(on, now)` | the switch: on with a signed statement, off with none (`nil`, `null`), which asks nobody. Answered with a `commands` |
@@ -639,6 +649,9 @@ A statement fits only the connection it was built on. After a lost one, send
 Each send is refused (`Request` `host feature not available`, nothing sealed)
 to a host that doesn't list `host.commands`. The host's refusals arrive as
 `ClientEvent::Error` with `re` the request's `id` (R9.19, "What is refused").
+With 64 requests waiting for their answer the next is refused (`too many
+host.commands requests`), but never `send_command_stop` nor turning the switch
+off.
 
 `CommandMessage` has four cases: `Commands{re, on}`, `Command{re, session_id,
 run}`, `CommandRuns{re, session_id, runs}` and `CommandText{re, run_id, from,
@@ -649,15 +662,17 @@ exit_code, size}`, its `state` `Running`, `Exited` (the only one with an
 
 - Count a running command's time on from `elapsed_ms`, never from `started_at`,
   which is the host's clock.
-- To show the output, ask from `next` until `next` is the run's `size`. An
-  answer whose `from` is higher than the one asked for: say there that a part
-  was left out.
+- To show the output, ask from `next` until `next` is the run's `size`, or a
+  `text` is empty: then wait for the run's next event. An answer whose `from` is
+  higher than the one asked for: say there that a part was left out.
 - A malformed message fails `on_frame`, as any malformed host message, and so
-  does an answer to nothing asked. Both close the channel.
+  does an answer that doesn't fit what was asked: one to `send_command_run` must
+  have the run id, the text and the device that were signed. Both close the
+  channel.
 
 In JS the names are camelCase (`commandTextProblem`, `commandRunRequest`,
 `sendCommandsSet`, `commandMessageRead`, …). A problem and a state are texts
-(`"too_long"`, `"timed_out"`), and a message is an object with `type`:
+(`"hidden_character"`, `"timed_out"`), and a message is an object with `type`:
 `"commands"`, `"command"`, `"command_runs"` or `"command_text"`. An app never
 makes a `CommandRequest` itself; its constructor is for tests.
 
@@ -2469,7 +2484,7 @@ errors: ProviderError.Cancelled{reason} | UnknownKey | OpenFailed | Failed{reaso
   | `UnlockGrantRoutine` | an unlock grant `unlock_check_request_auto` released (§2 "Credential requests, lock states and automatic unlock"): the same label, input and `body_json` as `UnlockGrant`, its `confirmations` empty. Asked only by `UnlockGrantRequest.sign_request()` and `sign_unlock_grant` for an `AutoRelease` verdict, never chosen by the app | routine: no confirmation; the Mac signs it in the background, its screen locked too, a phone while Astation is in the foreground |
   | `KeyState` | a manager's `atem-account-state-v2` (§2 "K rotation v2 (#234)"): `enabling` starts a kid's migration on every host, `on` finishes it; signed over its fields by the manager's P-256 `auth_key`; no `body_json` (the statement isn't JSON): the kid and the mode are `KeyStatementRequest.statement()` | routine: no confirmation; the Mac signs it in the background, a phone while Astation is in the foreground |
   | `KeyGrant` | a manager's `atem-grant-v2`: one listed kid's `K` sealed to one host's device key, answering its `key_needed` hint over its channel; no `body_json`: show the host and the kid from `statement()` | routine: it hands a key the account already shares to a host the device list holds current, so the Mac signs it in the background, a phone while Astation is in the foreground |
-  | `Command` | a shell command of the owner's, or turning commands on at a host (`atem-command-v1`, §2 "Commands of the owner"), signed over its fields by this device's `auth_key`; no `body_json`: show `statement()`, or read `input` with `command_statement_read`. Show the whole text on a page of the app's own; the system's window shows only its start | fresh, every time: never the 5-minute reuse |
+  | `Command` | a shell command of the owner's, or turning commands on at a host (`atem-command-v1`, §2 "Commands of the owner"), signed over its fields by this device's P-256 `auth_key`; no `body_json`: show `statement()`, or read `input` with `command_statement_read`. Show the whole text on a page of the app's own; the system's window shows only its start | fresh, every time: never the 5-minute reuse |
 
   `fresh_confirmation` is true for every purpose but `Channel`,
   `NativeMail`, `HostSigning`, `ServiceControl`, `VerifierReport`,
@@ -2767,10 +2782,11 @@ Rust, Kotlin, WASM, end to end; macOS: Swift, the package dry run).
 - **Commands of the owner** (`tests/commands.rs` in the core and the FFI; two
   conformance checks per language, of the 251 and 253 above):
   `session/commands-v1.json`'s 8 statements, read, built, signed with a fresh
-  confirmation and finished, the 41 the reader refuses and the 8 the builder
-  refuses before the person is asked; and the 17 messages of a host read and the
-  37 refused with the field that breaks its rule; in the core, the 20 refusals
-  of the host's check and the app's messages too.
+  confirmation and finished, the 37 the reader refuses and the 11 the builder
+  refuses before the person is asked; its 108 texts with their problem, or none;
+  and the 17 messages of a host read, the 39 refused with the field that breaks
+  its rule and those that aren't strict JSON; in the core, the 23 refusals of
+  the host's check, the 8 ages and the app's messages too.
 - **Account Credentials** (`tests/credentials.rs` in the core and the FFI;
   seventeen conformance checks per language, of the 251 and 253 above):
   `credentials/credentials-v1.json` with `credentials/device-list-v1.json`
