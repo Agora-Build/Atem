@@ -45,6 +45,8 @@ pub struct ClaudeAdapter {
     /// whose call hasn't ended (its PostToolUse, its card's end, the turn's
     /// end or an interrupt): their selector takes the terminal's Enter.
     questions: std::collections::HashSet<String>,
+    /// See [`ClaudeAdapter::asks_less`].
+    asks_less: bool,
     /// Turns that ended with nothing of the main agent's left to ask
     /// (`finished_session`): the session and when. Not yet taken.
     finished: Vec<(String, i64)>,
@@ -65,6 +67,7 @@ impl ClaudeAdapter {
             approvals: true,
             files: None,
             questions: Default::default(),
+            asks_less: false,
             finished: Vec::new(),
         }
     }
@@ -79,6 +82,22 @@ impl ClaudeAdapter {
     /// refused call has no hook of its own that says so.
     pub fn questions_over(&mut self) {
         self.questions.clear();
+    }
+
+    /// The main agent was in a mode that asks less than `default` when a hook of
+    /// it last named one other than `plan`. Not known: no.
+    pub fn asks_less(&self) -> bool {
+        self.asks_less
+    }
+
+    fn track_mode(&mut self, json: &serde_json::Value) {
+        const LESS: [&str; 4] = ["auto", "acceptEdits", "bypassPermissions", "dontAsk"];
+        let mode = json.get("permission_mode").and_then(|m| m.as_str());
+        if let Some(mode) = mode.filter(|mode| *mode != "plan")
+            && main_session(json).is_some()
+        {
+            self.asks_less = LESS.contains(&mode);
+        }
     }
 
     /// The sessions whose main agent ended a turn, and when (unix ms), since
@@ -313,6 +332,7 @@ impl AgentAdapter for ClaudeAdapter {
         let lost = reader.take_lost();
         for raw in read.into_iter().flatten() {
             self.track_questions(&raw.json);
+            self.track_mode(&raw.json);
             if let Some(session) = finished_session(&raw.json) {
                 self.finished.push((session.to_string(), raw.at_ms));
             }
@@ -770,6 +790,34 @@ mod tests {
         a.poll_events();
         assert_eq!(a.take_finished().len(), 1);
         assert!(a.take_finished().is_empty());
+    }
+
+    /// The mode from before a plan, as the main agent's hooks name it.
+    #[test]
+    fn the_mode_before_a_plan_is_the_main_agents_last_other_one() {
+        let (_r, mut a, _plan) = launch(&[]);
+        let dir = a.dir().unwrap().to_path_buf();
+        assert!(!a.asks_less(), "not known");
+        let hooks = [
+            (r#""permission_mode":"plan""#, false),
+            (r#""permission_mode":"auto""#, true),
+            (r#""permission_mode":"plan""#, true),
+            (r#""permission_mode":"default","agent_id":"a1""#, true),
+            (r#""prompt":"go""#, true),
+            (r#""permission_mode":"default""#, false),
+            (r#""permission_mode":"acceptEdits","agent_id":"a1""#, false),
+            (r#""permission_mode":"acceptEdits""#, true),
+            (r#""permission_mode":"a new one""#, false),
+            (r#""permission_mode":"bypassPermissions""#, true),
+            (r#""permission_mode":"dontAsk""#, true),
+        ];
+        for (n, (says, less)) in hooks.into_iter().enumerate() {
+            let hook =
+                format!(r#"{{"hook_event_name":"UserPromptSubmit","session_id":"s1",{says}}}"#);
+            event(&dir, &format!("ev.{}.json", n + 1), &hook);
+            a.poll_events();
+            assert_eq!(a.asks_less(), less, "{n}: {says}");
+        }
     }
 
     #[test]

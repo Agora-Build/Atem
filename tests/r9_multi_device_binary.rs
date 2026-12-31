@@ -888,7 +888,9 @@ fn a_plan_is_changed_and_then_approved_from_an_app() {
     let request = p.asked(&mut router);
     let ap = request["approval_id"].as_str().unwrap();
     p.answer(&mut router, &sid, ap, json!({"decision": "allow_once"}));
-    let yes = json!({"behavior": "allow", "updatedInput": plan("water.txt")});
+    let mode = json!({"type": "setMode", "mode": "default", "destination": "session"});
+    let yes = json!({"behavior": "allow", "updatedInput": plan("water.txt"),
+        "updatedPermissions": [mode]});
     assert_eq!(decided(&fake, 2), yes);
     assert_eq!(p.card(&mut router, ap, "allowed")["plan"], request["plan"]);
     let events = std::fs::read_to_string(fake.join("events")).unwrap();

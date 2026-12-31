@@ -266,6 +266,8 @@ pub struct Approvals {
     released: Vec<CodexDialog>,
     /// Claude: see `take_gone`.
     gone: Vec<String>,
+    /// Claude: `ClaudeAdapter::asks_less`, for the requests read from now on.
+    pub asks_less: bool,
     /// Codex: the Atem session rules of this agent process, oldest first.
     rules: Vec<Kept>,
     /// A result like a waiting request's call came (`take_answer_hint`).
@@ -350,6 +352,7 @@ impl Approvals {
             queued: Vec::new(),
             released: Vec::new(),
             gone: Vec::new(),
+            asks_less: false,
             rules: Vec::new(),
             answer_hint: false,
             box_since: None,
@@ -1020,6 +1023,7 @@ impl Approvals {
             });
         if let Some(r) = request.as_mut() {
             r.info.approval_id = Some(uuid::Uuid::new_v4().to_string());
+            r.asks_less = self.asks_less;
             if self.rules.len() >= MAX_SESSION_RULES {
                 r.withdraw_session_rule();
             }

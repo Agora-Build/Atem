@@ -271,19 +271,25 @@ fn an_answer_gives_claude_its_own_questions_back_with_the_chosen_labels() {
 fn a_yes_to_a_plan_gives_claude_its_own_input_back() {
     let input = json!({"plan": "\n## Move the auth code\n1. Extract\tit\n",
                        "planFilePath": "/p/plans/x.md"});
-    let r = request(Agent::Claude, &asks(PLAN, input.clone())).unwrap();
+    let mut r = request(Agent::Claude, &asks(PLAN, input.clone())).unwrap();
     assert_eq!(r.info.summary, "## Move the auth code");
     assert_eq!(
         r.info.plan.as_deref(),
         Some("## Move the auth code\n1. Extract\tit")
     );
     assert!(r.info.always_rules.is_empty() && r.info.questions.is_none());
-    let out = decision_output(&r, ApprovalDecision::AllowOnce, None, None, None).unwrap();
-    let out: Value = serde_json::from_str(&out).unwrap();
+    let yes = |r: &Request| -> Value {
+        let out = decision_output(r, ApprovalDecision::AllowOnce, None, None, None).unwrap();
+        serde_json::from_str::<Value>(&out).unwrap()["hookSpecificOutput"]["decision"].take()
+    };
+    let asking = json!([{"type": "setMode", "mode": "default", "destination": "session"}]);
     assert_eq!(
-        out["hookSpecificOutput"]["decision"],
-        json!({"behavior": "allow", "updatedInput": input})
+        yes(&r),
+        json!({"behavior": "allow", "updatedInput": input, "updatedPermissions": asking})
     );
+    // It asked less before the plan: Claude goes back to that mode by itself.
+    r.asks_less = true;
+    assert_eq!(yes(&r), json!({"behavior": "allow", "updatedInput": input}));
     let deny = decision_output(&r, ApprovalDecision::Deny, None, Some("name it b"), None).unwrap();
     assert!(deny.contains(r#""message":"name it b""#));
     let answers = [chosen(&[0], None)];

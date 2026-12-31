@@ -682,7 +682,11 @@ lease (appendix §G).
   the chosen options, from 0, rising. `text` is the person's own words: 1–2048
   bytes, no control character but `\n` and `\t`, left out when there are none.
   Without `multi_select` an answer is one option or a text; with it any options,
-  a text or both, but not nothing. A yes to a plan is `allow_once`. `deny`
+  a text or both, but not nothing. A yes to a plan is `allow_once` and gives no
+  more rights than there were before the plan: the host sets Claude's mode
+  `default` with it. Only when the last mode other than `plan` that a hook of
+  the main agent named asks less (`auto`, `acceptEdits`, `bypassPermissions`,
+  `dontAsk`), it sets none, and Claude goes back to that mode by itself. `deny`
   refuses either; a wish for the plan is its `message`. The app and the host
   check an answer against its card with one function of the shared core.
 - **Recipients.** `approval_request` and `approval_closed` go to every

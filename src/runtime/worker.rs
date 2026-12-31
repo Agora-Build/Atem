@@ -2592,6 +2592,9 @@ impl Worker {
             return;
         };
         let evidence = std::mem::take(&mut self.approval_evidence);
+        if let Some(ChatAdapter::Claude(claude)) = &self.adapter {
+            a.asks_less = claude.asks_less();
+        }
         let mut events = a.poll(connected, evidence);
         if matches!(self.adapter, Some(ChatAdapter::Claude(_))) {
             let dialog = self.dialog_on_screen || self.question_on_screen;

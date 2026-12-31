@@ -436,6 +436,9 @@ pub struct Request {
     /// The Codex turn whose main agent asked (`turn_id`): its end takes the
     /// dialog down. `None`: a subagent asked (`agent_id`), or Claude.
     pub main_turn: Option<String>,
+    /// The session was in a mode that asks less than `default` before the plan
+    /// (`claude::ClaudeAdapter::asks_less`), as the worker knows it.
+    pub asks_less: bool,
     /// What the request is, for Atem session rules (Codex shell commands;
     /// `None` otherwise: file changes, other tools, extra input, no cwd).
     pub matcher: Option<RuleMatch>,
@@ -594,6 +597,7 @@ pub fn request(agent: Agent, input: &Value) -> Option<Request> {
         main_turn: (agent == Agent::Codex && input.get("agent_id").is_none_or(Value::is_null))
             .then(|| input.get("turn_id")?.as_str().map(str::to_string))
             .flatten(),
+        asks_less: false,
         matcher,
         session_rule,
     })
@@ -637,13 +641,8 @@ pub fn allow_output() -> String {
 
 /// An allow with the input the agent goes on with (`updatedInput`): Claude
 /// Code leaves a question or a plan open after a plain one (2.1.358).
-///
-/// This is where a yes to a plan would set the mode that asks for the session
-/// (`"updatedPermissions": [{"type": "setMode", "mode": "default",
-/// "destination": "session"}]`), if Claude Code ever goes on with more rights
-/// than the session had before the plan.
-fn allow_input(input: Value) -> String {
-    output(&serde_json::json!({"behavior": "allow", "updatedInput": input}).to_string())
+fn allow_input(input: Value) -> Value {
+    serde_json::json!({"behavior": "allow", "updatedInput": input})
 }
 
 /// `answers` as Claude Code takes them, with the questions `input` it asked:
@@ -676,6 +675,11 @@ fn answered_input(input: &Value, answers: &[QuestionAnswer]) -> Option<Value> {
 /// the rule); `None` when `rule_id` is neither. A deny without a message
 /// gets `DEFAULT_DENY`. `answer` and a plan's yes give the agent its own
 /// input back, a question's with `answers`; `None` when they don't fit.
+///
+/// A plan's yes gives no more rights than there were before the plan. Claude Code
+/// goes back to the mode from before it, but Shift+Tab passes "accept edits" on
+/// the way to the plan mode (2.1.358). So the yes sets the mode that asks, unless
+/// the session was in one that asks less ([`Request::asks_less`]).
 pub fn decision_output(
     request: &Request,
     decision: ApprovalDecision,
@@ -686,11 +690,18 @@ pub fn decision_output(
     Some(match decision {
         ApprovalDecision::Answer => {
             request.info.questions.as_ref()?;
-            allow_input(answered_input(&request.tool_input, answers?)?)
+            let input = answered_input(&request.tool_input, answers?)?;
+            output(&allow_input(input).to_string())
         }
         ApprovalDecision::AllowOnce if request.info.questions.is_some() => return None,
         ApprovalDecision::AllowOnce if request.info.plan.is_some() => {
-            allow_input(request.tool_input.clone())
+            let mut yes = allow_input(request.tool_input.clone());
+            if !request.asks_less {
+                let ask = serde_json::json!({"type": "setMode", "mode": "default",
+                    "destination": "session"});
+                yes["updatedPermissions"] = Value::Array(vec![ask]);
+            }
+            output(&yes.to_string())
         }
         ApprovalDecision::AllowOnce => allow_output(),
         ApprovalDecision::AllowAlways => {
