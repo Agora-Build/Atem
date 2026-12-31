@@ -745,7 +745,11 @@ Policy:
   `cred/host_lock.json` keeps what of a lock outlives a restart: the newest
   lock statement the host applied, and a lock by command. While that
   statement has `locked` set, the agent refuses every grant
-  (`locked_by_manager`) and the runtime asks the Station for a newer one.
+  (`locked_by_manager`). The runtime then reads the Station's newest
+  statement, once for a grant, and has the agent judge the same grant once
+  more, since a grant may come ahead of the statement that clears the lock
+  ("Lock by hand, and the off switch" there). Only a statement the host
+  verified clears it.
   The agent itself removes the lock by command when it accepts a grant for
   the whole host; one still in the file means locked. No times are compared.
 
