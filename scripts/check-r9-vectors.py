@@ -12306,16 +12306,18 @@ def command_blank_after_backslash(text):
 
 
 def command_misread(text):
-    """An empty glyph, or a combining mark on no character (a Quran's pause mark
-    has its place between two spaces)."""
-    before = "\n"
+    """An empty glyph; a combining mark on no character, or on one of ASCII's
+    that is no letter or digit (a Quran's pause mark has its place between two
+    spaces); or a mark that only joins letters, on any of ASCII's."""
+    base = "\n"
     for i, c in enumerate(text):
         if ord(c) in COMMAND_EMPTY_GLYPHS or ord(c) % 0x10000 >= 0xFFFE:
             return True
-        if before in " \t\n" and unicodedata.category(c) in ("Mn", "Mc", "Me"):
-            if not ("\u06d6" <= c <= "\u06dc" and i and before + text[i + 1 : i + 2] == "  "):
+        if unicodedata.category(c) not in ("Mn", "Mc", "Me"):
+            base = c
+        elif ord(base) < 128 and (ord(c) in (0x1039, 0x17D2, 0x2D7F, 0x1107F) or not re.match("[0-9A-Za-z]", base)):
+            if not ("\u06d6" <= c <= "\u06dc" and i and text[i - 1] + text[i + 1 : i + 2] == "  "):
                 return True
-        before = c
     return False
 
 

@@ -2786,7 +2786,7 @@ Rust, Kotlin, WASM, end to end; macOS: Swift, the package dry run).
   conformance checks per language, of the 251 and 253 above):
   `session/commands-v1.json`'s 8 statements, read, built, signed with a fresh
   confirmation and finished, the 38 the reader refuses and the 12 the builder
-  refuses before the person is asked; its 144 texts with their problem, or none;
+  refuses before the person is asked; its 164 texts with their problem, or none;
   and the 17 messages of a host read, the 39 refused with the field that breaks
   its rule and those that aren't strict JSON; in the core, the 23 refusals of
   the host's check, the 8 ages and the app's messages too.

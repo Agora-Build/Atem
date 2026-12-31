@@ -470,6 +470,36 @@
       "problem": null
     },
     {
+      "name": "khmer_with_its_stacking_mark",
+      "text": "ls \u1781\u17d2\u1798\u17c2\u179a",
+      "problem": null
+    },
+    {
+      "name": "burmese_with_its_stacking_mark",
+      "text": "ls \u1019\u1014\u1039\u1010\u101c\u1031\u1038",
+      "problem": null
+    },
+    {
+      "name": "tifinagh_with_its_joiner",
+      "text": "ls \u2d3d\u2d7f\u2d5c",
+      "problem": null
+    },
+    {
+      "name": "a_brahmi_number_with_its_joiner",
+      "text": "ls \ud804\udc64\ud804\udc7f\ud804\udc53",
+      "problem": null
+    },
+    {
+      "name": "an_accent_on_an_ascii_letter_before_a_sign",
+      "text": "echo cafe\u0301; ls",
+      "problem": null
+    },
+    {
+      "name": "an_enclosing_mark_on_a_digit",
+      "text": "echo 1\u20e3 ok",
+      "problem": null
+    },
+    {
       "name": "the_quran_with_pause_marks",
       "text": "grep '\u0631\u064e\u064a\u0652\u0628\u064e \u06db \u0641\u0650\u064a\u0647\u0650 \u06db \u0647' q",
       "problem": null
@@ -927,6 +957,76 @@
     {
       "name": "two_pause_marks_after_a_space",
       "text": "ls \u06db\u06db -l",
+      "problem": "hidden_character"
+    },
+    {
+      "name": "u1039_in_an_and",
+      "text": "false &\u1039& echo RAN",
+      "problem": "hidden_character"
+    },
+    {
+      "name": "u17d2_in_an_and",
+      "text": "false &\u17d2& echo RAN",
+      "problem": "hidden_character"
+    },
+    {
+      "name": "u2d7f_in_an_and",
+      "text": "false &\u2d7f& echo RAN",
+      "problem": "hidden_character"
+    },
+    {
+      "name": "u1107f_in_an_and",
+      "text": "false &\ud804\udc7f& echo RAN",
+      "problem": "hidden_character"
+    },
+    {
+      "name": "u1039_after_a_letter",
+      "text": "ls a\u1039b",
+      "problem": "hidden_character"
+    },
+    {
+      "name": "u17d2_after_a_letter",
+      "text": "ls a\u17d2b",
+      "problem": "hidden_character"
+    },
+    {
+      "name": "u2d7f_after_a_letter",
+      "text": "ls a\u2d7fb",
+      "problem": "hidden_character"
+    },
+    {
+      "name": "u1107f_after_a_letter",
+      "text": "ls a\ud804\udc7fb",
+      "problem": "hidden_character"
+    },
+    {
+      "name": "a_joining_mark_after_a_digit",
+      "text": "ls 1\u2d7f",
+      "problem": "hidden_character"
+    },
+    {
+      "name": "a_joining_mark_after_an_accent_on_ascii",
+      "text": "ls e\u0301\u2d7f",
+      "problem": "hidden_character"
+    },
+    {
+      "name": "an_accent_in_an_and",
+      "text": "false &\u0301& echo RAN",
+      "problem": "hidden_character"
+    },
+    {
+      "name": "an_equals_sign_struck_through",
+      "text": "A=\u0338b",
+      "problem": "hidden_character"
+    },
+    {
+      "name": "a_mark_after_a_backslash",
+      "text": "echo cleaning \\\u0323\nrm x",
+      "problem": "hidden_character"
+    },
+    {
+      "name": "a_pause_mark_after_a_sign",
+      "text": "false &\u06db & echo RAN",
       "problem": "hidden_character"
     },
     {

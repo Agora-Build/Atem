@@ -174,9 +174,9 @@ EMPTY_GLYPHS = [
 ]
 # A line's last backslash (an odd number of them), blanks, the line's end.
 BLANK_AFTER_BACKSLASH = re.compile(r"(?<!\\)(?:\\\\)*\\[ \t]+\n")
-# A combining mark that starts the text or stands after a blank, but for a pause
-# mark of the Quran between two spaces.
-STRAY_MARK = re.compile(r"(?:^|(?<=[ \t\n]))(?!(?<= )[\u06d6-\u06dc] )(.)", re.DOTALL)
+# The combining marks that only join two letters, and the Quran's pause marks.
+JOINING_MARKS = "\u1039\u17d2\u2d7f\U0001107f"
+PAUSE_MARKS = "\u06d6\u06d7\u06d8\u06d9\u06da\u06db\u06dc"
 
 
 class Refused(Exception):
@@ -250,10 +250,24 @@ def is_seen(c):
     return ord(c) > 0x7F and not shows_nothing(c) and unicodedata.category(c) != "Zs" and not goes_with_the_one_before(c)
 
 
+def is_mark(c):
+    return unicodedata.category(c).startswith("M")
+
+
+def stands_on_nothing(mark, before, after):
+    """A combining mark at the start, or on an ASCII character that is no letter
+    or digit; one that only joins, on any ASCII character. A pause mark may stand
+    between two spaces."""
+    if mark in PAUSE_MARKS and before.endswith(" ") and after.startswith(" "):
+        return False
+    base = next((b for b in reversed(before) if not is_mark(b)), "")
+    return not base or base.isascii() and (mark in JOINING_MARKS or not base.isalnum())
+
+
 def is_hidden(text, i):
     """The character at `i` shows as nothing, where no text needs it."""
     c, before, after = text[i], text[:i], text[i + 1 :]
-    if within(c, EMPTY_GLYPHS):
+    if within(c, EMPTY_GLYPHS) or is_mark(c) and stands_on_nothing(c, before, after):
         return True
     if not shows_nothing(c):
         return False
@@ -274,8 +288,7 @@ def check_text(text):
         raise invalid("text is over 16 KiB")
     if has_control(text):
         raise invalid("text has a control character")
-    stray = any(unicodedata.category(m[1]).startswith("M") for m in STRAY_MARK.finditer(text))
-    if stray or any(is_hidden(text, i) for i in range(len(text))):
+    if any(is_hidden(text, i) for i in range(len(text))):
         raise invalid("text has a hidden character")
     if any(c != " " and unicodedata.category(c) == "Zs" for c in text):
         raise invalid("text has a space other than the ordinary one")
@@ -686,6 +699,12 @@ def build(directory):
         ("thai", None, "ls \u0e20\u0e32\u0e29\u0e32\u0e17\u0e35\u0e48"),
         ("hebrew_with_points", None, "ls \u05e9\u05c1\u05b8\u05dc\u05d5\u05b9\u05dd"),
         ("hindi", None, "ls \u0939\u093f\u0928\u094d\u0926\u0940"),
+        ("khmer_with_its_stacking_mark", None, "ls \u1781\u17d2\u1798\u17c2\u179a"),
+        ("burmese_with_its_stacking_mark", None, "ls \u1019\u1014\u1039\u1010\u101c\u1031\u1038"),
+        ("tifinagh_with_its_joiner", None, "ls \u2d3d\u2d7f\u2d5c"),
+        ("a_brahmi_number_with_its_joiner", None, "ls \U00011064\U0001107f\U00011053"),
+        ("an_accent_on_an_ascii_letter_before_a_sign", None, "echo cafe\u0301; ls"),
+        ("an_enclosing_mark_on_a_digit", None, "echo 1\u20e3 ok"),
         ("the_quran_with_pause_marks", None, "grep '\u0631\u064e\u064a\u0652\u0628\u064e \u06db \u0641\u0650\u064a\u0647\u0650 \u06db \u0647' q"),
         ("a_line_joined_to_the_next", None, "cargo test \\\n  --all"),
         ("two_backslashes_and_a_blank", None, "echo \\\\ \nls"),
@@ -715,6 +734,14 @@ def build(directory):
         ("a_pause_mark_before_a_comments_sign", "hidden_character", comment("\u06db")),
         ("a_pause_mark_first", "hidden_character", "\u06db ls"),
         ("two_pause_marks_after_a_space", "hidden_character", "ls \u06db\u06db -l"),
+        *((f"u{ord(c):04x}_in_an_and", "hidden_character", f"false &{c}& echo RAN") for c in JOINING_MARKS),
+        *((f"u{ord(c):04x}_after_a_letter", "hidden_character", f"ls a{c}b") for c in JOINING_MARKS),
+        ("a_joining_mark_after_a_digit", "hidden_character", "ls 1\u2d7f"),
+        ("a_joining_mark_after_an_accent_on_ascii", "hidden_character", "ls e\u0301\u2d7f"),
+        ("an_accent_in_an_and", "hidden_character", "false &\u0301& echo RAN"),
+        ("an_equals_sign_struck_through", "hidden_character", "A=\u0338b"),
+        ("a_mark_after_a_backslash", "hidden_character", "echo cleaning \\\u0323\nrm x"),
+        ("a_pause_mark_after_a_sign", "hidden_character", "false &\u06db & echo RAN"),
         *named("other_space", spaces),
         ("a_joiner_first", "hidden_character", "\u200d\u4e2d"),
         ("a_joiner_last", "hidden_character", "ls \u4e2d\u200d"),
