@@ -248,7 +248,7 @@ impl HostBridge {
         let task = self.task_runs(sid) || self.rollback_next(sid);
         let keys = self.keys_go(sid);
         // Also a question's or a plan's card.
-        let card = !self.host.pending_approvals(sid).is_empty();
+        let card = self.host.waits_for_an_answer(sid);
         let session = session_of(cx, sid).filter(|s| s.chat_v1)?;
         let (state, held) = (session.chat.status().state, session.held);
         // One that waits for an answer doesn't work.

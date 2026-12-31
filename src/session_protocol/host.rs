@@ -5402,6 +5402,16 @@ impl<J: Journal> SessionHost<J> {
             .collect()
     }
 
+    /// Whether an approval of `session_id` is pending that its agent waits for. A
+    /// question Codex doesn't wait for leaves it at work, or ready.
+    pub fn waits_for_an_answer(&self, session_id: &str) -> bool {
+        self.approvals.values().any(|a| {
+            a.request.session_id == session_id
+                && a.handed_off.is_none()
+                && a.request.tool != codex::async_questions::TOOL
+        })
+    }
+
     /// The answer names an approval pending for exactly this target's
     /// session and process, and (for `allow_always`) one of its rules.
     fn answerable(&self, t: &Target, answer: &ApprovalAnswer) -> bool {

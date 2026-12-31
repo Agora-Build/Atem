@@ -1468,8 +1468,8 @@ so the session's worker types the answer.
   </send_user_message_question_reply>
   ```
 
-  pasted when the input box stands there empty and no key was pressed in the
-  terminal for 500 ms, at most 2 s later. Its texts are JSON with `<` escaped, so
+  pasted when the input box stands there empty, no `!` command is being typed into
+  it, and no key was pressed in the terminal for 500 ms, at most 2 s later. Its texts are JSON with `<` escaped, so
   none of them ends the tag, and in the question's also `$` and `@`, as Codex
   does. The adapter gives such a message to the chat as question and answer,
   whoever sent it; in the prompt hook or the rollout it says too that a question

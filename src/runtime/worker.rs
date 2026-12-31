@@ -3029,9 +3029,10 @@ impl Worker {
         self.tell_of_asks(events);
     }
 
-    /// A message can go into the agent's input box: it stands there empty, no
-    /// command is on its way, and nothing else takes the keys. A question or a plan
-    /// that has a card doesn't count: its own answer may be that message.
+    /// A message can go into the agent's input box: it stands there empty and not in
+    /// shell mode, no command is on its way, and nothing else takes the keys. A
+    /// question or a plan that has a card doesn't count: its own answer may be that
+    /// message.
     fn input_is_free(&self) -> bool {
         let dialog = match &self.adapter {
             Some(ChatAdapter::Codex(codex)) => codex.dialog_open(),
@@ -3041,11 +3042,13 @@ impl Worker {
         !dialog
             && !self.asks_on_screen()
             && !(self.commands).waits(Instant::now(), self.held_why().is_some())
+            && !self.clears_a_command()
             && self.open_approvals.values().all(|asks| *asks)
             && !self.chat.status().menu
             && self.aside.is_none()
             && !self.chat.has_unsent_input(self.input.input_count())
             && self.input_box().is_some_and(empty)
+            && self.in_box() == Some(InBox::Empty)
     }
 
     fn asks_look(&mut self, screen: &str) -> Vec<ApprovalEvent> {

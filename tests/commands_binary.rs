@@ -11,8 +11,9 @@
 //!
 //! And a `!` command of the chat, which the agent runs, with a fake Claude and a
 //! fake Codex that do what the real ones were seen to do: from its message to
-//! its output and the answer, over a restart of the runtime, and stopped. The
-//! rules are in `src/runtime/chat_command_tests.rs`.
+//! its output and the answer, over a restart of the runtime, stopped, and beside a
+//! question that Codex doesn't wait for. The rules are in
+//! `src/runtime/chat_command_tests.rs`.
 #![cfg(target_os = "linux")]
 
 mod support;
@@ -652,6 +653,46 @@ fn a_command_of_the_chat(program: &str) {
             "{private} in the log:\n{written}"
         );
     }
+}
+
+/// A question Codex doesn't wait for has a card for up to a day, and is in no
+/// command's way.
+#[test]
+fn a_command_runs_beside_a_question_codex_doesnt_wait_for() {
+    python_ready();
+    let (sandbox, log, astation) = paired();
+    let settings = sandbox.config().join("config.toml");
+    std::fs::write(settings, "[codex]\nhooks = true\n").unwrap();
+    let _station = support::station::Online::unproved(&astation, &log, HOST, 1);
+    let _runtime = Runtime::start(&sandbox, &astation);
+    let (sid, ctl) = boxed_agent(&sandbox, "codex");
+    let router = &mut Router::new(&astation);
+    let mut mac = Dev::connect(router, &log, "mac", MAC);
+    let mut phone = Dev::connect(router, &log, "phone", "dev-phone");
+    phone.open_chat(router, &sid);
+    mac.turn_on(router, &log);
+
+    let id = uuid::Uuid::new_v4().to_string();
+    let sent = (phone.a).submit_prompt(&sid, &id, "go on", &[], None, client_ms());
+    let answer = phone.answer(router, sent.unwrap());
+    assert_eq!(answer["state"], "accepted", "{answer}");
+    within("its turn", || did(&ctl).contains("prompt turn-2 go on"));
+    let asks = json!({"questions": [{"title": "Which drink?", "options": ["Tea", "Coffee"]}]});
+    std::fs::write(ctl.join("asks"), asks.to_string()).unwrap();
+    std::fs::rename(ctl.join("asks"), ctl.join("later-1.json")).unwrap();
+    let card = phone.wait(router, |data| data["op"] == "approval_request");
+    assert_eq!(card["tool"], "request_user_input_async", "{card}");
+    let why = "the agent is busy; wait for the current turn to finish";
+    let (_, busy) = phone.bang(router, &log, &sid, "!echo x");
+    assert_eq!(busy["detail"], why, "{busy}");
+    File::create(ctl.join("complete")).unwrap();
+    assert_eq!(phone.over(router, &id), "done");
+
+    let (id, answer) = phone.bang(router, &log, &sid, "!echo x");
+    assert_eq!(answer["state"], "accepted", "{answer}");
+    assert_eq!(phone.over(router, &id), "done");
+    let closed = |data: &Value| data["op"] == "approval_closed";
+    assert!(!phone.inbox.iter().any(closed), "{:?}", phone.inbox);
 }
 
 /// What `receipt_query` says of `request_id`: its state and its detail.
