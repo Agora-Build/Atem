@@ -545,7 +545,8 @@ pub fn summarize_tool(name: &str, input: &Value) -> String {
         "Glob" | "Grep" => s("pattern"),
         "WebFetch" => s("url"),
         "WebSearch" => s("query"),
-        _ => crate::chat::approvals::asks(name, input).map(|t| t.lines().next().unwrap_or("")),
+        _ => crate::chat::approvals::asks(name, input)
+            .and_then(|t| t.lines().find(|line| !line.trim().is_empty())),
     }
     .unwrap_or("");
     truncate(raw, 120)
@@ -1075,7 +1076,7 @@ mod tests {
         );
         assert_eq!(summarize_tool("WebSearch", &json!({"query":"q"})), "q");
         assert_eq!(summarize_tool("Task", &json!({"prompt":"p"})), "");
-        let asked = json!({"questions":[{"question":"Tea or coffee?\nBoth are hot."}]});
+        let asked = json!({"questions":[{"question":" \nTea or coffee?\nBoth are hot."}]});
         assert_eq!(summarize_tool("AskUserQuestion", &asked), "Tea or coffee?");
         assert_eq!(
             summarize_tool("ExitPlanMode", &json!({"plan":"\n# Make tea\nBoil water."})),
