@@ -407,10 +407,8 @@ fn no_native_mailbox(rig: &mut LocalRig) {
 
 /// An envelope from the router (the relay) to the bridge's engine.
 fn envelope_in(rig: &mut LocalRig, text: &str) {
-    let text = text.to_string();
-    let effects = rig.bridge.r9_call(|r9, parts| r9.on_envelope(&text, parts));
-    rig.bridge.r9_exec(
-        effects,
+    rig.bridge.channel_envelope(
+        text,
         &mut Cx {
             client: &rig.app.astation_client,
             sessions: &mut rig.sessions,

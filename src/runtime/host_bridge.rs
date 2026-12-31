@@ -2470,9 +2470,7 @@ impl HostBridge {
                     self.r9.reset_init_limiter();
                 }
                 if Some(link_gen) == self.channel_link {
-                    let effects = self.r9_call(|r9, parts| r9.on_envelope(&text, parts));
-                    self.r9_exec(effects, &mut cx);
-                    self.chat_commands(&mut cx);
+                    self.channel_envelope(&text, &mut cx);
                 } else {
                     self.stale_envelope(link_gen);
                 }
@@ -5511,7 +5509,12 @@ impl HostBridge {
                 } => {
                     if let Some(request_id) = request_id {
                         self.task_turns.ended(request_id);
-                        except = self.submitters.get(request_id).map(|(_, c)| c.clone());
+                        // Its receipt says no more than that a `!` command
+                        // was typed.
+                        except = match self.host.is_shell(request_id) {
+                            true => self.submitters.remove(request_id).and(None),
+                            false => self.submitters.get(request_id).map(|(_, c)| c.clone()),
+                        };
                         if self.prompts.remove(request_id).is_some() {
                             let detail = match outcome {
                                 crate::chat::adapter::Outcome::Done => DETAIL_TURN_DONE,

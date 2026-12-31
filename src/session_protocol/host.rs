@@ -5541,8 +5541,10 @@ impl<J: Journal> SessionHost<J> {
         let kind = e.stored.kind;
         let sid = e.stored.target.session_id.clone();
         let reply = match e.chat.clone() {
-            // chat-v1 has no `executing`: the turn just runs.
+            // chat-v1 has no `executing`: the turn just runs. So does a `!`
+            // command that was typed.
             Some(_) if to == ReceiptState::Executing => None,
+            Some(_) if to == ReceiptState::Completed && e.shell => None,
             Some(conversation_id) => Some(Reply::Chat { conversation_id }),
             None => Some(Reply::Session(None)),
         };

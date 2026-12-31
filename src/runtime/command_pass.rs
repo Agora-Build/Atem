@@ -1,5 +1,5 @@
 //! The owner's commands (`host.commands`, session-v1 R9.19) in the bridge, and
-//! the last word on the `!` commands of the chat ([`HostBridge::chat_commands`],
+//! the last word on the `!` commands of the chat ([`HostBridge::chat_command`],
 //! `session_protocol::chat_command`): both have one switch, and one memory of
 //! the ids that were used on a connection.
 //!
@@ -57,9 +57,6 @@ pub(super) struct Connection {
     /// The statements that came here, by their ids. Each counts once, also one
     /// that was refused, or whose run isn't kept any more.
     taken: HashMap<String, Taken>,
-    /// Its device asked for a session's runs on a newer connection, and takes
-    /// that answer as the truth: no statement counts here any more.
-    ended: bool,
 }
 
 struct Taken {
@@ -97,16 +94,16 @@ impl Connection {
             }
         }
     }
+}
 
-    /// Whether a statement may still count here: not on an earlier connection
-    /// of its device, and not when it was held back on its way.
-    /// `elapsed_ms`: how long after its channel's welcome it came.
-    fn in_time(&self, command: &Command, elapsed_ms: u64) -> Result<(), Refused> {
-        if self.ended {
-            return Err(NO_SUCH_RUN);
-        }
-        command.check_age(elapsed_ms).map_err(refused)
+/// Whether a statement still counts as it comes: not on an earlier connection
+/// of its device (`ended`), and not when it was held back on its way.
+/// `elapsed_ms`: how long after its channel's welcome it came.
+fn in_time(command: &Command, ended: bool, elapsed_ms: u64) -> Result<(), Refused> {
+    if ended {
+        return Err(NO_SUCH_RUN);
     }
+    command.check_age(elapsed_ms).map_err(refused)
 }
 
 /// The session it gets the runs of.
@@ -187,19 +184,25 @@ impl HostBridge {
         self.tell_runs();
     }
 
-    /// The `!` commands that came with the last message: each goes to the
-    /// session host with its door, before the next message is read.
-    pub(super) fn chat_commands(&mut self, cx: &mut Cx) {
+    /// One envelope of the router's. A `!` command in it goes to the session
+    /// host with its door, before the next envelope is read.
+    pub(super) fn channel_envelope(&mut self, text: &str, cx: &mut Cx) {
+        let effects = self.r9_call(|r9, parts| r9.on_envelope(text, parts));
+        self.r9_exec(effects, cx);
         for call in self.r9.take_chat_commands() {
-            let refused = self.refused_command(&call).err();
-            let door = Door {
-                refused,
-                busy: self.busy_for_shell(&call.command.session_id, cx),
-            };
-            let now = self.clock.now();
-            let effects = (self.host).receive_command(&call.attachment, call.message, door, now);
-            self.r9_exec(effects, cx);
+            self.chat_command(call, cx);
         }
+    }
+
+    pub(super) fn chat_command(&mut self, call: ChatCommandCall, cx: &mut Cx) {
+        let refused = self.refused_command(&call).err();
+        let door = Door {
+            refused,
+            busy: self.busy_for_shell(&call.command.session_id, cx),
+        };
+        let now = self.clock.now();
+        let effects = (self.host).receive_command(&call.attachment, call.message, door, now);
+        self.r9_exec(effects, cx);
     }
 
     /// The first refusal of a `!` command that comes before the lease. The id
@@ -223,7 +226,7 @@ impl HostBridge {
             return Err(refused);
         }
         if let Some((command, _)) = &call.judged.statement {
-            connection.in_time(command, call.elapsed_ms)?;
+            in_time(command, call.ended, call.elapsed_ms)?;
         }
         if !matches!(seen, Seen::New) || self.commands.runs.is_taken(id) {
             return Err(ID_REUSED);
@@ -236,15 +239,17 @@ impl HostBridge {
     /// does.
     fn busy_for_shell(&self, sid: &str, cx: &mut Cx) -> Option<&'static str> {
         let (task, keys) = (self.task_runs(sid), self.keys_go(sid));
+        // Also a question's or a plan's card.
+        let card = !self.host.pending_approvals(sid).is_empty();
         let session = session_of(cx, sid).filter(|s| s.chat_v1)?;
         let (state, held) = (session.chat.status().state, session.held);
         // One that waits for an answer doesn't work.
         let works = match state {
-            ChatState::Working => held.is_none(),
+            ChatState::Working => held.is_none() && !card,
             ChatState::Ready => !session.chat.takes_prompt(),
             _ => false,
         };
-        let approval = state == ChatState::Waiting || held == Some(Held::Approval);
+        let approval = card || state == ChatState::Waiting || held == Some(Held::Approval);
         let first = [
             (works || keys, DETAIL_AGENT_BUSY),
             (task, DETAIL_TASK_RUNNING),
@@ -306,13 +311,6 @@ impl HostBridge {
         cx: &mut Cx,
     ) -> Result<Value, Refused> {
         let (attachment, re) = (&call.attachment, call.request.id());
-        // Also with a request that is refused: its device has a newer
-        // connection now.
-        if matches!(call.request, CommandsRequest::Open { .. }) {
-            for earlier in self.r9.earlier_of_device(attachment) {
-                self.commands.connection(&earlier).ended = true;
-            }
-        }
         match &call.request {
             CommandsRequest::Set { on, .. } => {
                 let on = self.set_switch(call, on.as_ref())?;
@@ -384,7 +382,7 @@ impl HostBridge {
         if let (Some(command), Some(signed)) = (&call.command, on) {
             let connection = self.commands.connection(&call.attachment);
             let seen = connection.take(&command.run_id, Hash32::of(&signed.statement));
-            connection.in_time(command, call.elapsed_ms)?;
+            in_time(command, call.ended, call.elapsed_ms)?;
             if !matches!(seen, Seen::New) {
                 return Err(ID_REUSED);
             }
@@ -431,7 +429,7 @@ impl HostBridge {
             let known = self.commands.runs.get(session, run_id).filter(|_| ran);
             return Ok((session.clone(), known.ok_or(NO_SUCH_RUN)?));
         }
-        connection.in_time(command, call.elapsed_ms)?;
+        in_time(command, call.ended, call.elapsed_ms)?;
         if !self.commands_on() {
             return Err(OFF);
         }

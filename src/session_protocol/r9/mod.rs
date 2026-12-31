@@ -372,6 +372,9 @@ struct Attached {
     caught_up: bool,
     /// When it was welcomed ([`Now::boot_ms`]).
     welcomed: u64,
+    /// Its device sent `command_open` on a newer connection, and takes the
+    /// answer as the truth: no statement that is read here later counts.
+    ended: bool,
 }
 
 enum Phase {
@@ -474,6 +477,8 @@ pub struct CommandCall {
     /// How long before it came its channel was welcomed, the machine's sleep
     /// included.
     pub elapsed_ms: u64,
+    /// Its device had sent `command_open` on a newer connection before.
+    pub ended: bool,
 }
 
 /// A `!` command of the chat (session-v1 R9.19), judged here at the host's
@@ -485,8 +490,9 @@ pub struct ChatCommandCall {
     pub message: R8Envelope,
     pub command: ChatCommand,
     pub judged: Judged,
-    /// As [`CommandCall::elapsed_ms`].
+    /// As [`CommandCall`]'s.
     pub elapsed_ms: u64,
+    pub ended: bool,
 }
 
 /// A `host.keys` op of a custodian at the host's committed head (K rotation
@@ -2208,6 +2214,7 @@ impl R9Host {
             grant: hello.grant.clone(),
             caught_up,
             welcomed: parts.now.boot_ms,
+            ended: false,
         }));
         self.by_attachment.insert(attachment, handle.to_string());
         effects
@@ -2729,6 +2736,7 @@ impl R9Host {
             command,
             judged,
             elapsed_ms: parts.now.boot_ms.saturating_sub(channel.welcomed),
+            ended: channel.ended,
         });
     }
 
@@ -3010,6 +3018,7 @@ impl R9Host {
             return;
         };
         let (channel_id, welcomed) = (channel.channel.channel_id(), channel.welcomed);
+        let ended = channel.ended;
         let judge = |request: &CommandsRequest| {
             let principal = &authority.principal;
             let (DeviceList::Open { m, .. }, Principal::Native { device_id }) =
@@ -3036,6 +3045,11 @@ impl R9Host {
         let judged = CommandsRequest::decode(plain)
             .map_err(commands::Refusal::Invalid)
             .and_then(|request| judge(&request).map(|by| (request, by)));
+        // At once, and whatever becomes of the request: nothing that is read
+        // after it on an older connection may still run.
+        if matches!(judged, Ok((CommandsRequest::Open { .. }, _))) {
+            self.end_earlier_of_device(att);
+        }
         let calls = self.command_calls.iter();
         let waiting = calls.filter(|call| !call.request.only_stops()).count();
         let refusal = match judged {
@@ -3052,6 +3066,7 @@ impl R9Host {
                     request,
                     command,
                     elapsed_ms: parts.now.boot_ms.saturating_sub(welcomed),
+                    ended,
                 });
             }
         };
@@ -3067,18 +3082,22 @@ impl R9Host {
         calls.into()
     }
 
-    /// The attachments of `attachment`'s device that were there before it.
-    pub fn earlier_of_device(&self, attachment: &str) -> Vec<String> {
+    /// On the attachments of `attachment`'s device that were there before it no
+    /// statement counts from now on ([`Attached::ended`]).
+    fn end_earlier_of_device(&mut self, attachment: &str) {
         let Some(this) = self.attached(attachment) else {
-            return Vec::new();
+            return;
         };
-        self.by_attachment
-            .keys()
-            .filter(|&other| other != attachment)
-            .filter_map(|other| self.attached(other))
-            .filter(|a| a.authority.name() == this.authority.name() && a.welcomed <= this.welcomed)
-            .map(|a| a.attachment.clone())
-            .collect()
+        let (device, welcomed) = (this.authority.name(), this.welcomed);
+        for chan in self.chans.values_mut() {
+            if let Phase::Open(a) = &mut chan.phase
+                && a.attachment != attachment
+                && a.authority.name() == device
+                && a.welcomed <= welcomed
+            {
+                a.ended = true;
+            }
+        }
     }
 
     /// Whether `attachment` may see the owner's commands at the committed
