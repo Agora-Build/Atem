@@ -755,7 +755,8 @@ lease (appendix §G).
   - from Claude's screen: a dialog stands in the place of its input box. Once a
     request's dialog was up and the input box has been back for 2 s, the request
     is over, whatever ended it: a yes, a no with words, `/clear`, a turn stopped
-    from an app;
+    from an app. The main agent's next request ends the one before at once, when
+    the box was there in between;
   - from the result of a question or a plan, which closes its card at once;
   - when Claude's main agent, whose call it was, finishes its turn.
 

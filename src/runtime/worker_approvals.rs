@@ -102,6 +102,9 @@ const LEFTOVER: Duration = Duration::from_secs(60);
 /// was in its place counts as answered. Between two dialogs, and while the
 /// screen is drawn, it may show for less.
 pub const BOX_BACK: Duration = Duration::from_secs(2);
+/// The input box was on the screen so shortly before the main agent's next
+/// request that the dialog before it had made way for the box.
+const JUST_BEFORE: Duration = Duration::from_secs(1);
 /// How long a request of Claude's waits without a dialog, with the input box on
 /// the screen: a background agent's is drawn only once the hook has ended.
 const NEVER_SHOWN: Duration = Duration::from_secs(10 * 60);
@@ -230,6 +233,8 @@ struct Waiting {
     hinted: bool,
     /// Claude: a dialog that may be its own was on the screen since it came.
     shown: bool,
+    /// When the input box was last seen after that, with no dialog.
+    boxed: Option<Instant>,
     /// Since when its hook counts as ended.
     hook_ended: Option<Instant>,
     state: State,
@@ -740,6 +745,9 @@ impl Approvals {
             self.box_since = None;
             return Vec::new();
         }
+        for w in self.waiting.values_mut().filter(|w| w.shown) {
+            w.boxed = Some(Instant::now());
+        }
         let back = self.box_back;
         if self.box_since.get_or_insert_with(Instant::now).elapsed() < back {
             return Vec::new();
@@ -968,7 +976,9 @@ impl Approvals {
         }
         new.sort();
         for id in new {
-            out.extend(self.open(&id, connected));
+            let asked = self.open(&id, connected);
+            out.append(&mut self.queued);
+            out.extend(asked);
         }
         // Decisions the hooks took, before any evidence is weighed.
         let decided: Vec<(String, bool, Option<String>)> = self
@@ -1062,6 +1072,16 @@ impl Approvals {
             }
         }
         let asked = request.is_some();
+        // The main agent asks for one thing after the other: when it goes on to the
+        // next one, what it asked before the box was there has its answer.
+        if request.as_ref().is_some_and(|r| r.main_session.is_some()) {
+            let before = |w: &Waiting| {
+                let boxed = w.boxed.is_some_and(|at| at.elapsed() < JUST_BEFORE);
+                boxed && w.main_agents()
+            };
+            let over = self.answered(true, before);
+            self.queued.extend(over);
+        }
         self.waiting.insert(
             id.to_string(),
             Waiting {
@@ -1075,6 +1095,7 @@ impl Approvals {
                 auto_rule: None,
                 hinted: false,
                 shown: false,
+                boxed: None,
                 hook_ended: None,
                 state: State::Open,
             },

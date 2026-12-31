@@ -754,6 +754,42 @@ fn a_hook_that_hangs_counts_as_ended() {
     hook.wait().unwrap();
 }
 
+/// After a no with words Claude asks again within the two seconds: the card before
+/// goes at once, but only when the main agent asks, and the box came in between.
+#[test]
+fn the_main_agents_next_request_closes_the_one_before() {
+    let s = Session::new();
+    let mut a = watcher(&s, Agent::Claude);
+    let mut hooks = Vec::new();
+    let mut ask = |a: &mut Approvals, id: &str, body: &str| {
+        hooks.push(s.fake_request(id, body));
+        a.poll(true, Vec::new())
+    };
+    ask(&mut a, "a", SECRET_BASH);
+    a.on_screen(MAIN, false);
+    assert_eq!(ask(&mut a, "b", SECRET_BASH).len(), 1, "no box in between");
+    a.on_screen(MAIN, false);
+    assert!(a.on_screen(None, true).is_empty());
+    assert_eq!(ask(&mut a, "c", &background("ls")).len(), 1, "a subagent");
+    // Its dialog is up before its request is read.
+    a.on_screen(MAIN, false);
+    let next = ask(&mut a, "d", SECRET_BASH);
+    let terminal = ApprovalCloseReason::AnsweredTerminal;
+    assert_eq!(next[..2], [closed("a", terminal), closed("b", terminal)]);
+    assert_eq!((next.len(), request_id(&next[2])), (3, "d".to_string()));
+    assert!(!a.stands("a") && a.stands("c") && a.stands("d"));
+    // The box was there long before.
+    a.on_screen(MAIN, false);
+    a.on_screen(None, true);
+    let long_ago = Instant::now().checked_sub(JUST_BEFORE);
+    a.waiting.get_mut("d").unwrap().boxed = long_ago;
+    assert_eq!(ask(&mut a, "e", SECRET_BASH).len(), 1);
+    for mut hook in hooks {
+        hook.kill().unwrap();
+        hook.wait().unwrap();
+    }
+}
+
 /// A permission for `command`, asked by a subagent.
 fn background(command: &str) -> String {
     serde_json::json!({"hook_event_name": "PermissionRequest", "session_id": "s1",
