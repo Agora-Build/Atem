@@ -810,6 +810,7 @@ impl<J: Journal> FakeRuntime<J> {
                             ApprovalDecision::AllowOnce => ApprovalCardState::Allowed,
                             ApprovalDecision::AllowAlways => ApprovalCardState::AlwaysAllowed,
                             ApprovalDecision::Deny => ApprovalCardState::Denied,
+                            ApprovalDecision::Answer => ApprovalCardState::Answered,
                         };
                         card.reason
                             .get_or_insert(ApprovalCloseReason::AnsweredRemote);

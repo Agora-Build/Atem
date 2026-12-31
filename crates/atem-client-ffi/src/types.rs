@@ -1523,6 +1523,8 @@ unit_enum! {
         AllowOnce,
         AllowAlways,
         Deny,
+        /// Answers Claude's questions.
+        Answer,
     }
 }
 
@@ -1530,7 +1532,8 @@ data_enum! {
     /// Something that happened on an attachment.
     pub enum ClientEvent {
         /// A session-v1 message (receipts, `lease_changed`, `sessions`,
-        /// approvals, errors with `re`, …): `op`, its `id`/`re`, the JSON.
+        /// approvals (`approval_request_read`), errors with `re`, …): `op`,
+        /// its `id`/`re`, the JSON.
         Session { op: String, id: String, re: Option<String>, json: String },
         /// What the registry did with a `sessions`/`session_changed`/
         /// approval message (`applied`, `stale_epoch`, …).

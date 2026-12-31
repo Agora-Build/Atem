@@ -29,6 +29,8 @@
 //!   `host.keys`) and who may call them;
 //! - [`creds`]: a host's credentials' ops (`cred_requests`, `cred_answer`,
 //!   `host_lock`, `unlock_begin`; designs/credentials.md, `host.creds`);
+//! - [`questions`]: Claude Code's questions and plans on an approval's card,
+//!   the answer to them, and its check against the card;
 //! - [`load`]: what is used of the host's machine, in percent (`load`);
 //! - [`commands`]: the owner's shell commands in a session's folder
 //!   (`commands_set`, `command_open`, `command_run`, `command_stop`,
@@ -51,6 +53,7 @@ pub mod items;
 pub mod keys;
 pub mod load;
 pub mod mark;
+pub mod questions;
 pub mod r9;
 pub mod revision;
 pub mod terminal;

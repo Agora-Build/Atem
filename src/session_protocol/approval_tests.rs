@@ -976,6 +976,8 @@ fn the_registry_client_keeps_pending_approvals_for_known_processes() {
         summary: String::new(),
         created_at: 0,
         always_rules: vec![],
+        questions: None,
+        plan: None,
     };
     assert_eq!(
         reg.on_message(&Op::ApprovalRequest(other.clone())),

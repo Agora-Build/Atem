@@ -4416,10 +4416,16 @@ impl<J: Journal> SessionHost<J> {
         } else {
             self.check_mutation(att, &self.sessions[&sid], b.lease_epoch)?;
         }
-        if let Some(answer) = &answer
-            && !self.answerable(&b.target, answer)
-        {
-            return Err(ErrorCode::StaleTarget);
+        if let Some(answer) = &answer {
+            if !self.answerable(&b.target, answer) {
+                return Err(ErrorCode::StaleTarget);
+            }
+            // The card stays: nothing is recorded.
+            let card = &self.approvals[&answer.approval_id].request;
+            if let Err(why) = card.check(answer) {
+                self.refused.detail = Some(why);
+                return Err(ErrorCode::InvalidRequest);
+            }
         }
         if kind == ReceiptKind::ApprovalRuleRevoke {
             let revoke = RuleRevoke::parse(&payload).map_err(|_| ErrorCode::UnsupportedVersion)?;
@@ -5164,6 +5170,8 @@ impl<J: Journal> SessionHost<J> {
             summary: info.summary,
             created_at: wall.min(MAX_SAFE_INTEGER),
             always_rules: info.always_rules,
+            questions: None,
+            plan: None,
         };
         self.approvals_opened += 1;
         self.approvals.insert(

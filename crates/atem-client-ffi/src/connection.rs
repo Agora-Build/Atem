@@ -40,6 +40,7 @@ use crate::encoding::{canonical_lossy, not_attached, signed, strict};
 fn moved() -> AtemError {
     AtemError::state("the connection changed while the provider was signing")
 }
+use crate::approvals::QuestionAnswer;
 use crate::commands::CommandRequest;
 use crate::credentials::CredSigned;
 use crate::error::{AtemError, Result};
@@ -866,8 +867,12 @@ impl ClientConnection {
         })
     }
 
-    /// An approval answer (no lease, r8 §G): `rule_id` only with
-    /// `AllowAlways`, `message` only with `Deny`.
+    /// An approval answer (no lease, r8 §G): `rule_id` exactly with
+    /// `AllowAlways`, `message` only with `Deny`, `answers` exactly with
+    /// `Answer`, one for each question in the card's order. Refused
+    /// (`Request`, its `detail` the host's words) when it doesn't fit the
+    /// card, while this connection holds the card; `question_answer_problem`
+    /// tells it question by question.
     #[allow(clippy::too_many_arguments)]
     pub fn submit_approval(
         &self,
@@ -877,6 +882,7 @@ impl ClientConnection {
         decision: ApprovalChoice,
         rule_id: Option<String>,
         message: Option<String>,
+        answers: Option<Vec<QuestionAnswer>>,
         now_ms: u64,
     ) -> Result<Outgoing> {
         let mut payload = json!({
@@ -885,6 +891,7 @@ impl ClientConnection {
                 ApprovalChoice::AllowOnce => "allow_once",
                 ApprovalChoice::AllowAlways => "allow_always",
                 ApprovalChoice::Deny => "deny",
+                ApprovalChoice::Answer => "answer",
             },
         });
         if let Some(rule_id) = rule_id {
@@ -892,6 +899,9 @@ impl ClientConnection {
         }
         if let Some(message) = message {
             payload["message"] = json!(message);
+        }
+        if let Some(answers) = answers {
+            payload["answers"] = crate::approvals::answers_json(answers);
         }
         wire::ApprovalAnswer::parse(&payload).map_err(|e| AtemError::malformed(&e))?;
         self.request(|a| {
