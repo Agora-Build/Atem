@@ -92,7 +92,7 @@ fn claude_approvals_end_to_end() {
     assert_eq!(request["tool"], "Bash", "{request}");
     assert_eq!(request["summary"], "touch allow-once.txt", "{request}");
     assert_eq!(request["process_gen"], generation.as_str());
-    let expires = rig.check_open_hint(&request, 600);
+    let expires = rig.check_open_hint(&request, 900);
     // The dialog is up in the terminal too.
     let from = rig.seen.len();
     let (_, rid) = rig.answer(
@@ -147,7 +147,7 @@ fn claude_approvals_end_to_end() {
         request["summary"], "touch denied.txt # [redacted]",
         "{request}"
     );
-    rig.check_open_hint(&request, 600);
+    rig.check_open_hint(&request, 900);
     let card_id = format!("approval-{aid}");
     assert!(!rig.has(|m| m["data"]["messageId"] == card_id.as_str()
         && m.to_string().contains("AKIAIOSFODNN7EXAMPLE")));

@@ -139,7 +139,7 @@ fn claude_request() -> Request {
 #[test]
 fn claude_allow_once_is_printed_exactly() {
     let r = claude_request();
-    let out = decision_output(&r, ApprovalDecision::AllowOnce, None, None).unwrap();
+    let out = decision_output(&r, ApprovalDecision::AllowOnce, None, None, None).unwrap();
     assert_eq!(
         claude_round(&out),
         r#"{"hookSpecificOutput":{"hookEventName":"PermissionRequest","decision":{"behavior":"allow"}}}"#
@@ -153,15 +153,21 @@ fn claude_allow_always_echoes_the_chosen_suggestion() {
     let rule = &r.info.always_rules[0];
     assert_eq!(rule.label, "Allow access to /tmp");
     assert_eq!(rule.scope, "this session only");
-    let out =
-        decision_output(&r, ApprovalDecision::AllowAlways, Some(&rule.rule_id), None).unwrap();
+    let out = decision_output(
+        &r,
+        ApprovalDecision::AllowAlways,
+        Some(&rule.rule_id),
+        None,
+        None,
+    )
+    .unwrap();
     assert_eq!(
         claude_round(&out),
         r#"{"hookSpecificOutput":{"hookEventName":"PermissionRequest","decision":{"behavior":"allow","updatedPermissions":[{"destination":"session","directories":["/tmp"],"type":"addDirectories"}]}}}"#
     );
     // Only an offered rule.
-    assert!(decision_output(&r, ApprovalDecision::AllowAlways, Some("r9-x"), None).is_none());
-    assert!(decision_output(&r, ApprovalDecision::AllowAlways, None, None).is_none());
+    assert!(decision_output(&r, ApprovalDecision::AllowAlways, Some("r9-x"), None, None).is_none());
+    assert!(decision_output(&r, ApprovalDecision::AllowAlways, None, None, None).is_none());
 }
 
 #[test]
@@ -172,14 +178,251 @@ fn claude_deny_carries_the_message() {
         ApprovalDecision::Deny,
         None,
         Some("not \"now\"\nuse the staging db"),
+        None,
     )
     .unwrap();
     assert_eq!(
         claude_round(&out),
         r#"{"hookSpecificOutput":{"hookEventName":"PermissionRequest","decision":{"behavior":"deny","message":"not \"now\"\nuse the staging db"}}}"#
     );
-    let plain = decision_output(&r, ApprovalDecision::Deny, None, None).unwrap();
+    let plain = decision_output(&r, ApprovalDecision::Deny, None, None, None).unwrap();
     assert!(plain.contains(r#""message":"Denied from Astation""#));
+}
+
+/// Claude Code's request for a question or a plan, as 2.1.358 sends it.
+fn asks(tool: &str, input: Value) -> Value {
+    json!({"session_id": "s-1", "hook_event_name": "PermissionRequest", "tool_name": tool,
+           "tool_input": input, "permission_suggestions":
+               [{"type": "setMode", "mode": "acceptEdits", "destination": "session"}]})
+}
+
+fn question(question: &str, labels: &[&str]) -> Value {
+    let options: Vec<Value> = labels
+        .iter()
+        .map(|l| json!({"label": l, "description": format!("Pick {l}")}))
+        .collect();
+    json!({"question": question, "header": "Drink", "options": options, "multiSelect": false})
+}
+
+/// What the hook tells Claude Code for `answers`, on `r`'s card.
+fn told(r: &Request, answers: &[QuestionAnswer]) -> Value {
+    let out = decision_output(r, ApprovalDecision::Answer, None, None, Some(answers)).unwrap();
+    let mut out: Value = serde_json::from_str(&out).unwrap();
+    assert_eq!(
+        out["hookSpecificOutput"]["hookEventName"],
+        "PermissionRequest"
+    );
+    out["hookSpecificOutput"]["decision"].take()
+}
+
+fn chosen(options: &[u32], text: Option<&str>) -> QuestionAnswer {
+    QuestionAnswer {
+        options: options.to_vec(),
+        text: text.map(str::to_string),
+    }
+}
+
+/// The shapes are those of the real Claude Code 2.1.358: the questions back as
+/// they came, and an answer for each under its text.
+#[test]
+fn an_answer_gives_claude_its_own_questions_back_with_the_chosen_labels() {
+    let mut several = question("What goes in it?", &["Milk", "Sugar", "Lemon"]);
+    several["multiSelect"] = json!(true);
+    several["options"][1]["preview"] = json!("a cup");
+    let input = json!({"questions": [question("Tea or coffee?", &["Tea", "Coffee"]), several],
+                       "metadata": {"source": "x"}});
+    let r = request(Agent::Claude, &asks(ASK, input.clone())).unwrap();
+    assert_eq!(r.info.summary, "Tea or coffee?");
+    assert!(r.info.always_rules.is_empty() && r.rules.is_empty() && r.info.plan.is_none());
+    let questions = r.info.questions.clone().unwrap();
+    assert_eq!(questions[0].header, "Drink");
+    assert!(!questions[0].multi_select && questions[1].multi_select);
+    assert_eq!(questions[1].options[1].label, "Sugar");
+    assert_eq!(questions[1].options[1].description, "Pick Sugar");
+
+    let with = |answers: Value| {
+        let mut input = input.clone();
+        input["answers"] = answers;
+        json!({"behavior": "allow", "updatedInput": input})
+    };
+    assert_eq!(
+        told(&r, &[chosen(&[1], None), chosen(&[0, 2], None)]),
+        with(json!({"Tea or coffee?": "Coffee", "What goes in it?": "Milk, Lemon"}))
+    );
+    let words = "Mint, but\n\tonly half a cup";
+    assert_eq!(
+        told(&r, &[chosen(&[], Some(words)), chosen(&[1], Some("rum"))]),
+        with(json!({"Tea or coffee?": words, "What goes in it?": "Sugar, rum"}))
+    );
+    // Not for what it can't answer.
+    let output = |decision, answers: Option<&[QuestionAnswer]>| {
+        decision_output(&r, decision, None, None, answers)
+    };
+    assert_eq!(output(ApprovalDecision::AllowOnce, None), None);
+    assert_eq!(output(ApprovalDecision::Answer, None), None);
+    let one = [chosen(&[1], None)];
+    assert_eq!(output(ApprovalDecision::Answer, Some(&one)), None);
+    let away = [chosen(&[1], None), chosen(&[3], None)];
+    assert_eq!(output(ApprovalDecision::Answer, Some(&away)), None);
+    assert!(output(ApprovalDecision::Deny, None).is_some());
+}
+
+#[test]
+fn a_yes_to_a_plan_gives_claude_its_own_input_back() {
+    let input = json!({"plan": "\n## Move the auth code\n1. Extract\tit\n",
+                       "planFilePath": "/p/plans/x.md"});
+    let mut r = request(Agent::Claude, &asks(PLAN, input.clone())).unwrap();
+    assert_eq!(r.info.summary, "## Move the auth code");
+    assert_eq!(
+        r.info.plan.as_deref(),
+        Some("## Move the auth code\n1. Extract\tit")
+    );
+    assert!(r.info.always_rules.is_empty() && r.info.questions.is_none());
+    let yes = |r: &Request| -> Value {
+        let out = decision_output(r, ApprovalDecision::AllowOnce, None, None, None).unwrap();
+        serde_json::from_str::<Value>(&out).unwrap()["hookSpecificOutput"]["decision"].take()
+    };
+    let asking = json!([{"type": "setMode", "mode": "default", "destination": "session"}]);
+    assert_eq!(
+        yes(&r),
+        json!({"behavior": "allow", "updatedInput": input, "updatedPermissions": asking})
+    );
+    // It asked less before the plan: Claude goes back to that mode by itself.
+    r.asks_less = true;
+    assert_eq!(yes(&r), json!({"behavior": "allow", "updatedInput": input}));
+    let deny = decision_output(&r, ApprovalDecision::Deny, None, Some("name it b"), None).unwrap();
+    assert!(deny.contains(r#""message":"name it b""#));
+    let answers = [chosen(&[0], None)];
+    assert!(
+        decision_output(&r, ApprovalDecision::Answer, None, None, Some(&answers)).is_none(),
+        "it asks no question"
+    );
+}
+
+/// Every text that comes from Claude fits the contract whatever it holds, with
+/// the secrets out before the cut; the answer goes with the untouched ones.
+#[test]
+fn long_texts_are_cut_on_the_card_only() {
+    let secret = "sk-proj-abcdef1234567890ABCDEF";
+    let long = |n: usize| format!("{secret} {}", "ü".repeat(n));
+    let label = long(200);
+    let input = json!({"questions": [{
+        "question": format!("a\r\nb\tc\u{1b}[1m {}", long(2000)),
+        "header": long(100),
+        "options": [{"label": label, "description": long(1000)}],
+    }]});
+    let r = request(Agent::Claude, &asks(ASK, input)).unwrap();
+    let q = &r.info.questions.as_ref().unwrap()[0];
+    assert!(q.question.starts_with("a\nb c [1m [redacted] ü") && q.question.ends_with('…'));
+    for (text, max) in [
+        (&q.question, MAX_QUESTION_BYTES),
+        (&q.header, MAX_HEADER_BYTES),
+        (&q.options[0].label, MAX_LABEL_BYTES),
+        (&q.options[0].description, MAX_DESCRIPTION_BYTES),
+    ] {
+        assert!(text.len() <= max && text.len() > max - 4, "{}", text.len());
+        assert!(text.contains("[redacted]") && !text.contains(secret));
+    }
+    assert!(!r.info.summary.contains('\n') && !r.info.summary.contains(secret));
+    assert_eq!(
+        atem_client::session::questions::validate(r.info.questions.as_deref(), None),
+        Ok(())
+    );
+    let given = told(&r, &[chosen(&[0], None)]);
+    let answers = given["updatedInput"]["answers"].as_object().unwrap();
+    assert_eq!(answers.values().next().unwrap(), &json!(label));
+
+    let plan = format!("{}\n{secret}", "a line\n".repeat(6000));
+    let r = request(Agent::Claude, &asks(PLAN, json!({"plan": plan}))).unwrap();
+    let shown = r.info.plan.clone().unwrap();
+    assert!(shown.len() <= MAX_PLAN_BYTES && shown.ends_with('…'));
+    assert_eq!(r.tool_input["plan"], json!(plan));
+}
+
+/// No card for a form the apps can't show: the terminal asks alone.
+#[test]
+fn a_question_that_does_not_fit_gets_no_card() {
+    let one = question("Which?", &["a", "b"]);
+    let many = |n: usize| -> Vec<Value> {
+        let q = |i| question(&format!("q{i}"), &["a"]);
+        (0..n).map(q).collect()
+    };
+    let changed = |path: &str, to: Value| {
+        let mut q = one.clone();
+        *q.pointer_mut(path).unwrap() = to;
+        json!({"questions": [q]})
+    };
+    let options = |n: usize| {
+        let labels: Vec<String> = (0..n).map(|i| format!("l{i}")).collect();
+        let labels: Vec<&str> = labels.iter().map(String::as_str).collect();
+        json!({"questions": [question("Which?", &labels)]})
+    };
+    let card = |input: &Value| request(Agent::Claude, &asks(ASK, input.clone())).is_some();
+    for (shown, input) in [
+        (true, json!({"questions": many(4)})),
+        (false, json!({"questions": many(5)})),
+        (false, json!({"questions": []})),
+        (false, json!({"questions": "Which?"})),
+        (false, json!({})),
+        (true, options(8)),
+        (false, options(9)),
+        (false, options(0)),
+        (
+            false,
+            json!({"questions": [question("Same?", &["a"]), question("Same?", &["b"])]}),
+        ),
+        (
+            true,
+            json!({"questions": [question("One?", &["a"]), question("Two?", &["a"])]}),
+        ),
+        (true, changed("/header", json!(""))),
+        (false, changed("/header", json!(7))),
+        (true, changed("/options/0/description", json!(""))),
+        (false, changed("/question", json!(" \n"))),
+        (false, changed("/options/1/label", json!(""))),
+        (false, changed("/options/1/label", json!("a"))),
+        (false, changed("/options/1", json!("b"))),
+        (false, changed("/multiSelect", json!("yes"))),
+    ] {
+        assert_eq!(card(&input), shown, "{input}");
+    }
+    let plan = |input| request(Agent::Claude, &asks(PLAN, input)).is_some();
+    assert!(plan(json!({"plan": "x"})));
+    assert!(!plan(json!({"plan": " \n"})) && !plan(json!({"plan": 7})) && !plan(json!({})));
+}
+
+/// The question's own `PostToolUse` says it was answered (2.1.358: the answers
+/// beside the questions, a plan's input empty), by the agent that asked only.
+#[test]
+fn a_question_knows_its_own_answer_from_the_terminal() {
+    let input = json!({"questions": [question("Tea?", &["Yes", "No"])]});
+    let r = request(Agent::Claude, &asks(ASK, input.clone())).unwrap();
+    let main = asker(&json!({"session_id": "s-1"}));
+    let sub = asker(&json!({"session_id": "s-1", "agent_id": "a-1"}));
+    let mut after = input;
+    after["answers"] = json!({"Tea?": "Yes"});
+    after["annotations"] = json!({});
+    assert!(r.answered_by(ASK, &after, main.as_ref()));
+    assert!(!r.answered_by(ASK, &after, sub.as_ref()));
+    assert!(!r.answered_by(ASK, &after, None));
+    let other = json!({"questions": [question("Coffee?", &["Yes", "No"])]});
+    assert!(!r.answered_by(ASK, &other, main.as_ref()));
+    let plan = request(Agent::Claude, &asks(PLAN, json!({"plan": "x"}))).unwrap();
+    assert!(plan.answered_by(PLAN, &json!({}), main.as_ref()));
+    assert!(!plan.answered_by(ASK, &after, main.as_ref()));
+}
+
+#[test]
+fn answers_are_shown_without_their_secrets() {
+    let secret = "use sk-proj-abcdef1234567890ABCDEF\nplease";
+    let shown = shown_answers(&[chosen(&[2], None), chosen(&[], Some(secret))]);
+    assert_eq!(
+        shown,
+        [
+            chosen(&[2], None),
+            chosen(&[], Some("use [redacted]\nplease"))
+        ]
+    );
 }
 
 #[test]
@@ -205,6 +448,63 @@ fn the_hook_gives_up_at_its_timeout_silently() {
         took >= Duration::from_millis(900) && took < Duration::from_secs(5),
         "{took:?}"
     );
+    no_decision_taken(s.path());
+}
+
+/// Past its first ten minutes the hook looks every two seconds, and still
+/// takes the decision and ends at the timeout.
+#[test]
+fn a_hook_that_waits_long_looks_less_often() {
+    let s = session();
+    let script = s.path().join(SCRIPT_NAME);
+    let soon = SCRIPT.replace("often=6000", "often=3");
+    assert_ne!(soon, SCRIPT);
+    fs::write(&script, soon).unwrap();
+    let run = |limit: u64| {
+        let script = shell_quote(&script.to_string_lossy());
+        spawn(
+            &format!("exec /bin/sh {script} claude {limit}"),
+            &[(ENV, s.path())],
+            "{}",
+        )
+    };
+    let started = Instant::now();
+    let child = run(60);
+    let id = wait_request(s.path());
+    std::thread::sleep(Duration::from_millis(600));
+    decide(s.path(), &id, "yes");
+    let (ok, stdout, stderr) = finish(child);
+    assert!(ok && stdout == "yes" && stderr.is_empty(), "{stderr}");
+    let took = started.elapsed();
+    assert!(took >= Duration::from_millis(1900), "{took:?}");
+    fs::remove_file(approvals_dir(s.path()).join(format!("req-{id}.json"))).unwrap();
+    let (ok, stdout, _) = finish(run(2));
+    assert!(ok && stdout.is_empty());
+}
+
+/// The clock decides how long the hook has waited, not its polls: after a
+/// machine's sleep it gives up at once.
+#[test]
+fn a_hook_ends_by_the_clock() {
+    let s = session();
+    let bin = s.path().join("bin");
+    fs::create_dir(&bin).unwrap();
+    let first = s.path().join("asked");
+    // `date`: a day later from the second time on.
+    let date = format!(
+        "#!/bin/sh\nif [ -e {0} ]; then echo 100086400; else : > {0}; echo 100000000; fi\n",
+        shell_quote(&first.to_string_lossy())
+    );
+    fs::write(bin.join("date"), date).unwrap();
+    use std::os::unix::fs::PermissionsExt;
+    fs::set_permissions(bin.join("date"), fs::Permissions::from_mode(0o755)).unwrap();
+    let path = format!("PATH={}:$PATH", shell_quote(&bin.to_string_lossy()));
+    let started = Instant::now();
+    let command = format!("export {path}; {}", claude_command(s.path()));
+    let (ok, stdout, stderr) = finish(spawn(&command, &[], "{}"));
+    assert!(ok && stdout.is_empty() && stderr.is_empty(), "{stderr}");
+    assert!(started.elapsed() < Duration::from_secs(20));
+    assert!(first.exists());
     no_decision_taken(s.path());
 }
 
@@ -363,7 +663,7 @@ fn codex_round_trip_with_the_stable_command() {
         decide(
             s.path(),
             &id,
-            &decision_output(&r, decision, rule_id, message).unwrap(),
+            &decision_output(&r, decision, rule_id, message, None).unwrap(),
         );
         let (ok, stdout, stderr) = finish(child);
         assert!(ok && stderr.is_empty());
@@ -375,7 +675,7 @@ fn codex_round_trip_with_the_stable_command() {
             }));
         }
     }
-    assert!(decision_output(&r, ApprovalDecision::AllowAlways, Some("r0-x"), None).is_none());
+    assert!(decision_output(&r, ApprovalDecision::AllowAlways, Some("r0-x"), None, None).is_none());
     // Outside Atem the stable command does nothing, even without the script.
     let (ok, stdout, stderr) = finish(spawn(&cmd, &[], &input));
     assert!(ok && stdout.is_empty() && stderr.is_empty());
@@ -487,7 +787,7 @@ fn rules_are_the_agents_own_allow_suggestions() {
     // The raw rule is echoed (the redaction is only for the card).
     let id = &r.info.always_rules[2].rule_id;
     assert!(id.starts_with("r5-"));
-    let out = decision_output(&r, ApprovalDecision::AllowAlways, Some(id), None).unwrap();
+    let out = decision_output(&r, ApprovalDecision::AllowAlways, Some(id), None, None).unwrap();
     assert!(out.contains("sk-proj-abcdef1234567890ABCDEF"));
     // Codex: never any rule.
     assert!(
@@ -615,7 +915,9 @@ fn a_file_change_never_offers_or_matches_a_session_rule() {
         let r = request(Agent::Codex, &v).unwrap();
         assert!(r.matcher.is_none() && r.session_rule.is_none(), "{patch}");
         assert!(r.info.always_rules.is_empty());
-        assert!(decision_output(&r, ApprovalDecision::AllowAlways, Some("s-x"), None).is_none());
+        assert!(
+            decision_output(&r, ApprovalDecision::AllowAlways, Some("s-x"), None, None).is_none()
+        );
     }
 }
 
@@ -630,7 +932,16 @@ fn a_session_rule_label_is_redacted_and_claude_gets_none() {
     // The matcher keeps the exact command (it never leaves the worker).
     assert!(matches!(&r.matcher, Some(m) if m.command.contains(secret)));
     // An allow_always naming another id is not deliverable.
-    assert!(decision_output(&r, ApprovalDecision::AllowAlways, Some("s-other"), None).is_none());
+    assert!(
+        decision_output(
+            &r,
+            ApprovalDecision::AllowAlways,
+            Some("s-other"),
+            None,
+            None
+        )
+        .is_none()
+    );
     // Claude keeps its own suggestions only.
     let claude = request(Agent::Claude, &v).unwrap();
     assert!(claude.matcher.is_none() && claude.session_rule.is_none());

@@ -20,6 +20,7 @@ fn info() -> ApprovalInfo {
         tool: "Bash".into(),
         summary: "npm test --secret-flag".into(),
         always_rules: Vec::new(),
+        ..Default::default()
     }
 }
 

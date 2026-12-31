@@ -66,9 +66,9 @@ const UNKNOWN_SIZE: (u16, u16) = (24, 80);
 pub const CHAT_WITHDRAWN: &str = "chat is not available for this agent";
 /// chat-v1 conversations must be reopened: another conversation was resumed.
 pub const CHAT_SWITCHED: &str = "the conversation was switched; reopen the chat";
-/// The note on a card still pending when a new broker took the session: it
-/// released every approval, so the agent asks in its terminal again.
-pub const CARD_RELEASED: &str = "Atem's runtime restarted; answer in the terminal";
+/// The note on a card whose approval ended while no broker ran: Claude Code's
+/// dialog was answered in the terminal, or Codex asks there.
+pub const CARD_ENDED: &str = "Atem's runtime restarted; look in the terminal";
 
 /// Who a write is for: local ones are reported in `Pumped`, the session
 /// host's (remote input, prompts, interrupts) through `take_results`.
@@ -717,14 +717,11 @@ impl BrokerSession {
     pub fn approval_decision(
         &self,
         request_id: &str,
-        decision: crate::session_protocol::wire::ApprovalDecision,
-        rule: Option<(String, super::worker_protocol::RuleGrant)>,
-        message: Option<String>,
+        answer: crate::session_protocol::wire::ApprovalAnswer,
+        grant: super::worker_protocol::RuleGrant,
     ) -> anyhow::Result<()> {
         match &self.worker {
-            Some(worker) if self.is_live() => {
-                worker.approval_decision(request_id, decision, rule, message)
-            }
+            Some(worker) if self.is_live() => worker.approval_decision(request_id, answer, grant),
             _ => anyhow::bail!("The session has ended"),
         }
     }
@@ -776,15 +773,6 @@ impl BrokerSession {
     pub fn confirm_approval_rules(&self, rule_ids: Vec<String>) -> anyhow::Result<()> {
         match &self.worker {
             Some(worker) => worker.confirm_approval_rules(rule_ids),
-            None => Ok(()),
-        }
-    }
-
-    /// After adoption: the approvals this broker knows; the worker answers
-    /// every other waiting hook "no decision".
-    pub fn known_approvals(&self, request_ids: Vec<String>) -> anyhow::Result<()> {
-        match &self.worker {
-            Some(worker) => worker.known_approvals(request_ids),
             None => Ok(()),
         }
     }
@@ -1423,18 +1411,28 @@ impl BrokerSession {
             // For the session host (`take_approvals`).
             WorkerMsg::ApprovalRequest {
                 request_id,
+                approval_id,
+                waited_ms,
                 tool,
                 summary,
                 always_rules,
+                questions,
+                plan,
             } => {
                 let info = crate::session_protocol::host::ApprovalInfo {
+                    approval_id,
                     tool,
                     summary,
                     always_rules,
+                    questions,
+                    plan,
                 };
                 if self.state == SessionState::Running {
-                    self.approval_events
-                        .push(ApprovalEvent::Request { request_id, info });
+                    self.approval_events.push(ApprovalEvent::Request {
+                        request_id,
+                        waited_ms,
+                        info,
+                    });
                 } else if let Some(worker) = &self.worker {
                     let _ = worker.release_approval(&request_id);
                 }
@@ -1476,6 +1474,7 @@ impl BrokerSession {
                 chat_v1,
                 reason,
                 unavailable,
+                waiting,
             } => {
                 // The worker's chat session goes on here; open conversations
                 // (none for a fresh broker) reload it.
@@ -1500,9 +1499,9 @@ impl BrokerSession {
                 snapshot.history = all;
                 self.chat = ChatSession::restore(self.process_gen.clone(), snapshot);
                 self.task_marks_due = true;
-                // This broker released every approval the worker held for
-                // the previous one: their cards say so (here and there).
-                for message in self.chat.close_pending_cards(CARD_RELEASED) {
+                // Approvals that ended while no broker listened: their cards
+                // say so (here and there).
+                for message in self.chat.close_pending_cards(&waiting, CARD_ENDED) {
                     if let Some(worker) = &self.worker {
                         let _ = worker.chat_card(message);
                     }

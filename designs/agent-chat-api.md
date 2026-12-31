@@ -274,6 +274,9 @@ Message parts (`kind`):
  "always_rules":[],"state":"auto_allowed","rule_id":"s-0123456789abcdef"}
 ```
 
+Claude's questions and plans come as approval parts with `questions` or `plan`,
+and an answered question with `answers` too (section 5.6).
+
 An approval part may also carry `reason` (every final card, r8
 `approval.card_reason`: the `approval_closed` reason, e.g. `answered_remote`
 on an `allowed` card), `rule_id` (an `auto_allowed` card: the Atem
@@ -607,7 +610,7 @@ Answering needs `control`, never the lease (r8 `approval.lease_free`).
 A chat card is an assistant message `approval-<approval_id>` with one `approval`
 part (section 2.3). When its state changes the whole message is sent again with
 the same `messageId`: replace it. `state`: `pending`, `allowed`,
-`always_allowed`, `denied`, `answered_terminal`, `expired`, `closed`, and
+`always_allowed`, `denied`, `answered`, `answered_terminal`, `expired`, `closed`, and
 `auto_allowed` (final on arrival: an Atem session rule allowed the request
 without asking; nothing to answer, section 5.5).
 
@@ -636,8 +639,8 @@ A `kind:"approval"` submission, from chat with `approval` in place of `text`:
 ```
 
 - `decision`: `allow_once`, `allow_always` (needs `rule_id` from the card's
-  `always_rules`), `deny` (optional `message`, <= 512 bytes, handed to the agent
-  with the denial). `rule_id` only with `allow_always`; `message` only with
+  `always_rules`), `deny` (optional `message`, <= 2048 bytes, handed to the agent
+  with the denial), `answer` (section 5.6). `rule_id` only with `allow_always`; `message` only with
   `deny`; anything else is refused. A submit carries `text` or `approval`, never both.
   `message` (owner decision 2026-11-08, #129) is
   accepted only from a principal that also holds `prompt` (a native member
@@ -664,7 +667,7 @@ A `kind:"approval"` submission, from chat with `approval` in place of `text`:
 
 `answered_remote`, `answered_terminal`, `interrupted`, `timed_out`,
 `released` (Atem gave the prompt back: for Codex any input first releases the
-hook, and that input is consumed; or the runtime restarted), `process_ended`.
+hook, and that input is consumed; or its runtime restarted), `process_ended`.
 Lease changes never close an approval; a takeover keeps it pending, and an
 answer from the previous holder is still admitted (the epoch is ignored).
 The final card carries the reason as `reason`.
@@ -673,10 +676,9 @@ The final card carries the reason as `reason`.
 
 The host sends the relay (not you) sealed `push_hint`/`push_seen` messages
 (appendix "r9", §R9.9); relays and apps use them for push notifications. A
-hint's `expires_at` is when the agent gives up
-(Claude 600 s, Codex 300 s). Best effort: approvals pending across a broker
-restart are released without a resolved hint, so a notification may linger and
-a tap returns `stale_target`.
+hint ends when the agent gives up, and after 15 minutes at the latest: Claude
+waits on for 24 hours, and the approval stays in the app. Best effort: a
+notification may linger, and a tap on it then returns `stale_target`.
 
 ### 5.5 Differences and work in progress
 
@@ -715,6 +717,23 @@ a tap returns `stale_target`.
   normal card), and rules of another identity (`atem unpair` then
   `atem pair`, another account or device) are dropped, not listed again.
 
+### 5.6 Questions and plans
+
+When Claude asks the person something (`AskUserQuestion`) or shows its plan
+(`ExitPlanMode`), the card carries it: `questions` or `plan` (session-v1 §6a
+"Questions and plans" has the fields, their bounds and the answer's form). Show
+a question's options as choices, with a text field for the person's own words if
+the principal holds `prompt`; show a plan as Markdown.
+
+- A question: `"approval":{"approval_id":"…","decision":"answer",
+  "answers":[{"options":[1]}]}`, one entry for each question, in order. Several
+  options only with `multi_select`. `allow_once` is refused `invalid_request`.
+- A plan: `allow_once` is the yes; what the person wants changed goes as the
+  `message` of a `deny`, and Claude plans again.
+- `deny` without a `message`: the person doesn't answer.
+- `invalid_request` leaves the card pending, its `detail` says what doesn't fit.
+- The final card's state is `answered` with the `answers`, `allowed` or `denied`.
+
 ## 6. Per-agent differences
 
 | | Claude Code | Codex |
@@ -729,7 +748,7 @@ a tap returns `stale_target`.
 | Approval `waiting` | from Notification and open approvals | only from approvals this session has open (no native event) |
 | A message written during a turn (sent with `deliver: "queue"`, or typed in the terminal) | queued: during a tool, a message **in the running turn** (answered in the same reply); during text, **a turn of its own** once the turn ends (for a sent one the status stays `working` across that end; those queued together may come back as one entry, shown as one message each) | steered **into the running turn** (answered in the same reply) |
 | What makes a message wait while the agent works (reason `question`: an Enter would answer it) | `AskUserQuestion`/`ExitPlanMode` (hooks and screen) | `request_user_input`, "Implement this plan?", the rate-limit model switch, the permissions and network-access requests, sending input to a terminal (screen only, 0.173's UI strings) |
-| `expires_at` | 600 s | 300 s |
+| An approval waits, its card pending | at most 24 h, also over a restart of the runtime | 300 s |
 
 A message written during a turn shows as the user's, `origin: "remote"` with
 the submit's `requestId` (`"local"` when typed in the terminal), where
@@ -807,7 +826,7 @@ the bot.
   Do not echo your own prompt back: its user `message` has `origin:"remote"`
   and your `requestId`.
 - Approval card -> a message with buttons (Allow once, Deny, and one button per
-  `always_rules` entry when present). A click is an approval submit (no
+  `always_rules` entry when present; for a question one button per option). A click is an approval submit (no
   lease); edit the message when the card state changes (`allowed`,
   `denied`, `answered_terminal`, ...). Authorize who may click: the bot's
   attachment has `control`, so any click acts with it.
@@ -872,11 +891,13 @@ Ops: the channel's `hello` (`revision: 9`), `list`, chat `open`/`submit` or sess
   closed); 500 messages / 8 MiB kept per agent process; 64 in-flight requests per
   attachment; inbound chat/session messages 1 MiB (larger are dropped with an
   `unsupported_version` error); `receipt_query` 64 ids; 16 pending approvals per
-  session; deny `message` 512 bytes.
+  session; deny `message` 2048 bytes; questions, plans and their answers:
+  session-v1 §6a.
 - No semantic turn-completion signal beyond the agent's own turn end; no
   reasoning; no Discord adapter in Atem (the bridge above is yours).
-- Approvals do not survive a broker restart. Their cards stay in history; one
-  still pending becomes `closed` with the note "Atem's runtime restarted;
-  answer in the terminal". Atem session rules survive, inactive until the new
+- A restart of the runtime: Claude's approvals wait on, with the same
+  `approval_id` and card; Codex's end (session-v1 §6a). A card whose request
+  ended meanwhile becomes `closed` with the note "Atem's runtime restarted; look
+  in the terminal". Atem session rules survive, inactive until the new
   host confirms them (section 5.5). Chat history (500 messages / 8 MiB)
   survives a broker restart whole.

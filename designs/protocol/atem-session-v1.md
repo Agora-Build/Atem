@@ -56,8 +56,8 @@ the runtime host. The shared fixtures and where they run: [README.md](README.md)
 | Counters (`host_trust_gen`, `lease_epoch`, `runtime_epoch`, `seq`) | JSON integers 0 ≤ n ≤ 2^53−1; a value that would exceed it is refused (`error{code:"unsupported_version"}` for peers, fatal for the host's own counters: it stops admitting and asks for re-pairing) — never wraps |
 | Times | integer milliseconds since the Unix epoch; **display/estimation only** — authority uses monotonic clocks (§5) |
 | Digest | SHA-256, lowercase hex, 64 chars |
-| Bounds | message ≤ 1 MiB after decoding; `payload` ≤ 64 KiB canonical; prompt text ≤ 32 768 bytes; `receipt_query.request_ids` ≤ 64; `detail` ≤ 512 bytes; ≤ 64 in-flight requests per attachment (excess → `busy`; a message that waits, §J, is none); approvals (§6a): `tool` 1–128 bytes, `summary` ≤ 512 bytes, ≤ 8 `always_rules`, rule `label`/`scope` 1–256 bytes each, deny `message` ≤ 512 bytes; a prompt's files: §6 "Files" |
-| Display text | approval `tool`, `summary`, rule `label`/`scope` are one line: no control characters (C0, DEL, C1); a deny `message` may contain `\n` and no other control character |
+| Bounds | message ≤ 1 MiB after decoding; `payload` ≤ 64 KiB canonical; prompt text ≤ 32 768 bytes; `receipt_query.request_ids` ≤ 64; `detail` ≤ 512 bytes; ≤ 64 in-flight requests per attachment (excess → `busy`; a message that waits, §J, is none); approvals (§6a): `tool` 1–128 bytes, `summary` ≤ 512 bytes, ≤ 8 `always_rules`, rule `label`/`scope` 1–256 bytes each, deny `message` ≤ 2048 bytes, questions and plans: §6a; a prompt's files: §6 "Files" |
+| Display text | approval `tool`, `summary`, rule `label`/`scope` are one line: no control characters (C0, DEL, C1); a deny `message` may contain `\n` and `\t` and no other control character; questions, plans and their answers: §6a |
 | Unknown fields | ignored; unknown `v` → `unsupported_version` |
 | Parsing | bounds checked before allocation; duplicate object keys, non-integer numbers where integers are required, and out-of-range values are rejected |
 
@@ -443,7 +443,7 @@ Kinds and payloads (v1):
 | `prompt` | `{"text": string, "files"?: [file_id]}` ("Files" below) | the provider confirms the turn ended (chat-v1 `complete`); `detail` is the turn's outcome, `"done"` or `"interrupted"`. A command of the agent's own (`/`): once it was typed ([../agent-chat-api.md](../agent-chat-api.md) §3.7) |
 | `interrupt` | `{}` | the provider reports the turn interrupted, or the turn was already over (`detail`); while a command's menu is open, the menu closed |
 | `stop` | `{}` | the agent process exits |
-| `approval` | `{"approval_id", "decision", "rule_id"?, "message"?}` (§6a) | the agent reports it applied the decision |
+| `approval` | `{"approval_id", "decision", "rule_id"?, "message"?, "answers"?}` (§6a) | the agent reports it applied the decision |
 | `approval_rule_revoke` | `{"rule_id"}` (§6a; needs `control`, not the lease) | the runtime dropped the rule |
 | `model` | `{"model": string}`, exactly, a model name (feature `session.model`; scope op `prompt`; needs the lease) | the host wrote `/model <name>` and Enter; no `detail` ([../agent-auth.md](../agent-auth.md) §5) |
 
@@ -618,9 +618,9 @@ lease (appendix §G).
 
 | op | dir | fields |
 |---|---|---|
-| `approval_request` | H→C | `approval_id` (UUID), `session_id`, `process_gen`, `tool`, `summary`, `created_at`, `always_rules: [{rule_id, label, scope}]` |
+| `approval_request` | H→C | `approval_id` (UUID), `session_id`, `process_gen`, `tool`, `summary`, `created_at`, `always_rules: [{rule_id, label, scope}]`, and `questions` or `plan` when the agent asks one (below) |
 | `approval_closed` | H→C | `approval_id`, `reason`: `answered_remote`, `answered_terminal`, `interrupted`, `timed_out`, `released`, `process_ended` |
-| `submit` | C→H | §6 with `kind:"approval"`, `payload: {approval_id, decision, rule_id?, message?}` |
+| `submit` | C→H | §6 with `kind:"approval"`, `payload: {approval_id, decision, rule_id?, message?, answers?}` |
 | `approval_rules` | H→C | `session_id`, `process_gen`, `rules: [{rule_id, label, scope}]` (≤ 32) |
 | `submit` | C→H | §6 with `kind:"approval_rule_revoke"`, `payload: {rule_id}`; `control` only, `lease_epoch` optional and ignored |
 
@@ -647,6 +647,49 @@ lease (appendix §G).
   Allow once and Deny only). For an agent whose hook can't take a persistent
   decision (Codex) the host offers one Atem session rule instead (below).
   Bounds §1.
+- **Questions and plans.** Claude Code's `AskUserQuestion` and `ExitPlanMode`
+  come as approvals too. Their card has one of two more fields, never both and
+  never `null`, and `always_rules: []`:
+
+| field | bounds |
+|---|---|
+| `questions` | 1 to 4 of `{header, question, multi_select, options}` |
+| `header` | the topic in a word or two: 0–64 bytes, one line |
+| `question` | 1–2048 bytes, may contain `\n` |
+| `multi_select` | `true`: any number of options may be chosen |
+| `options` | 1 to 8 of `{label, description}`: `label` 1–256 bytes, one line; `description` 0–1024 bytes, may contain `\n` |
+| `plan` | the plan, in Markdown: 1–32 768 bytes, may contain `\n` and `\t` |
+
+  ```json
+  {"approval_id":"88888888-…","tool":"AskUserQuestion","summary":"Which tests should run?",…,
+    "always_rules":[],"questions":[{"header":"Tests","question":"Which tests should run?",
+    "multi_select":true,"options":[{"label":"Unit tests","description":"About a minute"},
+    {"label":"Program tests","description":""}]}]}
+  {"approval_id":"88888888-…","decision":"answer","answers":[{"options":[0],"text":"and clippy"}]}
+  ```
+
+  `summary` is the first question, or the plan's first line that isn't empty.
+  Secrets are taken out of every text; one over its bound is cut at a
+  character's edge and ends with `…`. The agent gets its own texts back, whole.
+  The terminal asks alone, without a card, when a card couldn't show all there
+  is to choose or an answer couldn't name it: more questions or options than the
+  bounds, none of either, an empty question, label or plan, two questions with
+  the same text, two options of a question with the same label, or a form the host
+  doesn't know.
+
+  A question is answered with `decision: "answer"` and `answers`, one `{options,
+  text?}` for each question in the card's order. `options` holds the numbers of
+  the chosen options, from 0, rising. `text` is the person's own words: 1–2048
+  bytes, no control character but `\n` and `\t`, left out when there are none.
+  Without `multi_select` an answer is one option or a text; with it any options,
+  a text or both, but not nothing. A yes to a plan is `allow_once` and gives no
+  more rights than there were before the plan: the host sets Claude's mode
+  `default` with it. Only when the last prompt that wasn't sent in plan mode was
+  sent in a mode that asks less (`auto`, `acceptEdits`, `bypassPermissions`), it
+  sets none, and Claude goes back to that mode by itself. (Known limit: no hook
+  tells the host of a switch to `default` after which no prompt was sent before
+  plan mode.) `deny` refuses either; a wish for the plan is its `message`. The app and the host
+  check an answer against its card with one function of the shared core.
 - **Recipients.** `approval_request` and `approval_closed` go to every
   attachment subscribed by `list` with `control` (a view-only attachment
   gets neither); after each `sessions` snapshot the pending ones are sent
@@ -660,14 +703,19 @@ lease (appendix §G).
   credentials, device tokens, delivery and the notification UI. A push never
   blocks or changes an approval.
 - **Payload** (strict; anything else is `unsupported_version`): `approval_id`
-  a UUID; `decision` one of `allow_once`, `allow_always`, `deny`; `rule_id`
-  present iff `allow_always` (an opaque id); `message` only with `deny` (≤ 512
-  bytes; given to the agent with the denial; its sender needs `prompt`, §G). No
-  other field. The binding's `lease_epoch` is optional and ignored.
+  a UUID; `decision` one of `allow_once`, `allow_always`, `deny`, `answer`;
+  `rule_id` present iff `allow_always` (an opaque id); `message` only with `deny`
+  (given to the agent with the denial; its sender needs `prompt`, §G); `answers`
+  present iff `answer`, with 1 to 4 entries that some card could take. No other
+  field. The binding's `lease_epoch` is optional and ignored.
 - **Admission**, in order: §G. An approval that isn't pending for exactly the
   binding's `session_id` and `process_gen` (closed, answered or unknown: a late
   tap on a resolved notification) is `stale_target`: nothing recorded, nothing
-  handed over.
+  handed over. An answer that doesn't fit its card (`answer` where no question
+  is asked, `allow_once` for a question, another number of answers, an option
+  that isn't there, more than one choice without `multi_select`) is
+  `invalid_request` with the reason as `detail`: nothing recorded, and the
+  approval stays pending.
 - **Lifecycle of the receipt:**
 
 | state | when |
@@ -675,38 +723,60 @@ lease (appendix §G).
 | `accepted` | admitted and durable (§6) |
 | `executing` | durable, then the approval closes for every attachment with `control` (`approval_closed{answered_remote}`, push resolved) and the decision is handed to the agent's waiting prompt |
 | `completed` | the agent reported it applied the decision |
-| `rejected` | the approval closed before the hand-off (e.g. an `accepted` answer after a restart: approvals don't survive one), or the decision could not be handed over |
+| `rejected` | the approval closed before the hand-off, the runtime restarted before it, or the decision could not be handed over |
 | `outcome_unknown` | the terminal's answer and the remote answer crossed (`detail:"the terminal answered too; which answer won is unknown"`), the agent ended (`"agent exited"`), or it never confirmed (`"the agent did not confirm the decision"`) |
 
+- **How long it waits.** Claude's request 24 h, its dialog in the terminal
+  beside the card. A background agent's dialog comes to the terminal only after
+  the wait: 10 minutes, and the input box on the screen, or the prefix and `a`
+  there (below). Until then it is answered from an app. Codex's 300 s: it shows
+  its dialog only afterwards. An answer in the last seconds is `rejected`.
 - **Closing without the remote answer** (`approval_closed`, the card goes
   away, push resolved): `answered_terminal` (answered in the agent's own
-  prompt first; the agents name no call in their permission request, so a
-  tool result never ends a wait: Atem learns it when the local user presses
-  the prefix, then `a`, from a dismissal, or when Claude's main agent, whose
-  call it was, finishes its turn), `interrupted` (Esc in Codex, or the hook was
-  killed), `timed_out`
-  (the hook's limit), `released` (Atem gave the prompt back to the agent:
+  prompt first, below), `interrupted` (Esc or a plain no there, or the hook was
+  killed),
+  `timed_out` (the wait above), `released` (Atem gave the prompt back to the agent:
   input reached a Codex session, which hides its prompt while the hook
   waits, so any input — local, or the lease holder's — first answers the
   hook "no decision"; that input is consumed, never written, since the user
   never saw the dialog it brings back: a remote `input` is answered
   `written` with an error, a prompt or interrupt is `rejected`, and input
   after it is consumed too while the released hooks still run, at most
-  500 ms; or the runtime restarted), `process_ended` (the process
+  500 ms; or the runtime of a Codex session ended; or the host got another
+  identity), `process_ended` (the process
   exited, was replaced, or the session closed or was removed).
   `answered_remote` is the host's own reason; the runtime reports the
   others.
+- **Answered in the terminal.** The agents name no call in their permission
+  request, so a permission's tool result ends no wait. Atem learns of the
+  answer:
+  - from the local user: the prefix, then `a`;
+  - in Codex from a dismissal ([agent-chat-host.md](../agent-chat-host.md),
+    "Status");
+  - from Claude's screen: a dialog stands in the place of its input box. Once a
+    request's dialog was up and the input box has been back for 2 s, the request
+    is over, whatever ended it: a yes, a no with words, `/clear`, a turn stopped
+    from an app. The main agent's next request ends the one before at once, when
+    the box was there in between;
+  - from the result of a question or a plan, which closes its card at once;
+  - when Claude's main agent, whose call it was, finishes its turn.
+
+  Claude's dialog says whether a subagent asks, not which one. So the screen
+  closes a subagent's card only when no other subagent waits. A card may close
+  late. It never closes while its dialog waits.
 - **A takeover keeps the approval**: it moves the lease, and the approval stays
   pending.
 - **Hand-off deadline.** A handed-off answer the agent hasn't confirmed
-  within 630 s (above Claude Code's 600 s hook timeout) becomes
+  within 630 s becomes
   `outcome_unknown` ("the agent did not confirm the decision"), which frees
   its in-flight slot. A decision that could not be handed over (`rejected`)
   also releases the waiting prompt ("no decision").
-- **Broker restart.** Approvals live in the broker's memory only. After a
-  restart the broker tells each adopted worker which approvals it knows
-  (none), so the worker answers "no decision" to every waiting hook, and an
-  `accepted` answer is `rejected` (the approval closed before the hand-off).
+- **Restart of the runtime.** Claude's dialog doesn't depend on the runtime, so
+  its request waits on in the session's worker. The new runtime opens it again
+  as the same approval, with its `approval_id`, `created_at` and card. A card
+  whose request ended meanwhile is `closed`. A Codex request gets "no decision"
+  when the runtime ends, and Codex shows its dialog. An `accepted` answer that
+  wasn't handed over is `rejected`; the card can be answered again.
 - A later answer to a closed approval is `stale_target` and is never applied;
   a duplicate of the answer that was handed over returns its receipt.
 - Local input to Claude needs no release (its dialog stays visible; first
@@ -778,9 +848,10 @@ lease (appendix §G).
 - **chat-v1 card.** A chat-v1 conversation shows each approval of its session
   as an assistant `message` (`messageId` `approval-<approval_id>`) with one
   part `{id:"approval", kind:"approval", approval_id, tool, summary,
-  always_rules, state}`; `state` is `pending`, then `allowed`,
-  `always_allowed`, `denied` (answered remotely: set when the answer is
-  handed over), `answered_terminal`, `expired` (timed out), or `closed`
+  always_rules, questions?, plan?, state, answers?}`; `state` is `pending`, then
+  `allowed`, `always_allowed`, `denied`, `answered` (answered remotely: set when
+  the answer is handed over; `answered`, a question's, comes with its `answers`
+  as they were sent, secrets taken out), `answered_terminal`, `expired` (timed out), or `closed`
   (interrupted, released, the process ended, or a remote answer the agent
   didn't take or whose outcome is unknown, including at the 630 s hand-off
   deadline); `auto_allowed` is a request a session rule allowed without asking,
@@ -982,7 +1053,8 @@ and lookups:
   turn arrive live.
 - **Bounds** (every page, lookups included): ≤ 50 messages, ≤ 256 KiB of
   content (message bytes as counted by `ChatSession`: the message's ids,
-  each part's text and id plus 64 bytes per part, 1 KiB per approval card,
+  each part's text and id plus 64 bytes per part, 1 KiB per approval card
+  and the texts of its questions, plan and answers,
   a task turn's `task_id` and `prompt` plus 64 bytes),
   and ≤ 1 MiB serialized (the sum of the page's envelopes, its
   `history_end` included, so Astation can return it as one body;
@@ -1347,17 +1419,17 @@ already gone, so the old epoch is `stale_lease`.
 Answering a permission prompt is a decision about that prompt, not writer
 coordination: it doesn't need the lease and never moves it.
 
-- **Payload** (strict): `{approval_id, decision, rule_id?, message?}`.
+- **Payload** (strict): `{approval_id, decision, rule_id?, message?, answers?}`.
   `acquire` is refused `unsupported_version`, with no effect: in the payload or
   beside it (§F's submit field). The binding's `lease_epoch` is optional and
   ignored, as for `approval_rule_revoke`: a stale epoch or someone else's
   isn't refused. chat-v1 answers (`submit` with `approval`) follow the same
   rules.
-- **`message` needs `prompt`** (#129). The text of a `deny` reaches the agent as
+- **Own words need `prompt`** (#129). The text of a `deny` reaches the agent as
   the denial reason (the hook prints `{"behavior":"deny","message":…}`, and
   Claude Code shows the model that message:
   [account-trust.md](../account-trust.md) §6a). Without this rule any principal
-  that may answer approvals could attach up to 512 bytes of its own words,
+  that may answer approvals could attach up to 2 KiB of its own words,
   including one that holds `approval` but not `prompt` (a scoped service, a
   browser grant), which would turn approvals into a prompt channel. A `deny`
   carrying `message` is admitted only from a principal that also holds `prompt`:
@@ -1371,13 +1443,16 @@ coordination: it doesn't need the lease and never moves it.
   the op scope check (R9.6) and comes after it, so a principal without
   `approval` is still `forbidden`; it applies to the session-v1 and the chat-v1
   form alike. The refusal's `detail` is `deny text needs the prompt permission`
-  (session `error`). Clients show no text field to such principals.
+  (session `error`). The same holds for a `text` in `answers`, whose refusal's
+  `detail` is `own words need the prompt permission`; options alone need no
+  `prompt`. Clients show no text field to such principals.
 - **Admission**, in order: a duplicate `request_id` returns its receipt
   (view only); `control` → `forbidden` (a verified attachment with
   `control`; view-only ones get no card and can't answer); a session that
   accepts work → `session_closed`; the approval pending for exactly the
   binding's `session_id` and `process_gen`, and an `allow_always`
-  `rule_id` it offered, else `stale_target`. No lease check of any kind.
+  `rule_id` it offered, else `stale_target`; an answer that fits its card, else
+  `invalid_request` (§6a). No lease check of any kind.
 - **Never moves the lease.** No grant, takeover, renewal or release, no
   `lease_changed`, no `session_changed`. The holder keeps its epoch and
   deadline, and its queued input isn't fenced. A non-holder's answer is
@@ -2036,7 +2111,8 @@ control records: `r9-vectors-host-work-control`; the envelopes and results,
 `r9-vectors-host-envelope`; account Credentials:
 `designs/protocol/fixtures/credentials/credentials-v1.json`; credential requests
 and the machine proof: `credentials/cred-requests-v1.json`; the owner's
-commands: `session/commands-v1.json`; unlock custody:
+commands: `session/commands-v1.json`; approvals with questions and plans:
+`session/approvals-v1.json`; unlock custody:
 `designs/protocol/fixtures/custody/custody-v1.json`; K rotation v2:
 `designs/protocol/fixtures/keys/keys-v1.json`.
 
@@ -4224,9 +4300,11 @@ Open envelope (signed by `host_channel_key`):
   dominates it: once a resolved is accepted, an open for that approval
   is ignored, whatever order they arrive in.
 - `created_at` is the approval's creation on Atem's clock and
-  `expires_at` = `created_at` + the hook's wait (Claude 600 s, Codex
-  300 s); both immutable: retries and reconnects resend the same signed
-  bytes.
+  `expires_at` = `created_at` + the approval's wait (§6a), at most the
+  900 000 ms a hint may last; both immutable: retries and reconnects resend the
+  same signed bytes. An approval that waits longer lives on without push: one
+  closed after `expires_at + 300 000` gets no resolved hint, so a notification
+  may linger, and a tap on it gets `stale_target`.
 - **Identity** of a hint or seen: `(account_id, genesis_hash, host_id,
   host_trust_gen, session_id, process_gen, approval_id)`, plus `state`
   and `recipient.device_id` for a hint and `device_id` for a seen. Every
@@ -4538,8 +4616,11 @@ accepted, idempotent, pending, ignored or refused. Atem keeps every
 unacknowledged hint and seen of a live approval in memory and resends the same
 bytes every 10 s and at each link reconnect until acknowledged, the approval
 closes and its resolved hint is acknowledged, or the approval's `expires_at +
-300 000` passes. A broker restart ends the approvals (§G) and with them the
-resends; the relay's own guard (below) bounds what it still sends.
+300 000` passes. A broker restart ends the resends. Claude's approvals wait on
+over it (§6a): the new broker signs new open hints for them, with the
+`created_at` they were asked at, and the relay takes one only where it holds
+none of that identity and within its skew bound. The relay's own guard (below)
+bounds what it still sends of the others.
 
 Every relay message on Atem's link, in either direction, is at most
 262 144 bytes (256 KiB) as sent: Atem splits the hints due together over

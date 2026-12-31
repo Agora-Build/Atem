@@ -42,9 +42,11 @@ pub struct ClaudeAdapter {
     /// (`chat::files`), Claude's to read without asking.
     files: Option<PathBuf>,
     /// Question tool calls (`QUESTION_TOOLS`) whose PreToolUse was read and
-    /// whose call hasn't ended (its PostToolUse, the turn's end or an
-    /// interrupt): their selector takes the terminal's Enter.
+    /// whose call hasn't ended (its PostToolUse, its card's end, the turn's
+    /// end or an interrupt): their selector takes the terminal's Enter.
     questions: std::collections::HashSet<String>,
+    /// See [`ClaudeAdapter::asks_less`].
+    asks_less: bool,
     /// Turns that ended with nothing of the main agent's left to ask
     /// (`finished_session`): the session and when. Not yet taken.
     finished: Vec<(String, i64)>,
@@ -65,6 +67,7 @@ impl ClaudeAdapter {
             approvals: true,
             files: None,
             questions: Default::default(),
+            asks_less: false,
             finished: Vec::new(),
         }
     }
@@ -73,6 +76,32 @@ impl ClaudeAdapter {
     /// chat prompt's Enter would pick an answer.
     pub fn question_open(&self) -> bool {
         !self.questions.is_empty()
+    }
+
+    /// No question or plan waits any more: the last one's card is over. A
+    /// refused call has no hook of its own that says so.
+    pub fn questions_over(&mut self) {
+        self.questions.clear();
+    }
+
+    /// The last prompt to the main agent that wasn't sent in plan mode was sent
+    /// in a mode that asks less than `default`. Not known: no.
+    pub fn asks_less(&self) -> bool {
+        self.asks_less
+    }
+
+    fn track_mode(&mut self, json: &serde_json::Value) {
+        // `dontAsk` refuses what would ask, so it gives fewer rights, not more.
+        const LESS: [&str; 3] = ["auto", "acceptEdits", "bypassPermissions"];
+        let s = |k: &str| json.get(k).and_then(serde_json::Value::as_str);
+        // Another hook may name a mode that Shift+Tab only passes on its way to
+        // plan mode.
+        if let Some(mode) = s("permission_mode").filter(|mode| *mode != "plan")
+            && s("hook_event_name") == Some("UserPromptSubmit")
+            && main_session(json).is_some()
+        {
+            self.asks_less = LESS.contains(&mode);
+        }
     }
 
     /// The sessions whose main agent ended a turn, and when (unix ms), since
@@ -109,23 +138,59 @@ impl ClaudeAdapter {
 /// like for files, above "Esc to cancel" (2.1.302) or "esc to cancel"
 /// (2.1.358), so case is ignored. A chat prompt's Enter would answer it
 /// ("1. Yes"), so prompts are held. A backstop beside the worker's open
-/// approvals; it only ever adds a hold.
+/// approvals; it only ever adds a hold. A question ("Which one do you want to
+/// use?") is `question_on_screen`'s.
 pub fn dialog_on_screen(text: &str) -> bool {
-    let text = text.to_ascii_lowercase();
-    text.contains("esc to cancel") && text.contains("do you want to")
+    let said = words(text);
+    said.contains("esc to cancel") && said.contains("do you want to") && !question_on_screen(text)
+}
+
+/// Who asks with a dialog of Claude Code's.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum Dialog {
+    Main,
+    Subagent,
+}
+
+/// Whose dialog the screen shows, when it shows one. A subagent's says so in its
+/// title, the first below the last rule at the left edge: "Bash command · from the
+/// general-purpose agent" (2.1.358). A narrow terminal breaks it in two lines.
+pub fn whose_dialog(text: &str) -> Dialog {
+    let lines: Vec<&str> = text.lines().collect();
+    let rule = |line: &&str| line.starts_with("────────") || line.starts_with("▔▔▔▔▔▔▔▔");
+    let first = lines.iter().rposition(rule).map_or(0, |at| at + 1);
+    let title = lines[first..].iter().filter(|line| !line.trim().is_empty());
+    let title: Vec<&str> = title.take(2).copied().collect();
+    let title = words(&title.join(" "));
+    match title.split_once("· from the ") {
+        Some((_, who)) if who.contains(" agent") => Dialog::Subagent,
+        _ => Dialog::Main,
+    }
+}
+
+/// What stands on the screen as one line in lower case: a narrow terminal breaks
+/// a dialog's lines anywhere between two words.
+fn words(text: &str) -> String {
+    let words: Vec<&str> = text.split_whitespace().collect();
+    words.join(" ").to_ascii_lowercase()
 }
 
 /// The lines of Claude Code's input box, while it is on the screen: from the
 /// `❯` (a `!` for a shell command) under a rule to the rule under them
-/// (2.1.357). A menu's `❯` stands under no rule.
+/// (2.1.357). These stand at the left edge, the last there: more lines of the
+/// text and what is below the box (hints, a status line) are indented. So is a box
+/// that an answer or a tool's output shows, and in a view of the conversation
+/// other lines stand at the edge too. A menu's `❯` stands under no rule.
 pub fn box_lines(text: &str) -> Option<Range<usize>> {
-    let lines: Vec<&str> = text.lines().map(str::trim).collect();
-    let rule = |line: &str| line.starts_with("────────");
-    let last = lines.iter().rposition(|line| rule(line))?;
-    let first = (1..last)
+    let lines: Vec<&str> = text.lines().collect();
+    let mut rules = (0..lines.len())
         .rev()
-        .find(|&i| rule(lines[i - 1]) && lines[i].starts_with(['❯', '!']))?;
-    Some(first..last)
+        .filter(|&i| lines[i].starts_with("────────"));
+    let (last, above) = (rules.next()?, rules.next()?);
+    let first = above + 1;
+    let mut others = lines[first..last].iter().skip(1).chain(&lines[last + 1..]);
+    let own = others.all(|line| line.trim().is_empty() || line.starts_with(' '));
+    (lines[first].starts_with(['❯', '!']) && own).then_some(first..last)
 }
 
 /// What the box holds: its first line, empty when nothing.
@@ -170,14 +235,20 @@ fn finished_session(json: &serde_json::Value) -> Option<&str> {
 
 /// Claude Code's tools that ask the user in the terminal: their selector
 /// takes the next Enter as the answer.
-pub const QUESTION_TOOLS: [&str; 2] = ["AskUserQuestion", "ExitPlanMode"];
+pub const QUESTION_TOOLS: [&str; 2] = [super::approvals::ASK, super::approvals::PLAN];
 
-/// What Claude Code 2.1.302 draws for a question (its UI strings; Atem's
-/// reading, not a captured screen): `AskUserQuestion`'s options end with
-/// "N. Chat about this" above "Enter to select", its review asks "Ready to
-/// submit your answers?", and the plan-mode exit offers "No, keep
-/// planning". In lower case: case is ignored, as for the permission dialog.
-const QUESTION_ON_SCREEN: [&[&str]; 3] = [
+/// What Claude Code draws for a question or a plan, in lower case: case is
+/// ignored, as for the permission dialog. 2.1.358 (captured screens): the
+/// question's options end with "Type something else", or with the words typed
+/// there, above "… · enter to select · esc to cancel" or "enter to submit · … ·
+/// esc to cancel"; the plan's "Would you like to proceed?" with "Tell
+/// Claude what to change". 2.1.302 (its UI strings, not a captured screen):
+/// "N. Chat about this" above "Enter to select", the review's "Ready to submit
+/// your answers?", and the plan's "No, keep planning".
+const QUESTION_ON_SCREEN: [&[&str]; 6] = [
+    &["type something else", "esc to cancel"],
+    &["enter to submit", "esc to cancel"],
+    &["would you like to proceed?", "tell claude what to change"],
     &[". chat about this", "enter to select"],
     &["ready to submit your answers?"],
     &["no, keep planning"],
@@ -188,10 +259,10 @@ const QUESTION_ON_SCREEN: [&[&str]; 3] = [
 /// held. A backstop beside the question tool call's hooks;
 /// it only ever adds a hold.
 pub fn question_on_screen(text: &str) -> bool {
-    let text = text.to_ascii_lowercase();
+    let said = words(text);
     QUESTION_ON_SCREEN
         .iter()
-        .any(|lines| lines.iter().all(|line| text.contains(line)))
+        .any(|lines| lines.iter().all(|line| said.contains(line)))
 }
 
 /// A new chat directory under `root` and the arguments Claude needs for it
@@ -290,6 +361,7 @@ impl AgentAdapter for ClaudeAdapter {
         let lost = reader.take_lost();
         for raw in read.into_iter().flatten() {
             self.track_questions(&raw.json);
+            self.track_mode(&raw.json);
             if let Some(session) = finished_session(&raw.json) {
                 self.finished.push((session.to_string(), raw.at_ms));
             }
@@ -461,6 +533,48 @@ mod tests {
         }
     }
 
+    /// Whoever works on Atem has captured screens on the screen: a box in one, in
+    /// a tool's output, an answer or a plan, isn't Claude Code's own.
+    #[test]
+    fn a_box_that_is_shown_is_no_input_box() {
+        let rule = "─".repeat(40);
+        let shown = |indent: &str| {
+            let lines = ["● Done.", &rule, "❯", &rule, "  ? for shortcuts"];
+            let lines = lines.map(|line| format!("{indent}{line}\n"));
+            lines.concat()
+        };
+        let output = format!("❯ show it\n● Bash(cat pane.txt)\n  ⎿\n{}", shown("     "));
+        let view = "  Showing detailed transcript · ctrl+o to toggle";
+        for screen in [
+            // The view of the conversation (Ctrl+O), its end and further up.
+            format!("{output}{rule}\n{view}"),
+            format!("{output}● Bash(npm test)\n{rule}\n{view}"),
+            format!("{rule}\n❯ show it\n● Done.\n{rule}\n{view}"),
+            // Dialogs in the box's place: under the output, and with a plan that
+            // quotes it.
+            format!("{output}{rule}\n  Bash command\n  npm test\n  ❯ 1. Yes\n  esc to cancel"),
+            format!(
+                "▔▔▔▔▔▔▔▔\n   Ready to code?\n{}  {rule}\n   ❯ 1. Yes",
+                shown("   ")
+            ),
+            // A box from before the screen was drawn anew.
+            format!("{}▔▔▔▔▔▔▔▔\n   Ready to code?\n   ❯ 1. Yes", shown("")),
+            output.clone(),
+        ] {
+            assert_eq!(input_box(&screen), None, "{screen}");
+        }
+        for (typed, below) in [
+            ("❯", "  ? for shortcuts"),
+            ("❯ one\n\n  ────────────\n  two", ""),
+            ("! ls", "  a status line\n  of two lines\n\n"),
+        ] {
+            let screen = format!("{output}{rule}\n{typed}\n{rule}\n{below}");
+            let first = typed.lines().next().unwrap();
+            let first = first.trim_start_matches(['❯', '!']).trim();
+            assert_eq!(input_box(&screen), Some(first), "{screen}");
+        }
+    }
+
     #[test]
     fn a_lost_event_fails_closed() {
         // A synchronous hook that died before publishing (Claude went on):
@@ -514,28 +628,27 @@ mod tests {
         assert_eq!(chat.status().state, State::Ready);
     }
 
+    /// `screen` in a terminal that has room for one word in a line.
+    fn narrow(screen: &str) -> String {
+        screen.replace(' ', "\n  ")
+    }
+
+    /// A captured screen.
+    fn pane(name: &str) -> String {
+        let panes = Path::new(env!("CARGO_MANIFEST_DIR")).join("designs/fixtures/permission-hook");
+        fs::read_to_string(panes.join(name)).unwrap()
+    }
+
     #[test]
     fn claudes_dialog_on_screen_is_recognized() {
-        let pane = fs::read_to_string(concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/designs/fixtures/permission-hook/pane-none.txt"
-        ))
-        .unwrap();
-        assert!(dialog_on_screen(&pane));
+        assert!(dialog_on_screen(&pane("pane-none.txt")));
         // Claude Code 2.1.302's file dialogs (captured live): create, edit.
         for name in ["pane-write.txt", "pane-edit.txt"] {
-            let pane = fs::read_to_string(
-                Path::new(env!("CARGO_MANIFEST_DIR"))
-                    .join("designs/fixtures/permission-hook")
-                    .join(name),
-            )
-            .unwrap();
-            assert!(dialog_on_screen(&pane), "{name}");
+            assert!(dialog_on_screen(&pane(name)), "{name}");
         }
         // 2.1.358's words, from the picture in Claude Code's documentation.
-        assert!(dialog_on_screen(
-            "Bash command\nRun the test suite\nnpm test\nDo you want to proceed?\n❯ 1. Yes\n  4. No\n\ntab to amend · esc to cancel"
-        ));
+        let asks = "Bash command\nRun the test suite\nnpm test\nDo you want to proceed?\n❯ 1. Yes\n  4. No\n\ntab to amend · esc to cancel";
+        assert!(dialog_on_screen(asks) && dialog_on_screen(&narrow(asks)));
         assert!(!dialog_on_screen("● Done.\n❯ \n? for shortcuts"));
         assert!(!dialog_on_screen("Do you want to continue? I can go on."));
         for keys in ["Enter to select", "enter to select"] {
@@ -544,6 +657,65 @@ mod tests {
             )));
         }
         assert!(!question_on_screen("Chat about this? enter to select"));
+    }
+
+    /// 2.1.358's selectors, as they stood on the screen of real sessions: one
+    /// choice, several, more than one question, a plan. A question is no
+    /// permission's dialog, whatever it says.
+    #[test]
+    fn claudes_questions_on_screen_are_recognized() {
+        for screen in [
+            "  Ask · Drink\n  Which one do you want to use?\n  ❯ 1. Tea\n       Pick tea\n    2. Coffee\n       Pick coffee\n    3. Type something else\n  ↑/↓ to navigate · enter to select · esc to cancel",
+            "  Ask · Add-ins\n  What goes in it?\n  ❯ 1. [ ] Milk\n    2. [ ] Sugar\n    3. [ ] Type something else\n       Submit\n  ↑/↓ to navigate · space to toggle · esc to cancel",
+            "  Ask  Tea   Cup   Submit\n  Which tea?\n  ❯ 1. Green\n    2. Black\n    3. Type something else\n  ↑/↓ to navigate · ←/→ to switch · enter to select · esc to cancel",
+            "   Ready to code?\n   Here is Claude's plan:\n   1. Boil water\n   Would you like to proceed?\n   ❯ 1. Yes, and use auto mode\n     2. Yes, manually approve edits\n     3. Tell Claude what to change\n        shift+tab to approve with this feedback\n   ctrl+g to edit in Vim · ~/.claude/plans/tea.md · esc to cancel",
+        ] {
+            for screen in [screen, &narrow(screen)] {
+                assert!(question_on_screen(screen), "{screen}");
+                assert!(!dialog_on_screen(screen), "{screen}");
+            }
+        }
+        for name in ["pane-question-narrow.txt", "pane-question-own-words.txt"] {
+            let pane = pane(name);
+            assert!(question_on_screen(&pane), "{name}");
+            assert!(!dialog_on_screen(&pane) && box_lines(&pane).is_none());
+        }
+        // The transcript view shows neither the dialog that waits nor the box.
+        let view = pane("pane-view.txt");
+        assert!(!question_on_screen(&view) && !dialog_on_screen(&view));
+        assert!(box_lines(&view).is_none());
+        assert!(!question_on_screen(
+            "● Would you like to proceed?\n───\n❯ \n───\n  ⏸ manual mode on · ? for shortcuts"
+        ));
+    }
+
+    /// Whose dialog it is, as 2.1.358 draws a background agent's and the main
+    /// agent's, also when what the main agent asks speaks of agents.
+    #[test]
+    fn a_dialog_says_whether_a_subagent_asks() {
+        let rule = "─".repeat(40);
+        let dialog = |title: &str| {
+            format!(
+                "● Agent(Create back files)\n{rule}\n {title}\n Create a file\n╌╌╌╌╌╌╌╌\n touch a\n╌╌╌╌╌╌╌╌\n Do you want to proceed?\n ❯ 1. Yes\n   4. No\n\n tab to amend · esc to cancel"
+            )
+        };
+        for (title, whose) in [
+            ("Bash command", Dialog::Main),
+            (
+                "Bash command · from the\n general-purpose agent",
+                Dialog::Subagent,
+            ),
+            ("Edit file\n notes from the agent.txt", Dialog::Main),
+        ] {
+            assert!(dialog_on_screen(&dialog(title)));
+            assert_eq!(whose_dialog(&dialog(title)), whose, "{title}");
+        }
+        let background = pane("pane-background.txt");
+        assert!(dialog_on_screen(&background) && box_lines(&background).is_none());
+        assert_eq!(whose_dialog(&background), Dialog::Subagent);
+        let next = background + &dialog("Bash command");
+        assert_eq!(whose_dialog(&next), Dialog::Main);
+        assert_eq!(whose_dialog("no rule at all"), Dialog::Main);
     }
 
     #[test]
@@ -680,6 +852,45 @@ mod tests {
         a.poll_events();
         assert_eq!(a.take_finished().len(), 1);
         assert!(a.take_finished().is_empty());
+    }
+
+    /// The mode from before a plan, as the hook of the main agent's prompt
+    /// names it.
+    #[test]
+    fn the_mode_before_a_plan_is_the_last_other_prompts() {
+        let (_r, mut a, _plan) = launch(&[]);
+        let dir = a.dir().unwrap().to_path_buf();
+        assert!(!a.asks_less(), "not known");
+        let hooks = [
+            (r#""permission_mode":"plan""#, false),
+            (r#""permission_mode":"auto""#, true),
+            (r#""permission_mode":"plan""#, true),
+            (r#""permission_mode":"default","agent_id":"a1""#, true),
+            (r#""prompt":"go""#, true),
+            (r#""permission_mode":"default""#, false),
+            (r#""permission_mode":"acceptEdits","agent_id":"a1""#, false),
+            (r#""permission_mode":"acceptEdits""#, true),
+            (r#""permission_mode":"a new one""#, false),
+            (r#""permission_mode":"bypassPermissions""#, true),
+            (r#""permission_mode":"dontAsk""#, false),
+        ];
+        let mut n = 0;
+        let mut told = |a: &mut ClaudeAdapter, event_name: &str, says: &str| {
+            n += 1;
+            let hook = format!(r#"{{"hook_event_name":"{event_name}","session_id":"s1",{says}}}"#);
+            event(&dir, &format!("ev.{n}.json"), &hook);
+            a.poll_events();
+            a.asks_less()
+        };
+        for (says, less) in hooks {
+            assert_eq!(told(&mut a, "UserPromptSubmit", says), less, "{says}");
+        }
+        // Shift+Tab while the agent works passes `acceptEdits` on its way to
+        // plan mode, and a tool's hook names it.
+        for (tool_hook, mode) in [("PreToolUse", "acceptEdits"), ("PostToolUse", "auto")] {
+            let says = format!(r#""permission_mode":"{mode}""#);
+            assert!(!told(&mut a, tool_hook, &says), "{tool_hook}");
+        }
     }
 
     #[test]

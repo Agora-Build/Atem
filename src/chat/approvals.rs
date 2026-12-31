@@ -27,6 +27,10 @@ use crate::session_protocol::wire::{
     AlwaysRule, ApprovalDecision, MAX_ALWAYS_RULES, MAX_APPROVAL_SUMMARY_BYTES,
     MAX_APPROVAL_TOOL_BYTES, MAX_RULE_TEXT_BYTES,
 };
+use atem_client::session::questions::{
+    MAX_ANSWER_TEXT_BYTES, MAX_DESCRIPTION_BYTES, MAX_HEADER_BYTES, MAX_LABEL_BYTES, MAX_OPTIONS,
+    MAX_PLAN_BYTES, MAX_QUESTION_BYTES, MAX_QUESTIONS, Question, QuestionAnswer, QuestionOption,
+};
 
 /// The hook script (POSIX sh).
 pub const SCRIPT: &str = include_str!("approval_hook.sh");
@@ -34,9 +38,10 @@ pub const SCRIPT: &str = include_str!("approval_hook.sh");
 pub const ENV: &str = "ATEM_APPROVAL_DIR";
 /// The script's file name in a Claude session directory.
 pub const SCRIPT_NAME: &str = "approval-hook.sh";
-/// Hook timeouts (seconds): Claude shows its dialog meanwhile, Codex holds
-/// its prompt until the hook returns, so its wait is shorter.
-pub const CLAUDE_TIMEOUT: u64 = 600;
+/// Hook timeouts (seconds): Claude shows its main agent's dialog meanwhile, and a
+/// request without one ends long before (`worker_approvals`); Codex holds its
+/// prompt until the hook returns.
+pub const CLAUDE_TIMEOUT: u64 = 24 * 60 * 60;
 pub const CODEX_TIMEOUT: u64 = 300;
 /// What a deny without a message tells the agent.
 pub const DEFAULT_DENY: &str = "Denied from Astation";
@@ -152,9 +157,18 @@ pub fn claude_post_command(dir: &Path) -> String {
 /// One line, no control characters, at most `max` bytes (cut at a char
 /// boundary, ending with `…` when cut).
 fn bounded(text: &str, max: usize) -> String {
+    bounded_with(text, max, &[])
+}
+
+/// As `bounded`, the control characters `kept` left in.
+fn bounded_with(text: &str, max: usize, kept: &[char]) -> String {
     let clean: String = text
+        .replace("\r\n", "\n")
         .chars()
-        .map(|c| if c.is_control() { ' ' } else { c })
+        .map(|c| match c {
+            c if c.is_control() && !kept.contains(&c) => ' ',
+            c => c,
+        })
         .collect();
     let clean = clean.trim();
     if clean.len() <= max {
@@ -169,11 +183,112 @@ fn bounded(text: &str, max: usize) -> String {
 
 /// Secrets redacted first (a cut can't leave part of one), then bounded.
 fn redacted(text: &str, max: usize) -> String {
-    bounded(&crate::memory::secrets::redact_secrets(text), max)
+    redacted_with(text, max, &[])
+}
+
+fn redacted_with(text: &str, max: usize, kept: &[char]) -> String {
+    bounded_with(&crate::memory::secrets::redact_secrets(text), max, kept)
+}
+
+/// Claude Code's tools that ask the person something (their answer goes with
+/// `updatedInput`) and say so on the card.
+pub const ASK: &str = "AskUserQuestion";
+pub const PLAN: &str = "ExitPlanMode";
+
+/// What `ASK` and `PLAN` put on the card: the questions or the plan, whole
+/// texts redacted, then cut to the contract's bounds (session-v1 §6a
+/// "Questions and plans"). `None`: a form the card can't show, so the
+/// terminal asks alone: more or fewer questions or options than fit, two
+/// questions with the same text (Claude's answers are keyed by it) or options
+/// with the same label (an answer names it alone), an empty text that may not
+/// be, another type. An option's other fields are left out.
+fn asked(tool: &str, input: &Value) -> Option<(Option<Vec<Question>>, Option<String>)> {
+    // Never an empty text: what is left of it would be nothing to choose.
+    let filled = |t: String| (!t.is_empty()).then_some(t);
+    if tool == PLAN {
+        let plan = input.get("plan")?.as_str()?;
+        let plan = filled(redacted_with(plan, MAX_PLAN_BYTES, &['\n', '\t']))?;
+        return Some((None, Some(plan)));
+    }
+    let asked = input.get("questions")?.as_array()?;
+    if !(1..=MAX_QUESTIONS).contains(&asked.len()) {
+        return None;
+    }
+    let mut texts: Vec<&str> = Vec::new();
+    let mut questions = Vec::new();
+    for q in asked {
+        // A caption that isn't there is empty.
+        let caption = |of: &Value, field: &str| match of.get(field) {
+            None => Some(String::new()),
+            Some(v) => v.as_str().map(str::to_string),
+        };
+        let text = q.get("question")?.as_str()?;
+        if texts.contains(&text) {
+            return None;
+        }
+        texts.push(text);
+        let options = q.get("options")?.as_array()?;
+        if !(1..=MAX_OPTIONS).contains(&options.len()) {
+            return None;
+        }
+        let labels: Vec<_> = options.iter().map(|o| o.get("label")).collect();
+        if (1..labels.len()).any(|n| labels[..n].contains(&labels[n])) {
+            return None;
+        }
+        questions.push(Question {
+            header: redacted(&caption(q, "header")?, MAX_HEADER_BYTES),
+            question: filled(redacted_with(text, MAX_QUESTION_BYTES, &['\n']))?,
+            multi_select: match q.get("multiSelect") {
+                None => false,
+                Some(several) => several.as_bool()?,
+            },
+            options: options
+                .iter()
+                .map(|o| {
+                    Some(QuestionOption {
+                        label: filled(redacted(o.get("label")?.as_str()?, MAX_LABEL_BYTES))?,
+                        description: redacted_with(
+                            &caption(o, "description")?,
+                            MAX_DESCRIPTION_BYTES,
+                            &['\n'],
+                        ),
+                    })
+                })
+                .collect::<Option<_>>()?,
+        });
+    }
+    Some((Some(questions), None))
+}
+
+/// The answers for a device's screen, as they were sent but for the secrets.
+pub fn shown_answers(answers: &[QuestionAnswer]) -> Vec<QuestionAnswer> {
+    let shown = |t: &String| redacted_with(t, MAX_ANSWER_TEXT_BYTES, &['\n', '\t']);
+    let answers = answers.iter();
+    answers
+        .map(|a| QuestionAnswer {
+            options: a.options.clone(),
+            text: a.text.as_ref().map(shown).filter(|t| !t.is_empty()),
+        })
+        .collect()
+}
+
+/// What a call of Claude's that asks the person says: the first question, or
+/// the plan's first line that isn't empty.
+pub fn asks<'a>(tool: &str, input: &'a Value) -> Option<&'a str> {
+    let text = match tool {
+        ASK => input.pointer("/questions/0/question")?.as_str()?,
+        PLAN => input.get("plan")?.as_str()?,
+        _ => return None,
+    };
+    match tool {
+        PLAN => text.lines().find(|l| !l.trim().is_empty()),
+        _ => Some(text),
+    }
 }
 
 /// The card's summary: Bash's command's first line, a file tool's path,
-/// `apply_patch`'s files, else the tool's name. Redacted, never full inputs.
+/// `apply_patch`'s files, the first question, a plan's first line, else the
+/// tool's name. Redacted, never full inputs.
 pub fn summary(tool: &str, input: &Value) -> String {
     let s = |k: &str| input.get(k).and_then(Value::as_str);
     let text = match tool {
@@ -195,6 +310,7 @@ pub fn summary(tool: &str, input: &Value) -> String {
                 files.join(", ")
             }
         }),
+        ASK | PLAN => asks(tool, input).map(str::to_string),
         _ => s("file_path")
             .or_else(|| s("notebook_path"))
             .or_else(|| s("path"))
@@ -310,13 +426,19 @@ pub struct Request {
     /// `rule_id` → the agent's own suggestion, echoed as `updatedPermissions`.
     pub rules: Vec<(String, Value)>,
     pub tool_name: String,
+    /// As the agent sent it: never the card's texts, which are cut.
     pub tool_input: Value,
+    /// The agent that asked (Claude).
+    pub asker: Option<Asker>,
     /// The Claude session whose main agent asked: the end of its turn ends
     /// the wait. `None`: a subagent asked (`claude::main_session`), or Codex.
     pub main_session: Option<String>,
     /// The Codex turn whose main agent asked (`turn_id`): its end takes the
     /// dialog down. `None`: a subagent asked (`agent_id`), or Claude.
     pub main_turn: Option<String>,
+    /// The session was in a mode that asks less than `default` before the plan
+    /// (`claude::ClaudeAdapter::asks_less`), as the worker knows it.
+    pub asks_less: bool,
     /// What the request is, for Atem session rules (Codex shell commands;
     /// `None` otherwise: file changes, other tools, extra input, no cwd).
     pub matcher: Option<RuleMatch>,
@@ -384,18 +506,40 @@ fn session_rule(matcher: &RuleMatch) -> SessionRule {
     }
 }
 
+/// A Claude agent, as its hooks name it: the session and, for a subagent, its
+/// id.
+pub type Asker = (String, Option<String>);
+
+/// The agent whose hook got `input`.
+pub fn asker(input: &Value) -> Option<Asker> {
+    let session = input.get("session_id")?.as_str()?;
+    let subagent = match input.get("agent_id") {
+        None | Some(Value::Null) => None,
+        Some(id) => Some(id.as_str()?.to_string()),
+    };
+    Some((session.to_string(), subagent))
+}
+
 /// What the card shows for `input` (the hook's stdin): tool, redacted
-/// summary and, for Claude, its own allow suggestions (labels redacted).
+/// summary and, for Claude, its questions or plan, else its own allow
+/// suggestions (labels redacted). `None`: no card, the agent asks alone.
 pub fn request(agent: Agent, input: &Value) -> Option<Request> {
     let tool_name = input.get("tool_name")?.as_str()?.to_string();
     let tool_input = input.get("tool_input").cloned().unwrap_or(Value::Null);
+    let asks = agent == Agent::Claude && matches!(tool_name.as_str(), ASK | PLAN);
+    let (questions, plan) = match asks {
+        true => asked(&tool_name, &tool_input)?,
+        false => (None, None),
+    };
     let mut tool = bounded(&tool_name, MAX_APPROVAL_TOOL_BYTES);
     if tool.is_empty() {
         tool = "unknown".into();
     }
     let mut rules = Vec::new();
     let mut always_rules = Vec::new();
+    // None beside a question or a plan: a rule answers neither.
     if agent == Agent::Claude
+        && !asks
         && let Some(suggestions) = input
             .get("permission_suggestions")
             .and_then(Value::as_array)
@@ -435,10 +579,14 @@ pub fn request(agent: Agent, input: &Value) -> Option<Request> {
     }
     Some(Request {
         info: ApprovalInfo {
+            approval_id: None,
             summary: summary(&tool_name, &tool_input),
             tool,
             always_rules,
+            questions,
+            plan,
         },
+        asker: (agent == Agent::Claude).then(|| asker(input)).flatten(),
         rules,
         tool_name,
         tool_input,
@@ -449,12 +597,26 @@ pub fn request(agent: Agent, input: &Value) -> Option<Request> {
         main_turn: (agent == Agent::Codex && input.get("agent_id").is_none_or(Value::is_null))
             .then(|| input.get("turn_id")?.as_str().map(str::to_string))
             .flatten(),
+        asks_less: false,
         matcher,
         session_rule,
     })
 }
 
 impl Request {
+    /// `input`, of the same tool's own `PostToolUse` by the agent `by`, is
+    /// about this question or plan: it was answered. The same questions come
+    /// back with the answers beside them; a plan's input comes back empty
+    /// (2.1.358), and an agent asks for one plan at a time.
+    pub fn answered_by(&self, tool: &str, input: &Value, by: Option<&Asker>) -> bool {
+        let same = match tool {
+            ASK => self.tool_input.get("questions") == input.get("questions"),
+            PLAN => true,
+            _ => false,
+        };
+        same && self.tool_name == tool && by.is_some() && self.asker.as_ref() == by
+    }
+
     /// The card no longer offers its session rule (the session holds as
     /// many as it may).
     pub fn withdraw_session_rule(&mut self) {
@@ -477,18 +639,70 @@ pub fn allow_output() -> String {
     output(r#"{"behavior":"allow"}"#)
 }
 
+/// An allow with the input the agent goes on with (`updatedInput`): Claude
+/// Code leaves a question or a plan open after a plain one (2.1.358).
+fn allow_input(input: Value) -> Value {
+    serde_json::json!({"behavior": "allow", "updatedInput": input})
+}
+
+/// `answers` as Claude Code takes them, with the questions `input` it asked:
+/// each question's text with the chosen labels and then the person's own
+/// words, joined with `, `.
+fn answered_input(input: &Value, answers: &[QuestionAnswer]) -> Option<Value> {
+    let questions = input.get("questions")?.as_array()?;
+    if questions.len() != answers.len() {
+        return None;
+    }
+    let mut given = serde_json::Map::new();
+    for (question, answer) in questions.iter().zip(answers) {
+        let options = question.get("options")?.as_array()?;
+        let label = |n: &u32| options.get(*n as usize)?.get("label")?.as_str();
+        let mut chosen: Vec<&str> = answer.options.iter().map(label).collect::<Option<_>>()?;
+        chosen.extend(answer.text.as_deref());
+        let text = question.get("question")?.as_str()?;
+        given.insert(text.to_string(), Value::String(chosen.join(", ")));
+    }
+    let mut input = input.clone();
+    input
+        .as_object_mut()?
+        .insert("answers".into(), Value::Object(given));
+    Some(input)
+}
+
 /// What the hook prints for a decision: the same shape for both agents;
 /// `allow_always` echoes the chosen suggestion as `updatedPermissions`, or
 /// for the request's Atem session rule is a plain allow (the worker keeps
 /// the rule); `None` when `rule_id` is neither. A deny without a message
-/// gets `DEFAULT_DENY`.
+/// gets `DEFAULT_DENY`. `answer` and a plan's yes give the agent its own
+/// input back, a question's with `answers`; `None` when they don't fit.
+///
+/// A plan's yes gives no more rights than there were before the plan. Claude Code
+/// goes back to the mode from before it, but Shift+Tab passes "accept edits" on
+/// the way to the plan mode (2.1.358). So the yes sets the mode that asks, unless
+/// the session was in one that asks less ([`Request::asks_less`]).
 pub fn decision_output(
     request: &Request,
     decision: ApprovalDecision,
     rule_id: Option<&str>,
     message: Option<&str>,
+    answers: Option<&[QuestionAnswer]>,
 ) -> Option<String> {
     Some(match decision {
+        ApprovalDecision::Answer => {
+            request.info.questions.as_ref()?;
+            let input = answered_input(&request.tool_input, answers?)?;
+            output(&allow_input(input).to_string())
+        }
+        ApprovalDecision::AllowOnce if request.info.questions.is_some() => return None,
+        ApprovalDecision::AllowOnce if request.info.plan.is_some() => {
+            let mut yes = allow_input(request.tool_input.clone());
+            if !request.asks_less {
+                let ask = serde_json::json!({"type": "setMode", "mode": "default",
+                    "destination": "session"});
+                yes["updatedPermissions"] = Value::Array(vec![ask]);
+            }
+            output(&yes.to_string())
+        }
         ApprovalDecision::AllowOnce => allow_output(),
         ApprovalDecision::AllowAlways => {
             let id = rule_id?;

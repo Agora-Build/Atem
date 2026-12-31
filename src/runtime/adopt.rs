@@ -16,6 +16,7 @@ use super::worker_protocol::{
     BrokerMsg, MAX_LINE, WorkerMsg, WorkerRecord, WorkerSpec, decode_worker, encode_broker,
 };
 use crate::session::SessionId;
+use crate::session_protocol::wire::ApprovalAnswer;
 use anyhow::{Result, anyhow, bail};
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
@@ -438,22 +439,21 @@ impl WorkerHandle {
         self.send(&BrokerMsg::RequestScreen)
     }
 
-    /// The lease holder's answer to a waiting approval → `approval_applied`;
-    /// `rule`: the session rule it chose and what it is granted under.
+    /// An app's answer to a waiting approval → `approval_applied`; `grant` is
+    /// what a session rule it chose is granted under.
     pub fn approval_decision(
         &self,
         request_id: &str,
-        decision: crate::session_protocol::wire::ApprovalDecision,
-        rule: Option<(String, super::worker_protocol::RuleGrant)>,
-        message: Option<String>,
+        answer: ApprovalAnswer,
+        grant: super::worker_protocol::RuleGrant,
     ) -> Result<()> {
-        let (rule_id, granted_under) = rule.unzip();
         self.send(&BrokerMsg::ApprovalDecision {
             request_id: request_id.into(),
-            decision,
-            rule_id,
-            granted_under,
-            message,
+            decision: answer.decision,
+            granted_under: answer.rule_id.is_some().then_some(grant),
+            rule_id: answer.rule_id,
+            message: answer.message,
+            answers: answer.answers,
         })
     }
 
@@ -478,11 +478,6 @@ impl WorkerHandle {
     /// Asks for the worker's whole retained chat history (`chat_history`).
     pub fn request_chat_history(&self) -> Result<()> {
         self.send(&BrokerMsg::RequestChatHistory)
-    }
-
-    /// After adoption: the approvals this broker knows (the rest released).
-    pub fn known_approvals(&self, request_ids: Vec<String>) -> Result<()> {
-        self.send(&BrokerMsg::KnownApprovals { request_ids })
     }
 
     /// Revokes one of the session's Atem session rules (r7.2).

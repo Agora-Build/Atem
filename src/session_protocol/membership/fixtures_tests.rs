@@ -84,7 +84,7 @@ struct HostRt {
     relay: VecDeque<Value>,
 }
 
-/// The hook's wait of the fixtures' approvals (a Claude session, 600 s).
+/// How long the fixtures' approvals wait: ten minutes, less than a hint may live.
 const WAIT_MS: u64 = 600_000;
 
 impl HostRt {

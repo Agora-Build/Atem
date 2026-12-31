@@ -13,7 +13,7 @@ use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
 /// `/proc/<pid>/stat` field 22, or `None` when the process is gone.
 fn start_time(pid: u32) -> Option<u64> {
@@ -663,6 +663,19 @@ impl Approving {
         std::fs::read_to_string(self.fake("events")).unwrap()
     }
 
+    /// The hook's file of what `CLAUDE_BOX` asks.
+    fn request_file(&self) -> Option<PathBuf> {
+        let args = std::fs::read_to_string(self.fake("argv")).unwrap();
+        let args: Vec<String> = serde_json::from_str(&args).unwrap();
+        let settings = args.iter().position(|arg| arg == "--settings").unwrap() + 1;
+        let session = Path::new(&args[settings]).parent().unwrap();
+        let files = std::fs::read_dir(session.join("approvals")).unwrap();
+        files
+            .flatten()
+            .find(|file| file.file_name().to_string_lossy().starts_with("req-"))
+            .map(|file| file.path())
+    }
+
     fn did(&self, event: &str) -> bool {
         self.events().lines().any(|line| line == event)
     }
@@ -961,7 +974,7 @@ while read l; do echo "got:$l"; done
 
 /// A request nobody told Atem was answered (in Claude's own dialog, or
 /// Claude gave up on it) holds prompts only until the main agent finishes
-/// its turn, not until its hook's 600 s are over.
+/// its turn, not until its hook's time is over.
 #[test]
 fn a_claude_approval_holds_no_prompt_after_its_turn() {
     let mut t = Approving::start_as("ses-hhhhhhhh5555", CLAUDE_TURN_ENDS, "claude");
@@ -1003,6 +1016,161 @@ fn a_message_into_a_turn_is_held_while_the_agent_asks() {
                "force_send": true}),
     );
     t.assert_held_by(1, "pasted-at-the-question", "asking a question");
+}
+
+/// A card that ends without an answer says nothing of its dialog: a message waits
+/// until that is gone, also when a narrow terminal breaks its lines. A background
+/// agent's comes only then: after ten minutes (`late`), or when the person at the
+/// terminal asks for it (the prefix `a`, `handed over`).
+#[test]
+#[cfg_attr(
+    not(debug_assertions),
+    ignore = "needs a debug build (ATEM_TEST_PTY_FAULTS)"
+)]
+fn a_message_waits_for_the_dialog_that_outlives_its_card() {
+    let ends = [
+        "timed_out",
+        "released",
+        "not_delivered",
+        "late",
+        "handed over",
+    ];
+    std::thread::scope(|scope| {
+        for (n, (end, narrow)) in ends
+            .into_iter()
+            .flat_map(|end| [(end, false), (end, true)])
+            .enumerate()
+        {
+            scope.spawn(move || {
+                let sid = format!("ses-qqqqqqqq222{}", char::from(b'a' + n as u8));
+                outlives_its_card(&sid, end, narrow)
+            });
+        }
+    });
+}
+
+fn outlives_its_card(sid: &str, end: &str, narrow: bool) {
+    let mut t = Approving::boxed(sid);
+    if narrow {
+        std::fs::write(t.fake("narrow"), "").unwrap();
+    }
+    t.marker("hold_approvals", true);
+    let background = ["late", "handed over"].contains(&end);
+    let question = json!({"question": "Tea or coffee?", "header": "", "multiSelect": false,
+        "options": [{"label": "Tea", "description": ""}, {"label": "Coffee", "description": ""}]});
+    let ask = if background {
+        json!({"tool_name": "Bash", "tool_input": {"command": "date"}, "agent_id": "a1"})
+    } else {
+        json!({"tool_name": "AskUserQuestion", "tool_input": {"questions": [question]}})
+    };
+    std::fs::write(t.fake("ask-1.new"), ask.to_string()).unwrap();
+    std::fs::rename(t.fake("ask-1.new"), t.fake("ask-1.json")).unwrap();
+    let mut request = None;
+    assert!(within(5, || {
+        request = t.request_file();
+        request.is_some()
+    }));
+    let waited = match end {
+        "timed_out" => 24 * 60 * 60 - 2,
+        "late" => 10 * 60,
+        _ => 0,
+    };
+    if waited > 0 {
+        let asked = SystemTime::now() - Duration::from_secs(waited);
+        let request = std::fs::File::options().write(true).open(request.unwrap());
+        request.unwrap().set_modified(asked).unwrap();
+    }
+    t.marker("hold_approvals", false);
+    let seen = t.broker.until(|m, _| m["op"] == "approval_request");
+    let id = seen.last().unwrap()["request_id"].clone();
+    match end {
+        "late" => {}
+        "handed over" => t.broker.send(json!({"op": "approvals_answered"})),
+        "timed_out" => std::fs::write(t.fake("kill-1"), "").unwrap(),
+        "released" => t
+            .broker
+            .send(json!({"op": "release_approval", "request_id": id})),
+        // A yes is no answer to a question.
+        _ => t
+            .broker
+            .send(json!({"op": "approval_decision", "request_id": id, "decision": "allow_once"})),
+    }
+    let ended = |m: &Value| m["op"] == "approval_closed" || m["op"] == "approval_applied";
+    let seen = t.broker.until(|m, _| ended(m));
+    let last = seen.last().unwrap();
+    let how = last.get("reason").or(last.get("outcome"));
+    let expected = match end {
+        "late" => "timed_out",
+        "handed over" => "answered_terminal",
+        _ => end,
+    };
+    assert_eq!(how, Some(&json!(expected)), "{last}");
+    let (why, dialog) = if background {
+        ("approval dialog is open", "general-purpose agent")
+    } else {
+        ("asking a question", "Type something else")
+    };
+    t.paste_claude(1, "too early");
+    t.assert_held_by(1, "too early", why);
+    t.screen_shows(dialog);
+    std::fs::write(t.fake("terminal-no-1"), "").unwrap();
+    t.broker
+        .until(|m, _| m["op"] == "prompts_held" && m["why"].is_null());
+    t.paste_claude(2, "in time");
+    let typed = || std::fs::read(t.fake("input")).unwrap();
+    let has = |text: &str| String::from_utf8_lossy(&typed()).contains(text);
+    assert!(within(5, || has("in time")));
+    assert!(!has("too early"), "{end}, narrow: {narrow}");
+    assert!(!t.events().contains("into the question in time"));
+}
+
+/// The words of a dialog in the conversation are none: with Claude's box there a
+/// message goes in, also after a card that ended while its dialog was up.
+#[test]
+#[cfg_attr(
+    not(debug_assertions),
+    ignore = "needs a debug build (ATEM_TEST_PTY_FAULTS)"
+)]
+fn the_words_of_a_dialog_in_the_conversation_hold_nothing() {
+    let mut t = Approving::boxed("ses-qqqqqqqq333a");
+    let says = |t: &mut Approving, words: &str| {
+        std::fs::write(t.fake("said.new"), words).unwrap();
+        std::fs::rename(t.fake("said.new"), t.fake("said")).unwrap();
+        t.screen_shows(words.lines().next().unwrap());
+    };
+    says(
+        &mut t,
+        "● It asks\n  Do you want to proceed?\n  esc to cancel",
+    );
+    let has = |t: &Approving, text: &str| {
+        let typed = std::fs::read(t.fake("input")).unwrap();
+        String::from_utf8_lossy(&typed).contains(text)
+    };
+    t.paste_claude(1, "nothing asked");
+    assert!(within(5, || has(&t, "nothing asked")));
+    std::fs::write(t.fake("complete"), "").unwrap();
+    assert!(within(5, || t.did("completed turn-1")));
+
+    says(
+        &mut t,
+        "● It says\n  3. Type something else\n  esc to cancel",
+    );
+    let ask = json!({"tool_name": "Bash", "tool_input": {"command": "date"}});
+    std::fs::write(t.fake("ask-1.new"), ask.to_string()).unwrap();
+    std::fs::rename(t.fake("ask-1.new"), t.fake("ask-1.json")).unwrap();
+    let seen = t.broker.until(|m, _| m["op"] == "approval_request");
+    let id = seen.last().unwrap()["request_id"].clone();
+    t.broker
+        .send(json!({"op": "release_approval", "request_id": id}));
+    t.broker.until(|m, _| m["op"] == "approval_closed");
+    t.paste_claude(2, "too early");
+    t.assert_held(2, "too early");
+    std::fs::write(t.fake("terminal-no-1"), "").unwrap();
+    t.broker
+        .until(|m, _| m["op"] == "prompts_held" && m["why"].is_null());
+    t.paste_claude(3, "in time");
+    assert!(within(5, || has(&t, "in time")));
+    assert!(!has(&t, "too early"));
 }
 
 /// Claude, through the real hook script: call A's PreToolUse, A's request,

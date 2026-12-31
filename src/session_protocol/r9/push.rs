@@ -12,7 +12,8 @@
 //! and resent (the same bytes) every 10 s and at each link reconnect until
 //! the relay's `push_ack` names it, the approval's resolved hint is
 //! acknowledged, or `expires_at + 300 s` passes (`atem_client::push::
-//! Outbox`). A broker restart ends the approvals and their resends.
+//! Outbox`). A broker restart ends the resends; for a request of Claude's that
+//! waits on, the next broker signs a new open hint.
 //!
 //! Sans-I/O, on the device list's host clock (§R9.5: `created_at`,
 //! `expires_at`, resends and the guard are its wall ms). What it adds to

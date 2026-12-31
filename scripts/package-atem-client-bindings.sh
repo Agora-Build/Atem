@@ -229,6 +229,11 @@ FILES+=("$SUBMIT_VECTOR")
 CHAT_FILES_VECTOR="atem-client-${VERSION}-session-files-v1.json"
 cp designs/protocol/fixtures/session/files-v1.json "$OUT/$CHAT_FILES_VECTOR"
 FILES+=("$CHAT_FILES_VECTOR")
+# An approval's card with questions or a plan, and its answer (session-v1
+# §6a).
+APPROVALS_VECTOR="atem-client-${VERSION}-session-approvals-v1.json"
+cp designs/protocol/fixtures/session/approvals-v1.json "$OUT/$APPROVALS_VECTOR"
+FILES+=("$APPROVALS_VECTOR")
 # What is used of a host's machine (session-v1 R9.18): the `load` messages
 # that read and those refused.
 LOAD_VECTOR="atem-client-${VERSION}-session-load-v1.json"

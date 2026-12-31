@@ -2448,6 +2448,31 @@ pub fn chat_file_limits() -> JsResult<JsValue> {
     to_js(&crate::files::chat_file_limits())
 }
 
+// ------------------------------------------------- questions and plans
+
+/// An `approval_request` from a `session` event's `json`: `{approvalId,
+/// sessionId, processGen, tool, summary, createdAt, alwaysRules, questions,
+/// plan}`; `questions` an array of `{header, question, multiSelect, options}`,
+/// an option `{label, description}`; `questions` and `plan` `null` when there
+/// is none.
+#[wasm_bindgen(js_name = approvalRequestRead)]
+pub fn approval_request_read(message_json: String) -> JsResult<JsValue> {
+    ok(crate::approvals::approval_request_read(message_json))
+}
+
+/// Why `answer` (`{options, text}`) can't be sent for `question` (of
+/// `approvalRequestRead`): `"unknown_option"`, `"nothing"`, `"text_empty"`,
+/// `"text_too_long"`, `"text_character"` or `"too_many"`, the first that
+/// applies; `null`: it can.
+#[wasm_bindgen(js_name = questionAnswerProblem)]
+pub fn question_answer_problem(question: JsValue, answer: JsValue) -> JsResult<JsValue> {
+    let question = serde_wasm_bindgen::from_value(question)
+        .map_err(|_| bad("question {header, question, multiSelect, options}"))?;
+    let answer =
+        serde_wasm_bindgen::from_value(answer).map_err(|_| bad("answer {options, text}"))?;
+    to_js(&crate::approvals::question_answer_problem(question, answer))
+}
+
 // -------------------------------------------------- the machine's numbers
 
 /// A `load` from a `Family` event's message: `{cpu, cpuLong, memory, disks}`,
@@ -4954,7 +4979,9 @@ impl ClientConnection {
     ) -> JsResult<JsValue> {
         ok(self.0.submit_stop(session_id, request_id, ms(now_ms)?))
     }
-    /// `decision`: `allow_once`, `allow_always` (with `ruleId`) or `deny`.
+    /// `decision`: `allow_once`, `allow_always` (with `ruleId`), `deny` (`message`
+    /// may be there) or `answer` (with `answers`, an array of
+    /// `{options, text}`, `options` numbers from 0, one for each question).
     #[wasm_bindgen(js_name = submitApproval)]
     #[allow(clippy::too_many_arguments)]
     pub fn submit_approval(
@@ -4965,13 +4992,17 @@ impl ClientConnection {
         decision: &str,
         rule_id: Option<String>,
         message: Option<String>,
+        answers: JsValue,
         now_ms: f64,
     ) -> JsResult<JsValue> {
+        let answers = serde_wasm_bindgen::from_value(answers)
+            .map_err(|_| bad("answers [{options, text}]"))?;
         let decision = match decision {
             "allow_once" => ApprovalChoice::AllowOnce,
             "allow_always" => ApprovalChoice::AllowAlways,
             "deny" => ApprovalChoice::Deny,
-            _ => return Err(bad("decision is allow_once, allow_always or deny")),
+            "answer" => ApprovalChoice::Answer,
+            _ => return Err(bad("decision is allow_once, allow_always, deny or answer")),
         };
         ok(self.0.submit_approval(
             session_id,
@@ -4980,6 +5011,7 @@ impl ClientConnection {
             decision,
             rule_id,
             message,
+            answers,
             ms(now_ms)?,
         ))
     }

@@ -39,18 +39,17 @@ no `chat-v1` capability.
   [§6a](protocol/atem-session-v1.md)). A permission request appears as an
   approval card in the conversations of attachments with `control` (never a
   view-only one); answering it — allow once, always allow with one of the
-  rules Claude itself suggested, or deny with an optional message — is an
-  `approval` submission bound to that one prompt and process, under the
-  current lease or taking it with `acquire: true`. The deny message (owner decision 2026-11-08, #129) is accepted only from a
-  principal that also holds `prompt`, since the agent shows it to the model as
-  the denial reason (contract §G). The terminal can always
+  rules Claude itself suggested, deny with an optional message, or answer
+  Claude's question — is an `approval` submission bound to that one prompt and
+  process, without the lease. The person's own words, in a deny or an answer
+  (owner decision 2026-11-08, #129), are accepted only from a principal that
+  also holds `prompt`, since the model reads them (contract §G). The terminal can always
   answer instead (first answer wins), and anything else — a failure, a
   timeout, nobody answering — is "no decision": Claude asks in its own
   dialog. `[claude] approvals_hook = false` in Atem's config.toml (default
   on, never asked) turns the hook off for later launches; the chat hooks
-  stay. Approvals pending before a broker restart or adoption are released
-  without a resolved hint: a phone notification may linger until its
-  `expires_at`, and a tap gets `stale_target` ("already answered").
+  stay. How long a request waits, what ends it and what a restart of the
+  runtime does to it: contract §6a.
 - **Atem session rules for Codex** (since 2026-10-17, contract §6a r7.2).
   Codex's hook can't take a persistent rule, so a Codex card offers one
   Atem rule instead, for a shell command only: "Always allow `<command>` in
@@ -646,8 +645,8 @@ message waits. Only a rollback task goes before the messages.
   for the host, not one whose sender is on hold, and none while another device has
   control (`rollback_next`).
 - `question` is what an Enter would answer: Claude's
-  `AskUserQuestion`/`ExitPlanMode` from its PreToolUse to its end, or its
-  selector on the screen (`chat::claude::question_on_screen`); Codex 0.173's
+  `AskUserQuestion`/`ExitPlanMode` from its PreToolUse to its end, while its card
+  waits, or its selector on the screen (`chat::claude::question_on_screen`); Codex 0.173's
   `request_user_input` view, its permissions and network-access requests and its
   prompt to send input to a terminal (`chat::codex::question_on_screen`), which
   show only during a turn and count only then; and its "Implement this plan?" and
@@ -765,7 +764,9 @@ the worker, in their order.
 command from the chat, and no approval or question holds prompts. No list of
 menus' words: only the box is recognized (`input_box` in `src/chat/claude` and
 `src/chat/codex`; captured 2026-12-30 with Claude Code 2.1.357 and codex-cli
-0.180.0). Codex marks a menu's choice as it marks its box: there a menu's footer
+0.180.0). Claude's stands at the left edge, with only indented lines below it: a
+box that a tool's output or the view of the conversation shows is none. Codex
+marks a menu's choice as it marks its box: there a menu's footer
 below it tells the two apart, and an unknown footer is taken for the box's. The
 worker then holds every prompt and `model` switch at the terminal
 (`PtyInput::hold_prompts`) and says so with `prompts_held`'s `menu` flag, which
@@ -812,8 +813,10 @@ message {
   parts: [ { id, kind: "text", markdown } | { id, kind: "tool", name, summary }
          | { id: "approval", kind: "approval", approval_id, tool, summary,
              always_rules: [{rule_id, label, scope}],
-             state: pending|allowed|always_allowed|denied|answered_terminal|expired|closed
-                    |auto_allowed,
+             questions? | plan?,  // Claude's (contract §6a)
+             state: pending|allowed|always_allowed|denied|answered|answered_terminal
+                    |expired|closed|auto_allowed,
+             answers?,       // answered: what was chosen or written
              rule_id?,       // auto_allowed: the Atem session rule that allowed it
              reason?,        // final cards (r8 approval.card_reason): the
                              // approval_closed reason (answered_remote, …)
@@ -995,7 +998,7 @@ on the existing authenticated Astation connection.
 | No acceptance within 10 s of a paste | `error` "delivery unknown"; never resent |
 | Astation disconnects / re-authenticates | conversations close; Claude keeps running; a new `open` restores status and history |
 | The worker dropped chat items before they reached the broker (its backlog overflowed in one read, `chat.gap > 0`) | r8 §C: the broker asks the worker for its whole retained history (`request_chat_history` → `chat_history_part`s + `chat_history`), replaces its own with it (keeping its newer approval card states, and the worker's truncation and cut turn) and catches up with the worker's chat state carried in `chat_history` (status, current and last completed turn with its outcome, input mark: a turn end it missed completes then, and so does its prompt's receipt). Every recovered (new or changed) message goes to open conversations as a sequenced `message{history:true, after_message_id}` (cards only to conversations with `control`); no `error`, no `close`, no reopen. Without a worker to ask, when the worker goes away before answering, or when the reload is over its bound (1000 messages), the gap stays as a hole (no `count`) and open conversations get a sequenced `coverage` event |
-| Broker restart or adoption | the worker's `chat_snapshot` carries its whole retained history (500 messages / 8 MiB), older messages first in `chat_history_part` lines of at most 1 MiB each, approval cards included (the broker copies every card to the worker, `chat_card`); a card still `pending` becomes `closed` with the note "Atem's runtime restarted; answer in the terminal" (the new broker released its approval). Prompt acceptance in flight is not carried |
+| Broker restart or adoption | the worker's `chat_snapshot` carries its whole retained history (500 messages / 8 MiB), older messages first in `chat_history_part` lines of at most 1 MiB each, approval cards included (the broker copies every card to the worker, `chat_card`). The snapshot names the approvals that still wait (`waiting`), and the worker reports them again: they go on with their cards. A card still `pending` whose approval isn't among them becomes `closed` with the note "Atem's runtime restarted; look in the terminal". Prompt acceptance in flight is not carried |
 | Atem exits | the terminal and Claude end with it (as today); a new Atem has a new generation |
 
 ## Testing
@@ -1093,7 +1096,7 @@ and a failure is a session notice (Codex starts anyway).
   released one to Codex's own dialog ("no decision": input to Codex — which
   is consumed, never written, so it can't answer the dialog the user hadn't
   seen; a remote prompt or interrupt that released one is `rejected` — no
-  broker, an adopting broker that doesn't know it, a prompt or interrupted
+  broker, a prompt or interrupted
   turn end closing it, its hook ending without one) — each such approval
   until the dialog is dismissed or gone (Interrupt or UserPromptSubmit
   hook, the rollout's next user message or `turn_aborted`, all after it
@@ -1136,8 +1139,10 @@ and a failure is a session notice (Codex starts anyway).
   paste). Terminal input is still written (whoever types sees the
   dialog). As a backstop for what hooks can't report (a hook the agent
   never started), chat prompts are also held while the agent's own
-  approval dialog is on the canonical screen, for both agents.
-  **Invariant, both agents: a tool result never ends an approval wait.**
+  approval dialog is on the canonical screen, for both agents. Claude's input box
+  is never there together with a dialog or a question: with the box on the screen,
+  the words of one are the conversation's.
+  **Invariant, both agents: a permission's tool result never ends its wait.**
   Neither agent's PermissionRequest names its call (no `tool_use_id`, and
   no call identity in the hook's environment; verified on codex-cli
   0.163.0 and Claude Code 2.1.302), so no result can be proven to be the
@@ -1146,39 +1151,64 @@ and a failure is a session notice (Codex starts anyway).
   count, so even a sole candidate is an inference (Astation's review,
   #81). A wait ends only on evidence that the dialog is gone: a dismissal
   after it or its turn's end with no dialog on the screen (Codex, above), the
-  asking agent finishing its turn (Claude, below), the request's hook ending
+  input box back on the screen or the asking agent finishing its turn (Claude,
+  below), the request's hook ending
   (Claude: timeout, kill, process exit), a remote
-  answer, or the local key `a`. Event collection is still lossless and
-  sequenced (the script advances the counter before publishing under it,
-  either step failing the hook; a start marker until published; a gap or an
+  answer, or the local key `a`. Claude's question or plan is the exception: its
+  result names what was asked (the questions' texts; a plan's agent), and
+  nothing else gives that result, so it ends the oldest request it fits.
+  Event collection is still lossless and sequenced (the script advances the
+  counter before publishing under it, either step failing the hook; a start marker until published; a gap or an
   unreadable event is reported as lost, with a notice and a worker log line),
   so status and chat never act on a partial history.
-  Claude (spike on Claude Code 2.1.302): its own dialog shows while our
-  hook waits, typed text plus Enter answers it ("1. Yes"), a background
-  agent can ask after its parent turn's Stop (Notification ~6 s later),
-  PreToolUse exit 1 is let through, and parallel calls ask one after
-  another (never two dialogs of one agent at once). So for Claude: chat
+  Claude (checked on Claude Code 2.1.302, the dialogs also on 2.1.358): the main
+  agent's dialog shows while our hook waits, typed text plus Enter answers it
+  ("1. Yes"), a background agent can ask after its parent turn's Stop and its
+  dialog shows only once its hook has ended without an answer, PreToolUse exit 1
+  is let through, and parallel calls ask one after another (never two dialogs of
+  one agent at once). So for Claude: chat
   prompts are held at paste and at the PTY writer while any of its
   approvals is open or Claude's dialog is on the screen (a prompt the
   broker admits while the status still says `ready`, before Claude's
   Notification, is `rejected` with nothing written; the status itself is
   unchanged, as the shared fixtures expect). Claude's hooks run the one
   hook script (`event <Event> sync`), every event published in sequence; a
-  lost event makes the status working until the turn ends. A request
-  answered in Claude's own dialog, or one Claude gave up on by itself, stays
-  open (its card pending, prompts held) until the main agent that made it
-  finishes its turn, which it can't while a call of its own waits. That is a
+  lost event makes the status working until the turn ends. A plain no
+  or Esc in Claude's own dialog ends the hook, and so the request. One answered
+  there with a yes or a no with words, or one Claude gave up on by itself, stays
+  open (its card pending, prompts held) until Claude's input box is back on the
+  screen. The worker looks at every pass (`Approvals::on_screen`): a dialog marks
+  the requests that it may belong to as shown, and the box alone, without a
+  dialog, for 2 s (`BOX_BACK`) closes them. The title of a subagent's dialog says
+  so ("Bash command · from the general-purpose agent"): it marks the request of a
+  subagent (`agent_id`) when only one waits, and any other dialog marks the main
+  agent's. A menu or the transcript view shows neither, so it closes nothing; a
+  dialog whose words Atem doesn't know marks nothing. A request that no dialog
+  marked for 10 minutes ends `timed_out` while the box is there alone
+  (`NEVER_SHOWN`): with that a background agent's dialog comes.
+
+  A dialog may be up still, or come only now, when a card ended `timed_out`,
+  `released` or `not_delivered`, or by the box, and when a subagent's ended in any
+  way but an answer from an app. It would take the next Enter. So the request
+  holds prompts on (`Approvals::stands`) until a question's result, the turn's end
+  or the person at the terminal says that the dialog is gone, or the box does,
+  alone for 2 s after the hook's end. A hook that hangs counts as ended after 10 s
+  (`HOOK_ENDS`). Known limit: a line drawn at the left edge below the box (vim
+  mode, a mod's own rows; not captured) hides the box, and then only the end of the
+  main agent's turn or the prefix and `a` ends the hold.
+  A request ends, too, when the main agent that made it finishes its turn, which it
+  can't while a call of its own waits. That is a
   `Stop` of the request's `session_id`, without `agent_id`, later than the
   request, whose `background_tasks` has only `shell`, `monitor` and
   `subagent`: other background work may still ask in the main agent's name
-  (Code Mode's code makes its calls). It closes the request
-  `answered_terminal`. Nothing else about a turn ends a wait: not a
+  (Code Mode's code makes its calls). Nothing else about a turn ends a wait: not a
   `StopFailure` (no such list), an interrupt or a new prompt. A subagent's
-  request names it (`agent_id`) and stays open until its hook ends (600 s).
-  The person at the terminal ends any of them with the prefix, then `a`
-  (`answered_terminal`). However it closes, an allow written for it and not
-  yet taken is withdrawn first; one the hook took after the turn's end is
-  reported `unknown`. So the key is found when it matters, a result with a
+  request names it (`agent_id`), and no turn's end closes it.
+  The person at the terminal ends any of them with the prefix, then `a`; a
+  background agent's dialog comes then. All of
+  these but the 10 minutes close the request `answered_terminal`. However it closes, an allow
+  written for it and not yet taken is withdrawn first; one the hook took after
+  the turn's end is reported `unknown`. So the key is found when it matters, a result with a
   waiting request's tool and input (Claude), or a PostToolUse after a dialog
   went to the terminal (Codex), sends the attached frontend a notice once per
   request or dialog: "A tool ran while an approval waits. If you answered it

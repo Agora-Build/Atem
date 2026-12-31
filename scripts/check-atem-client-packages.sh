@@ -45,6 +45,7 @@ SHIPPED_VECTORS=(
   session/descriptors-v1.json:session-descriptors-v1.json
   session/submit-v1.json:session-submit-v1.json
   session/files-v1.json:session-files-v1.json
+  session/approvals-v1.json:session-approvals-v1.json
   session/load-v1.json:session-load-v1.json
   session/commands-v1.json:session-commands-v1.json
   session/identity-v1.json:session-identity-v1.json

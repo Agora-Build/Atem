@@ -235,6 +235,9 @@ fn card(state: ApprovalCardState) -> ApprovalCard {
         rule_id: None,
         note: None,
         reason: None,
+        questions: None,
+        plan: None,
+        answers: None,
     }
 }
 

@@ -309,7 +309,7 @@ answer. Flow:
 2. Whoever holds the lease, the runtime announces `approval_request{approval_id,
    session_id, process_gen, tool, summary, created_at}` to every attachment with
    `control` (and asks the relay to push it); chat shows an approval card with
-   Allow / Deny; the hook keeps waiting (hook `timeout` 600 s).
+   Allow / Deny; the hook keeps waiting ([§6a](protocol/atem-session-v1.md)).
 3. A controller answers with a §6 submission `kind:"approval"`, payload
    `{approval_id, decision, rule_id?, message?}`, without `acquire` and with
    no lease check (a `lease_epoch` is ignored); the runtime checks `control`
@@ -406,8 +406,9 @@ approval requests. Notification delivery and lease ownership are independent:
 6. Answered elsewhere, expired or closed → a resolved `push_hint` replaces
    the notification everywhere (collapse-id / FCM tag = approval_id); a late tap
    says "already answered".
-7. Hook waits: Claude 600 s (dialog stays visible; first answer wins), Codex
-   300 s (prompt hidden while waiting; any local key releases it).
+7. Hook waits ([§6a](protocol/atem-session-v1.md)): Claude's a day (its dialog
+   stays visible; first answer wins), Codex's 300 s (prompt hidden while waiting;
+   any local key releases it).
 
 Phones can answer once they are members (step 1); until then only the paired
 Astation can.

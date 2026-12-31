@@ -256,6 +256,7 @@ fn a_held_services_input_and_approval_answer_are_refused_before_its_close() {
         tool: "Bash".into(),
         summary: "ls".into(),
         always_rules: Vec::new(),
+        ..Default::default()
     };
     let (opened, fx) =
         rig.rt

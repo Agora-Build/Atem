@@ -135,15 +135,16 @@ pub use super::journal::Provenance;
 use super::journal::{self, ControlState, Journal, JournalError, Record, Refusal, Stored, TurnIds};
 use super::revision::{FEATURES, RECEIPT_RESULT};
 use super::wire::{
-    self, Activity, AlwaysRule, ApprovalAnswer, ApprovalCloseReason, ApprovalDecision,
-    ApprovalRequest, Binding, Controller, Coverage, DecodeError, Descriptor, Envelope, ErrorCode,
-    FamilyMessage, LeaseChangeReason, MAX_IN_FLIGHT, MAX_PROMPT_BYTES, Op, Permission, Receipt,
-    ReceiptKind, ReceiptLease, ReceiptResult, ReceiptState, RuleRevoke, SessionMessage,
-    SessionState, Target, TerminalRequest,
+    self, Activity, AlwaysRule, ApprovalAnswer, ApprovalCloseReason, ApprovalRequest, Binding,
+    Controller, Coverage, DecodeError, Descriptor, Envelope, ErrorCode, FamilyMessage,
+    LeaseChangeReason, MAX_IN_FLIGHT, MAX_PROMPT_BYTES, Op, Permission, Receipt, ReceiptKind,
+    ReceiptLease, ReceiptResult, ReceiptState, RuleRevoke, SessionMessage, SessionState, Target,
+    TerminalRequest,
 };
 use crate::chat::history::valid_page_id;
 use atem_client::principal::{Authority, Op as ScopeOp};
 use atem_client::session::files::{ChatFile, FileState, check_file_ids};
+use atem_client::session::questions::Question;
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 
@@ -166,8 +167,9 @@ pub const LEASE_EPOCH_BLOCK: u64 = 64;
 pub const DEFAULT_MAX_RECEIPTS: usize = 4096;
 /// Pending approvals per session; `open_approval_at` refuses beyond it.
 pub const MAX_PENDING_APPROVALS: usize = 16;
-/// A handed-off answer the agent hasn't confirmed by then (above Claude
-/// Code's 600 s hook timeout) is `outcome_unknown`.
+/// A handed-off answer the agent hasn't confirmed by then is
+/// `outcome_unknown`. Its hook takes an answer within seconds and the worker
+/// says what became of it: only an answer whose worker never says is left.
 pub const APPROVAL_HANDOFF_MS: u64 = 630_000;
 /// Recovered queued work whose principal isn't welcomed with `control` by
 /// then (after the host's start) is `control not confirmed` (r8 §H).
@@ -457,12 +459,10 @@ pub enum Effect {
     Approval {
         request_id: String,
         session_id: String,
-        approval_id: String,
-        decision: ApprovalDecision,
-        rule_id: Option<String>,
-        message: Option<String>,
+        answer: ApprovalAnswer,
     },
-    /// The host closed a pending approval (process ended, restart): answer
+    /// The host closed a pending approval (process ended, another
+    /// identity): answer
     /// the agent's waiting prompt with "no decision" so its own prompt asks.
     ApprovalReleased {
         session_id: String,
@@ -649,12 +649,18 @@ pub fn reconcile_turn(turn: &TurnIds, chat: &AdoptedChat<'_>, expired: bool) -> 
 /// redacts before opening: `summary` is the command's first line or the
 /// file path (never full inputs such as file contents) and rule labels are
 /// stripped of secrets the same way; the host only checks the bounds.
-/// `always_rules` are the agent's own suggestions, offered as they are.
-#[derive(Debug, Clone, PartialEq, Eq)]
+/// `always_rules` are the agent's own suggestions, offered as they are;
+/// `questions` or `plan` is what Claude Code asks (§6a "Questions and plans").
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct ApprovalInfo {
+    /// Its id, when the worker keeps the prompt over a restart of the runtime
+    /// (it is the same approval afterwards); none: the host makes one.
+    pub approval_id: Option<String>,
     pub tool: String,
     pub summary: String,
     pub always_rules: Vec<AlwaysRule>,
+    pub questions: Option<Vec<Question>>,
+    pub plan: Option<String>,
 }
 
 /// Host-work's start check (session-v1 R9.14 item 3; design I.4.3,
@@ -2613,8 +2619,9 @@ impl<J: Journal> SessionHost<J> {
         self.ctx.runtime_epoch = runtime_epoch;
         self.attachments.clear();
         self.out.clear();
-        // Approvals live in memory only: the waiting prompts get "no
-        // decision" (nobody is attached to answer them any more).
+        // They were asked under the old identity: the waiting prompts get "no
+        // decision". (After a restart of the runtime itself this host is a new
+        // one, and the worker reports what still waits.)
         for (approval_id, a) in std::mem::take(&mut self.approvals) {
             if a.handed_off.is_none() {
                 self.out.push(Effect::PushResolved {
@@ -4416,10 +4423,16 @@ impl<J: Journal> SessionHost<J> {
         } else {
             self.check_mutation(att, &self.sessions[&sid], b.lease_epoch)?;
         }
-        if let Some(answer) = &answer
-            && !self.answerable(&b.target, answer)
-        {
-            return Err(ErrorCode::StaleTarget);
+        if let Some(answer) = &answer {
+            if !self.answerable(&b.target, answer) {
+                return Err(ErrorCode::StaleTarget);
+            }
+            // The card stays: nothing is recorded.
+            let card = &self.approvals[&answer.approval_id].request;
+            if let Err(why) = card.check(answer) {
+                self.refused.detail = Some(why);
+                return Err(ErrorCode::InvalidRequest);
+            }
         }
         if kind == ReceiptKind::ApprovalRuleRevoke {
             let revoke = RuleRevoke::parse(&payload).map_err(|_| ErrorCode::UnsupportedVersion)?;
@@ -5094,7 +5107,9 @@ impl<J: Journal> SessionHost<J> {
     /// process `process_gen` at monotonic `now` (timers due by then fire
     /// first). Refused (`Err`: the agent's own prompt asks) unless the
     /// session runs that process, the info is within bounds and fewer than
-    /// `MAX_PENDING_APPROVALS` are pending — whoever holds the lease.
+    /// `MAX_PENDING_APPROVALS` are pending — whoever holds the lease. One the
+    /// worker kept over a restart of the runtime comes with its id, and `wall`
+    /// is when it was asked first.
     /// Subscribed attachments with `control` get `approval_request`, and the
     /// relay is asked to push it (`Effect::PushApproval`). The effects are
     /// returned either way. Its `created_at` is the caller's wall clock
@@ -5138,7 +5153,6 @@ impl<J: Journal> SessionHost<J> {
         info: ApprovalInfo,
         wall: u64,
     ) -> Result<String, String> {
-        wire::validate_approval_info(&info.tool, &info.summary, &info.always_rules)?;
         if self.halted || self.journal_halted {
             // Nobody could answer it: the agent's own prompt asks.
             return Err("host halted".into());
@@ -5155,7 +5169,10 @@ impl<J: Journal> SessionHost<J> {
         if pending >= MAX_PENDING_APPROVALS {
             return Err("too many pending approvals".into());
         }
-        let approval_id = self.new_id();
+        let approval_id = match info.approval_id {
+            Some(id) => id,
+            None => self.new_id(),
+        };
         let request = ApprovalRequest {
             approval_id: approval_id.clone(),
             session_id: session_id.to_string(),
@@ -5164,7 +5181,13 @@ impl<J: Journal> SessionHost<J> {
             summary: info.summary,
             created_at: wall.min(MAX_SAFE_INTEGER),
             always_rules: info.always_rules,
+            questions: info.questions,
+            plan: info.plan,
         };
+        request.validate()?;
+        if self.approvals.contains_key(&approval_id) {
+            return Err("that approval is open".into());
+        }
         self.approvals_opened += 1;
         self.approvals.insert(
             approval_id.clone(),
@@ -5279,10 +5302,7 @@ impl<J: Journal> SessionHost<J> {
         self.out.push(Effect::Approval {
             request_id: rid.to_string(),
             session_id: target.session_id.clone(),
-            approval_id: a.approval_id,
-            decision: a.decision,
-            rule_id: a.rule_id,
-            message: a.message,
+            answer: a,
         });
     }
 

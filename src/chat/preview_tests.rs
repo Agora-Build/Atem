@@ -28,6 +28,9 @@ fn card(approval_id: &str, state: ApprovalCardState) -> Part {
         rule_id: None,
         note: None,
         reason: None,
+        questions: None,
+        plan: None,
+        answers: None,
     })
 }
 

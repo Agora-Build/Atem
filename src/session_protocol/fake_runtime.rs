@@ -785,35 +785,23 @@ impl<J: Journal> FakeRuntime<J> {
                         work.extend(self.host.dispatch_report(&request_id, report));
                     }
                 }
-                Effect::Approval {
-                    approval_id,
-                    decision,
-                    rule_id,
-                    message,
-                    ..
-                } => {
+                Effect::Approval { answer, .. } => {
                     // Handed to the agent; it reports later (`approval_applied`).
                     self.pty.dispatch_attempts += 1;
                     self.pty.dispatches += 1;
-                    let mut d = json!({"approval_id": approval_id, "decision": decision});
-                    if let Some(r) = rule_id {
-                        d["rule_id"] = Value::String(r);
-                    }
-                    if let Some(m) = message {
-                        d["message"] = Value::String(m);
-                    }
-                    self.pty.approval_decisions.push(d);
+                    self.pty.approval_decisions.push(json!(answer));
                     // The card says what was decided (as the runtime's
                     // hand-off does), with why it closed (r8 card_reason).
-                    if let Some((_, card, _)) = self.cards.get_mut(&approval_id) {
-                        card.state = match decision {
+                    if let Some((_, card, _)) = self.cards.get_mut(&answer.approval_id) {
+                        card.state = match answer.decision {
                             ApprovalDecision::AllowOnce => ApprovalCardState::Allowed,
                             ApprovalDecision::AllowAlways => ApprovalCardState::AlwaysAllowed,
                             ApprovalDecision::Deny => ApprovalCardState::Denied,
+                            ApprovalDecision::Answer => ApprovalCardState::Answered,
                         };
                         card.reason
                             .get_or_insert(ApprovalCloseReason::AnsweredRemote);
-                        self.show_card(&approval_id);
+                        self.show_card(&answer.approval_id);
                     }
                 }
                 Effect::ApprovalReleased { .. } => self.pty.approvals_released += 1,
@@ -1767,6 +1755,7 @@ impl<J: Journal + FailFsync> HostUnderTest for FakeRuntime<J> {
                     tool: tool.clone(),
                     summary: summary.clone(),
                     always_rules: always_rules.clone(),
+                    ..Default::default()
                 };
                 let process_gen = self.process_gen(session_id);
                 let wall = self.host_wall.unwrap_or_else(|| self.host.wall_ms());
@@ -1786,6 +1775,9 @@ impl<J: Journal + FailFsync> HostUnderTest for FakeRuntime<J> {
                         rule_id: None,
                         note: None,
                         reason: None,
+                        questions: None,
+                        plan: None,
+                        answers: None,
                     };
                     let turn = turn_id.clone().unwrap_or_else(|| "approval".into());
                     self.cards

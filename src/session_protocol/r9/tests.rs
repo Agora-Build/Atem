@@ -61,7 +61,7 @@ pub(super) struct Rig {
     pub next_steps: BTreeMap<String, atem_client::connect::NextStep>,
 }
 
-/// The hook's wait the rig's approvals get (Claude's, 600 s).
+/// How long the rig's approvals wait: ten minutes, less than a hint may live.
 pub(super) const WAIT_MS: u64 = 600_000;
 
 pub(super) fn now_at(wall: u64, mono: u64) -> Now {
@@ -1765,6 +1765,7 @@ fn approval_seen_is_answered_on_the_host_side() {
         tool: "Bash".into(),
         summary: "ls".into(),
         always_rules: Vec::new(),
+        ..Default::default()
     };
     let (opened, fx) =
         rig.rt
@@ -2013,6 +2014,7 @@ fn approval_closed_is_scope_checked() {
         tool: "Bash".into(),
         summary: "ls".into(),
         always_rules: Vec::new(),
+        ..Default::default()
     };
     let mut ids = Vec::new();
     for (sid, pgen) in [(SID, PGEN), (SID_B, PGEN_B)] {
@@ -2713,6 +2715,7 @@ fn a_session_back_in_sight_brings_back_its_pending_approvals() {
             tool: "Bash".into(),
             summary: "rm -rf build".into(),
             always_rules: Vec::new(),
+            ..Default::default()
         };
         let (opened, fx) =
             rig.rt

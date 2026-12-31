@@ -234,7 +234,10 @@ fn a_request_is_reported_redacted_and_the_decision_reaches_the_hook() {
     let hook = s.hook("claude", 30, SECRET_BASH);
     let got = events(&mut a, true);
     assert_eq!(got.len(), 1);
-    let Event::Request { request_id, info } = &got[0] else {
+    let Event::Request {
+        request_id, info, ..
+    } = &got[0]
+    else {
         panic!("{got:?}")
     };
     assert_eq!(info.tool, "Bash");
@@ -251,6 +254,7 @@ fn a_request_is_reported_redacted_and_the_decision_reaches_the_hook() {
             request_id,
             ApprovalDecision::AllowAlways,
             Some(&rule),
+            None,
             None,
             None
         ),
@@ -271,7 +275,7 @@ fn a_remote_allow_and_its_post_in_the_same_poll_are_applied() {
     let mut a = watcher(&s, Agent::Claude).with_confirm(Duration::from_secs(60));
     let hook = s.hook("claude", 30, SECRET_BASH);
     let id = request_id(&events(&mut a, true)[0]);
-    a.decide(&id, ApprovalDecision::AllowOnce, None, None, None);
+    a.decide(&id, ApprovalDecision::AllowOnce, None, None, None, None);
     assert!(printed(hook).contains(r#""behavior":"allow""#));
     // The tool ran (PostToolUse) before the worker looked again.
     s.post(&post_body());
@@ -288,7 +292,7 @@ fn a_remote_deny_followed_by_the_tool_running_is_unknown() {
     let mut a = watcher(&s, Agent::Claude).with_confirm(Duration::from_secs(60));
     let hook = s.hook("claude", 30, SECRET_BASH);
     let id = request_id(&events(&mut a, true)[0]);
-    a.decide(&id, ApprovalDecision::Deny, None, None, Some("no"));
+    a.decide(&id, ApprovalDecision::Deny, None, None, Some("no"), None);
     assert!(printed(hook).contains(r#""behavior":"deny""#));
     assert!(
         a.poll(true, Vec::new()).is_empty(),
@@ -308,7 +312,14 @@ fn a_remote_deny_confirmed_by_its_tool_result_is_applied() {
     let mut a = watcher(&s, Agent::Claude).with_confirm(Duration::from_secs(60));
     let hook = s.hook("claude", 30, SECRET_BASH);
     let id = request_id(&events(&mut a, true)[0]);
-    a.decide(&id, ApprovalDecision::Deny, None, None, Some("use staging"));
+    a.decide(
+        &id,
+        ApprovalDecision::Deny,
+        None,
+        None,
+        Some("use staging"),
+        None,
+    );
     printed(hook);
     assert!(a.poll(true, Vec::new()).is_empty());
     let result = Evidence::Tool {
@@ -331,7 +342,7 @@ fn terminal_evidence_before_the_claim_is_unknown() {
     let mut sleeper = s.fake_request("abc", SECRET_BASH);
     mtime_ms_ago(&s.approvals().join("req-abc.json"), 5000);
     let id = request_id(&events(&mut a, true)[0]);
-    a.decide(&id, ApprovalDecision::AllowOnce, None, None, None);
+    a.decide(&id, ApprovalDecision::AllowOnce, None, None, None, None);
     // The hook claims it now; the terminal's answer (a post) is 2 s older.
     let taken = s.approvals().join("taken-abc.json");
     std::fs::rename(s.approvals().join("dec-abc.json"), &taken).unwrap();
@@ -357,7 +368,7 @@ fn a_decision_not_yet_taken_is_withdrawn_when_the_terminal_says_it_answered() {
     let mut a = watcher(&s, Agent::Claude);
     let mut sleeper = s.fake_request("abc", SECRET_BASH);
     let id = request_id(&events(&mut a, true)[0]);
-    a.decide(&id, ApprovalDecision::AllowOnce, None, None, None);
+    a.decide(&id, ApprovalDecision::AllowOnce, None, None, None, None);
     s.post(&post_body());
     assert!(a.poll(true, Vec::new()).is_empty());
     assert_ne!(
@@ -387,19 +398,33 @@ fn deny_and_bad_decisions() {
     let id = request_id(&events(&mut a, true)[0]);
     let refused = |id: &str| Some(applied(id, ApplyOutcome::NotDelivered));
     assert_eq!(
-        a.decide(&id, ApprovalDecision::AllowAlways, Some("r0-x"), None, None),
+        a.decide(
+            &id,
+            ApprovalDecision::AllowAlways,
+            Some("r0-x"),
+            None,
+            None,
+            None
+        ),
         refused(&id)
     );
     assert_eq!(
-        a.decide("nope", ApprovalDecision::AllowOnce, None, None, None),
+        a.decide("nope", ApprovalDecision::AllowOnce, None, None, None, None),
         refused("nope")
     );
     assert_eq!(
-        a.decide(&id, ApprovalDecision::Deny, None, None, Some("not on prod")),
+        a.decide(
+            &id,
+            ApprovalDecision::Deny,
+            None,
+            None,
+            Some("not on prod"),
+            None
+        ),
         None
     );
     assert_eq!(
-        a.decide(&id, ApprovalDecision::AllowOnce, None, None, None),
+        a.decide(&id, ApprovalDecision::AllowOnce, None, None, None, None),
         refused(&id)
     );
     assert_eq!(
@@ -424,29 +449,501 @@ fn without_a_broker_the_hook_is_released_at_once() {
     assert!(s.files().is_empty());
 }
 
+/// A question of the main agent of `s1`, or of its subagent `agent`.
+fn question(text: &str, agent: Option<&str>) -> Value {
+    serde_json::json!({"hook_event_name": "PermissionRequest", "session_id": "s1",
+        "agent_id": agent, "tool_name": "AskUserQuestion",
+        "tool_input": {"questions": [{"question": text, "header": "Drink", "multiSelect": false,
+            "options": [{"label": "Tea", "description": ""}, {"label": "Coffee", "description": ""}]}]}})
+}
+
+/// `asked`'s own `PostToolUse` after somebody answered `answer`.
+fn answered(asked: &Value, answer: &str) -> String {
+    let mut post = asked.clone();
+    post["hook_event_name"] = "PostToolUse".into();
+    let text = asked["tool_input"]["questions"][0]["question"].clone();
+    post["tool_input"]["answers"] = serde_json::json!({text.as_str().unwrap(): answer});
+    post.to_string()
+}
+
 #[test]
-fn adoption_releases_what_the_new_broker_does_not_know() {
+fn a_question_answered_from_an_app_reaches_claude() {
     let s = Session::new();
-    let mut a = watcher(&s, Agent::Codex);
-    let first = s.hook("codex", 30, SECRET_BASH);
-    let one = request_id(&events(&mut a, true)[0]);
-    let second = s.hook("codex", 30, SECRET_BASH);
-    let two = request_id(&events(&mut a, true)[0]);
-    assert!(a.take_released().is_empty());
-    a.keep_only(std::slice::from_ref(&two));
-    // the released one waits in Codex's own dialog
-    assert!(!a.take_released().is_empty());
-    assert_eq!(printed(first), "");
-    a.decide(&two, ApprovalDecision::AllowOnce, None, None, None);
-    assert!(printed(second).contains(r#""behavior":"allow""#));
-    // The released one closes `released`, so the broker drops its card.
+    let mut a = watcher(&s, Agent::Claude);
+    let asked = question("Tea or coffee?", None);
+    let hook = s.hook("claude", 30, &asked.to_string());
+    let got = events(&mut a, true);
+    let id = request_id(&got[0]);
+    let Event::Request { info, .. } = &got[0] else {
+        unreachable!()
+    };
+    assert_eq!(info.questions.as_ref().unwrap()[0].options.len(), 2);
+    let answers = [QuestionAnswer {
+        options: vec![1],
+        text: None,
+    }];
+    // A bare allow leaves the question open: it isn't one.
     assert_eq!(
-        drained(&mut a),
-        vec![
-            closed(&one, ApprovalCloseReason::Released),
-            applied(&two, ApplyOutcome::Ok)
-        ]
+        a.decide(&id, ApprovalDecision::AllowOnce, None, None, None, None),
+        Some(applied(&id, ApplyOutcome::NotDelivered))
     );
+    let answer = ApprovalDecision::Answer;
+    assert_eq!(
+        a.decide(&id, answer, None, None, None, Some(&answers)),
+        None
+    );
+    let out: Value = serde_json::from_str(&printed(hook)).unwrap();
+    let decision = &out["hookSpecificOutput"]["decision"];
+    assert_eq!(
+        decision["updatedInput"]["answers"],
+        serde_json::json!({"Tea or coffee?": "Coffee"})
+    );
+    s.post(&answered(&asked, "Coffee"));
+    assert_eq!(drained(&mut a), [applied(&id, ApplyOutcome::Ok)]);
+}
+
+/// Answered in the terminal, a question's own result says so at once: of the
+/// agent that asked, and the first of two that are the same.
+#[test]
+fn a_questions_own_result_closes_it() {
+    let s = Session::new();
+    let mut a = watcher(&s, Agent::Claude);
+    let asked = question("Tea or coffee?", None);
+    let first = s.hook("claude", 30, &asked.to_string());
+    let one = request_id(&events(&mut a, true)[0]);
+    std::thread::sleep(Duration::from_millis(20));
+    let second = s.hook("claude", 30, &asked.to_string());
+    let two = request_id(&events(&mut a, true)[0]);
+    for other in [
+        question("Tea or coffee?", Some("a1")),
+        question("With milk?", None),
+    ] {
+        s.post(&answered(&other, "Tea"));
+        assert!(a.poll(true, Vec::new()).is_empty(), "{other}");
+    }
+    let terminal = ApprovalCloseReason::AnsweredTerminal;
+    s.post(&answered(&asked, "Tea"));
+    assert_eq!(a.poll(true, Vec::new()), [closed(&one, terminal)]);
+    assert_eq!(printed(first), "", "no decision");
+    s.post(&answered(&asked, "Tea"));
+    assert_eq!(a.poll(true, Vec::new()), [closed(&two, terminal)]);
+    assert_eq!(printed(second), "");
+    assert!(!a.take_answer_hint(), "nothing to say at the terminal");
+}
+
+/// Claude Code's dialogs stand in its input box's place: with the box back, the
+/// ones that were up have ended, and only then.
+#[test]
+fn the_input_box_back_on_the_screen_closes_what_was_asked() {
+    const BACK: Duration = Duration::from_millis(150);
+    let s = Session::new();
+    let mut a = watcher(&s, Agent::Claude).with_box_back(BACK);
+    let hooks: Vec<Child> = (0..2).map(|_| s.hook("claude", 30, SECRET_BASH)).collect();
+    let mut ids = Vec::new();
+    while ids.len() < 2 {
+        ids.extend(events(&mut a, true).iter().map(request_id));
+    }
+    let (dialog, input_box, neither) = ((MAIN, false), (None, true), (None, false));
+    let shows = |a: &mut Approvals, (dialog, input_box)| a.on_screen(dialog, input_box);
+    // The dialog isn't drawn yet.
+    shows(&mut a, input_box);
+    std::thread::sleep(BACK * 2);
+    assert!(shows(&mut a, input_box).is_empty());
+    // One dialog after the other, the box for a moment between them, and the
+    // transcript view, which shows neither.
+    for seen in [dialog, input_box, dialog, input_box, neither] {
+        assert!(shows(&mut a, seen).is_empty(), "{seen:?}");
+    }
+    std::thread::sleep(BACK * 2);
+    for seen in [neither, dialog, input_box] {
+        assert!(shows(&mut a, seen).is_empty(), "{seen:?}");
+    }
+    std::thread::sleep(BACK * 2);
+    let mut got = shows(&mut a, input_box);
+    got.sort_by_key(|e| format!("{e:?}"));
+    ids.sort();
+    let terminal = ApprovalCloseReason::AnsweredTerminal;
+    assert_eq!(got, [closed(&ids[0], terminal), closed(&ids[1], terminal)]);
+    for hook in hooks {
+        assert_eq!(printed(hook), "", "no decision");
+    }
+    // One that comes later has a dialog of its own to wait for.
+    let hook = s.hook("claude", 30, SECRET_BASH);
+    let id = request_id(&events(&mut a, true)[0]);
+    assert!(shows(&mut a, input_box).is_empty());
+    a.decide(&id, ApprovalDecision::AllowOnce, None, None, None, None);
+    assert!(printed(hook).contains("allow"));
+}
+
+/// Answered in the terminal before its hook took ours: ours is withdrawn.
+#[test]
+fn a_decision_not_taken_yet_goes_with_the_dialog() {
+    let s = Session::new();
+    let mut a = watcher(&s, Agent::Claude).with_box_back(Duration::ZERO);
+    let mut sleeper = s.fake_request("slow", SECRET_BASH);
+    let id = request_id(&events(&mut a, true)[0]);
+    a.on_screen(MAIN, false);
+    let decided = a.decide(&id, ApprovalDecision::AllowOnce, None, None, None, None);
+    assert_eq!(decided, None);
+    let terminal = ApprovalCloseReason::AnsweredTerminal;
+    assert_eq!(a.on_screen(None, true), [closed(&id, terminal)]);
+    let left = std::fs::read(s.approvals().join(format!("dec-{id}.json")));
+    assert_eq!(left.unwrap(), b"", "no decision");
+    sleeper.kill().unwrap();
+    sleeper.wait().unwrap();
+}
+
+const MAIN: Option<Dialog> = Some(Dialog::Main);
+const SUBAGENT: Option<Dialog> = Some(Dialog::Subagent);
+const DAY: u64 = 24 * 60 * 60 * 1000;
+
+/// A card that ends without an answer says nothing of its dialog: the request
+/// stands on until the call's result, the end of the main agent's turn, the box
+/// back on the screen or the person at the terminal says that it is gone.
+#[test]
+fn a_dialog_that_outlives_its_card_stands_on() {
+    let refused = applied("q", ApplyOutcome::NotDelivered);
+    let timed_out = closed("q", ApprovalCloseReason::TimedOut);
+    let released = closed("q", ApprovalCloseReason::Released);
+    let answered_here = closed("q", ApprovalCloseReason::AnsweredTerminal);
+    let asked = question("Tea or coffee?", None);
+    for (end, reported) in [
+        ("timed out", &timed_out),
+        ("released", &released),
+        ("withdrawn", &refused),
+        ("refused", &refused),
+    ] {
+        for gone in ["result", "turn", "box", "person"] {
+            let s = Session::new();
+            let mut a = watcher(&s, Agent::Claude).with_box_back(Duration::ZERO);
+            let mut hook = s.fake_request("q", &asked.to_string());
+            if end == "timed out" {
+                mtime_ms_ago(&s.approvals().join("req-q.json"), DAY - 2000);
+            }
+            events(&mut a, true);
+            a.on_screen(MAIN, false);
+            let ended = match end {
+                "timed out" => {
+                    hook.kill().unwrap();
+                    hook.wait().unwrap();
+                    a.poll(true, Vec::new())
+                }
+                "refused" => {
+                    let bare = a.decide("q", ApprovalDecision::AllowOnce, None, None, None, None);
+                    bare.into_iter().collect()
+                }
+                _ => {
+                    if end == "withdrawn" {
+                        a.decide("q", ApprovalDecision::Deny, None, None, None, None);
+                    }
+                    a.release("q");
+                    a.poll(true, Vec::new())
+                }
+            };
+            assert_eq!(ended, std::slice::from_ref(reported), "{end}");
+            // Whatever the card did, the hook ends without an answer.
+            if end != "refused" {
+                let _ = hook.kill();
+                hook.wait().unwrap();
+            }
+            assert!(a.poll(true, Vec::new()).is_empty());
+            assert!(a.on_screen(MAIN, false).is_empty());
+            assert!(a.stands("q") && a.take_gone().is_empty(), "{end}");
+            let said = match gone {
+                "result" => {
+                    s.post(&answered(&asked, "Tea"));
+                    a.poll(true, Vec::new())
+                }
+                "turn" => a.poll(true, vec![finished("s1", now_ms())]),
+                "box" => a.on_screen(None, true),
+                _ => a.answered_here(),
+            };
+            // A refused answer left the request open: it ends as any other.
+            if end == "refused" {
+                assert_eq!(said, std::slice::from_ref(&answered_here), "{gone}");
+                assert_eq!(a.stands("q"), gone == "box", "the hook runs still");
+                hook.kill().unwrap();
+                hook.wait().unwrap();
+                a.poll(true, Vec::new());
+                a.on_screen(None, true);
+            } else {
+                assert!(said.is_empty(), "{end}, {gone}: {said:?}");
+                assert_eq!(a.take_gone(), ["q"], "{end}, {gone}");
+            }
+            assert!(!a.stands("q"), "{end}, {gone}");
+            assert!(drained(&mut a).is_empty());
+            assert!(s.files().is_empty(), "{end}, {gone}: {:?}", s.files());
+        }
+    }
+}
+
+/// A request that no dialog came for doesn't hold everything for a day: it ends
+/// after ten minutes, once the input box is there and no dialog is.
+#[test]
+fn a_request_without_a_dialog_ends_after_ten_minutes() {
+    const MINUTE: u64 = 60 * 1000;
+    let s = Session::new();
+    let mut a = watcher(&s, Agent::Claude).with_box_back(Duration::ZERO);
+    let ask = |a: &mut Approvals, id: &str, ago: u64| {
+        let hook = s.fake_request(id, SECRET_BASH);
+        mtime_ms_ago(&s.approvals().join(format!("req-{id}.json")), ago);
+        events(a, true);
+        hook
+    };
+    let mut hooks = vec![ask(&mut a, "shown", 11 * MINUTE)];
+    a.on_screen(MAIN, false);
+    let shown = closed("shown", ApprovalCloseReason::AnsweredTerminal);
+    hooks.push(ask(&mut a, "old", 10 * MINUTE));
+    hooks.push(ask(&mut a, "young", 9 * MINUTE));
+    assert!(a.on_screen(None, false).is_empty(), "a menu, or a view");
+    let timed_out = closed("old", ApprovalCloseReason::TimedOut);
+    assert_eq!(a.on_screen(None, true), [shown, timed_out]);
+    let decision = std::fs::read(s.approvals().join("dec-old.json"));
+    assert_eq!(decision.unwrap(), b"", "no decision");
+    // Its dialog may come now.
+    assert!(a.stands("old") && a.on_screen(MAIN, false).is_empty());
+    assert!(a.stands("old") && a.stands("young"));
+    for hook in &mut hooks {
+        hook.kill().unwrap();
+        hook.wait().unwrap();
+    }
+}
+
+/// The dialog of a card that ended may come only then: the box that was on the
+/// screen before doesn't say that it is gone.
+#[test]
+fn a_box_from_before_says_nothing_of_a_dialog() {
+    const BACK: Duration = Duration::from_millis(150);
+    let s = Session::new();
+    let mut a = watcher(&s, Agent::Claude).with_box_back(BACK);
+    let mut hook = s.fake_request("q", SECRET_BASH);
+    events(&mut a, true);
+    a.on_screen(None, true);
+    a.release("q");
+    // The hook sees the release up to two seconds later.
+    std::thread::sleep(BACK * 2);
+    a.poll(true, Vec::new());
+    a.on_screen(None, true);
+    assert!(a.answered_here().is_empty() && a.stands("q"));
+    hook.kill().unwrap();
+    hook.wait().unwrap();
+    a.poll(true, Vec::new());
+    a.on_screen(None, true);
+    assert!(a.stands("q"), "it has ended just now");
+    std::thread::sleep(BACK * 2);
+    a.on_screen(None, true);
+    assert_eq!(a.take_gone(), ["q"]);
+}
+
+/// A hook that hangs doesn't hold messages for a day.
+#[test]
+fn a_hook_that_hangs_counts_as_ended() {
+    let s = Session::new();
+    let mut a = watcher(&s, Agent::Claude).with_box_back(Duration::ZERO);
+    let mut hook = s.fake_request("q", SECRET_BASH);
+    events(&mut a, true);
+    a.release("q");
+    a.poll(true, Vec::new());
+    assert!(a.on_screen(None, true).is_empty() && a.stands("q"));
+    let then = Instant::now().checked_sub(HOOK_ENDS).unwrap();
+    a.set("q", State::Standing(then));
+    a.poll(true, Vec::new());
+    a.on_screen(None, true);
+    assert_eq!(a.take_gone(), ["q"]);
+    hook.kill().unwrap();
+    hook.wait().unwrap();
+}
+
+/// After a no with words Claude asks again within the two seconds: the card before
+/// goes at once, but only when the main agent asks, and the box came in between.
+#[test]
+fn the_main_agents_next_request_closes_the_one_before() {
+    let s = Session::new();
+    let mut a = watcher(&s, Agent::Claude);
+    let mut hooks = Vec::new();
+    let mut ask = |a: &mut Approvals, id: &str, body: &str| {
+        hooks.push(s.fake_request(id, body));
+        a.poll(true, Vec::new())
+    };
+    ask(&mut a, "a", SECRET_BASH);
+    a.on_screen(MAIN, false);
+    assert_eq!(ask(&mut a, "b", SECRET_BASH).len(), 1, "no box in between");
+    a.on_screen(MAIN, false);
+    assert!(a.on_screen(None, true).is_empty());
+    assert_eq!(ask(&mut a, "c", &background("ls")).len(), 1, "a subagent");
+    // Its dialog is up before its request is read.
+    a.on_screen(MAIN, false);
+    let next = ask(&mut a, "d", SECRET_BASH);
+    let terminal = ApprovalCloseReason::AnsweredTerminal;
+    assert_eq!(next[..2], [closed("a", terminal), closed("b", terminal)]);
+    assert_eq!((next.len(), request_id(&next[2])), (3, "d".to_string()));
+    assert!(!a.stands("a") && a.stands("c") && a.stands("d"));
+    // The box was there long before.
+    a.on_screen(MAIN, false);
+    a.on_screen(None, true);
+    let long_ago = Instant::now().checked_sub(JUST_BEFORE);
+    a.waiting.get_mut("d").unwrap().boxed = long_ago;
+    assert_eq!(ask(&mut a, "e", SECRET_BASH).len(), 1);
+    for mut hook in hooks {
+        hook.kill().unwrap();
+        hook.wait().unwrap();
+    }
+}
+
+/// A permission for `command`, asked by a subagent.
+fn background(command: &str) -> String {
+    serde_json::json!({"hook_event_name": "PermissionRequest", "session_id": "s1",
+        "agent_id": "a1", "tool_name": "Bash", "tool_input": {"command": command}})
+    .to_string()
+}
+
+/// A background agent's dialog comes once its hook has ended: the main agent's
+/// dialog says nothing of its request, and however its card ends without an answer
+/// from an app, the request holds messages until that dialog has come and gone.
+#[test]
+fn a_background_agents_dialog_comes_after_its_hook() {
+    const BACK: Duration = Duration::from_millis(150);
+    let terminal = ApprovalCloseReason::AnsweredTerminal;
+    for end in ["person", "box", "killed"] {
+        let s = Session::new();
+        let mut a = watcher(&s, Agent::Claude).with_box_back(BACK);
+        let mut hook = s.fake_request("back", &background("ls"));
+        let mut main = s.fake_request("main", SECRET_BASH);
+        while a.waiting() < 2 {
+            a.poll(true, Vec::new());
+        }
+        a.on_screen(MAIN, false);
+        a.on_screen(None, true);
+        std::thread::sleep(BACK * 2);
+        assert_eq!(a.on_screen(None, true), [closed("main", terminal)]);
+        let end_hook = |hook: &mut Child| {
+            hook.kill().unwrap();
+            hook.wait().unwrap();
+        };
+        end_hook(&mut main);
+        a.poll(true, Vec::new());
+        std::thread::sleep(BACK * 2);
+        a.on_screen(None, true);
+        assert_eq!(a.take_gone(), ["main"]);
+        assert!(a.stands("back"));
+        let card = match end {
+            "person" => a.answered_here(),
+            // Shown while its hook waits, as another agent's than a background one.
+            "box" => {
+                a.on_screen(SUBAGENT, false);
+                a.on_screen(None, true);
+                std::thread::sleep(BACK * 2);
+                a.on_screen(None, true)
+            }
+            _ => {
+                end_hook(&mut hook);
+                a.poll(true, Vec::new())
+            }
+        };
+        let reason = match end {
+            "killed" => ApprovalCloseReason::Interrupted,
+            _ => terminal,
+        };
+        assert_eq!(card, [closed("back", reason)], "{end}");
+        if end != "killed" {
+            end_hook(&mut hook);
+        }
+        a.poll(true, Vec::new());
+        a.on_screen(None, true);
+        assert!(a.stands("back"), "{end}: it may come now");
+        a.on_screen(SUBAGENT, false);
+        std::thread::sleep(BACK * 2);
+        a.on_screen(SUBAGENT, false);
+        a.on_screen(None, true);
+        assert!(a.stands("back") && a.take_gone().is_empty(), "{end}");
+        std::thread::sleep(BACK * 2);
+        assert!(a.on_screen(None, true).is_empty());
+        assert_eq!(a.take_gone(), ["back"], "{end}");
+        assert!(drained(&mut a).is_empty());
+    }
+}
+
+/// Of two subagents' requests the screen doesn't say which one's dialog is up: the
+/// one that waits for an app stays open.
+#[test]
+fn two_background_agents_requests_are_not_mixed_up() {
+    let s = Session::new();
+    let mut a = watcher(&s, Agent::Claude).with_box_back(Duration::ZERO);
+    let mut hooks = vec![s.fake_request("one", &background("ls"))];
+    events(&mut a, true);
+    // It may be the one of the other, whose request comes a moment later.
+    a.on_screen(SUBAGENT, false);
+    hooks.push(s.fake_request("two", &background("ls")));
+    events(&mut a, true);
+    a.on_screen(SUBAGENT, false);
+    assert!(a.on_screen(None, true).is_empty());
+    a.release("one");
+    let released = closed("one", ApprovalCloseReason::Released);
+    assert_eq!(a.poll(true, Vec::new()), [released]);
+    hooks[0].kill().unwrap();
+    hooks[0].wait().unwrap();
+    a.poll(true, Vec::new());
+    a.on_screen(SUBAGENT, false);
+    assert!(a.on_screen(None, true).is_empty());
+    assert_eq!(a.take_gone(), ["one"]);
+    // The only one now: a dialog of a subagent is its own.
+    a.on_screen(SUBAGENT, false);
+    let answered = closed("two", ApprovalCloseReason::AnsweredTerminal);
+    assert_eq!(a.on_screen(None, true), [answered]);
+    hooks[1].kill().unwrap();
+    hooks[1].wait().unwrap();
+}
+
+/// Claude Code shows its dialog whether or not the runtime runs: its hook waits
+/// on, and the next broker hears of the same approval.
+#[test]
+fn claudes_request_waits_for_the_next_broker() {
+    let s = Session::new();
+    let mut a = watcher(&s, Agent::Claude);
+    let hook = s.hook("claude", 30, SECRET_BASH);
+    let first = events(&mut a, false);
+    let id = request_id(&first[0]);
+    let approval = |events: &[Event]| match events {
+        [Event::Request { info, .. }] => info.approval_id.clone().unwrap(),
+        other => panic!("{other:?}"),
+    };
+    assert_eq!(approval(&a.again()), approval(&first));
+    assert_eq!(request_id(&a.again()[0]), id);
+    a.decide(&id, ApprovalDecision::AllowOnce, None, None, None, None);
+    assert!(a.again().is_empty(), "answered");
+    assert!(printed(hook).contains(r#""behavior":"allow""#));
+}
+
+/// A day, by the clock: a decision still goes after eleven minutes, none does
+/// in the last seconds, and a hook that ends then timed out.
+#[test]
+fn claude_waits_a_day() {
+    let s = Session::new();
+    let mut a = watcher(&s, Agent::Claude);
+    let mut ask = |ago: u64| {
+        let id = format!("old{ago}");
+        let sleeper = s.fake_request(&id, SECRET_BASH);
+        mtime_ms_ago(&s.approvals().join(format!("req-{id}.json")), ago);
+        let got = events(&mut a, true);
+        let Event::Request { waited_ms, .. } = &got[0] else {
+            panic!("{got:?}")
+        };
+        assert!((ago..ago + 20_000).contains(waited_ms), "{waited_ms}");
+        let decided = a.decide(&id, ApprovalDecision::Deny, None, None, None, None);
+        (id, sleeper, decided)
+    };
+    let (_, mut sleeper, decided) = ask(11 * 60 * 1000);
+    assert_eq!(decided, None);
+    let (id, mut late, decided) = ask(DAY - 4000);
+    assert_eq!(decided, Some(applied(&id, ApplyOutcome::NotDelivered)));
+    late.kill().unwrap();
+    late.wait().unwrap();
+    assert_eq!(
+        a.poll(true, Vec::new()),
+        [closed(&id, ApprovalCloseReason::TimedOut)]
+    );
+    sleeper.kill().unwrap();
+    sleeper.wait().unwrap();
 }
 
 #[test]
@@ -488,7 +985,7 @@ fn a_killed_hook_is_interrupted_and_a_late_decision_refused() {
         vec![closed(&id, ApprovalCloseReason::Interrupted)]
     );
     assert_eq!(
-        a.decide(&id, ApprovalDecision::AllowOnce, None, None, None),
+        a.decide(&id, ApprovalDecision::AllowOnce, None, None, None, None),
         Some(applied(&id, ApplyOutcome::NotDelivered))
     );
     assert!(s.files().is_empty(), "{:?}", s.files());
@@ -714,7 +1211,7 @@ fn a_decision_taken_after_the_turn_ended_is_unknown() {
         let mut sleeper = s.fake_request("abc", SECRET_BASH);
         mtime_ms_ago(&s.approvals().join("req-abc.json"), 5000);
         let id = request_id(&events(&mut a, true)[0]);
-        a.decide(&id, ApprovalDecision::AllowOnce, None, None, None);
+        a.decide(&id, ApprovalDecision::AllowOnce, None, None, None, None);
         std::fs::rename(
             s.approvals().join("dec-abc.json"),
             s.approvals().join("taken-abc.json"),
@@ -798,7 +1295,7 @@ fn oversized_files_are_not_read() {
     let hook = s.hook("claude", 30, &big);
     known(&mut a, 1, true);
     assert_eq!(printed(hook), "");
-    assert!(drained(&mut a).is_empty());
+    in_the_terminal(&mut a);
     // An oversized post never matches.
     let hook = s.hook("claude", 30, SECRET_BASH);
     let id = request_id(&events(&mut a, true)[0]);
@@ -817,7 +1314,14 @@ fn a_request_it_cannot_read_is_released() {
     let hook = s.hook("claude", 30, "not json");
     known(&mut a, 1, true);
     assert_eq!(printed(hook), "");
-    assert!(drained(&mut a).is_empty());
+    in_the_terminal(&mut a);
+}
+
+/// Nothing is said of a request that got no card, until its dialog is gone.
+fn in_the_terminal(a: &mut Approvals) {
+    assert!(a.poll(true, Vec::new()).is_empty() && a.waiting() == 1);
+    assert!(a.answered_here().is_empty());
+    assert!(drained(a).is_empty());
 }
 
 /// The worker polling as fast as it can while the hook claims and reads its
@@ -831,7 +1335,7 @@ fn a_claimed_decision_always_reaches_the_hook_however_fast_the_worker_polls() {
         let hook = s.hook("codex", 30, SECRET_BASH);
         let id = request_id(&events(&mut a, true)[0]);
         assert_eq!(
-            a.decide(&id, ApprovalDecision::AllowOnce, None, None, None),
+            a.decide(&id, ApprovalDecision::AllowOnce, None, None, None, None),
             None
         );
         let (tx, rx) = std::sync::mpsc::channel();
@@ -870,7 +1374,7 @@ fn a_decision_near_the_timeout_is_refused() {
     let id = request_id(&events(&mut a, true)[0]);
     std::thread::sleep(Duration::from_millis(1850));
     assert_eq!(
-        a.decide(&id, ApprovalDecision::AllowOnce, None, None, None),
+        a.decide(&id, ApprovalDecision::AllowOnce, None, None, None, None),
         Some(applied(&id, ApplyOutcome::NotDelivered))
     );
     assert!(!s.files().iter().any(|f| f.starts_with("dec-")));
@@ -891,13 +1395,15 @@ fn a_hook_ending_with_our_decision_untaken() {
         let mut sleeper = s.fake_request("untaken", SECRET_BASH);
         let id = request_id(&events(&mut a, true)[0]);
         assert_eq!(
-            a.decide(&id, ApprovalDecision::AllowOnce, None, None, None),
+            a.decide(&id, ApprovalDecision::AllowOnce, None, None, None, None),
             None
         );
         std::thread::sleep(Duration::from_millis(wait_ms));
         let _ = sleeper.kill();
         let _ = sleeper.wait();
         assert_eq!(events(&mut a, true), vec![closed(&id, reason)]);
+        a.answered_here();
+        assert!(drained(&mut a).is_empty());
         assert!(s.files().is_empty(), "{:?}", s.files());
     }
 }
@@ -1124,7 +1630,10 @@ const ALLOW: &str = r#"{"hookSpecificOutput":{"hookEventName":"PermissionRequest
 fn always_allow(s: &Session, a: &mut Approvals, stdin: &str) -> String {
     let hook = s.hook("codex", 30, stdin);
     let got = events(a, true);
-    let Event::Request { request_id, info } = &got[0] else {
+    let Event::Request {
+        request_id, info, ..
+    } = &got[0]
+    else {
         panic!("{got:?}")
     };
     let [rule] = info.always_rules.as_slice() else {
@@ -1138,6 +1647,7 @@ fn always_allow(s: &Session, a: &mut Approvals, stdin: &str) -> String {
             ApprovalDecision::AllowAlways,
             Some(&rule_id),
             Some(&grant()),
+            None,
             None
         ),
         None
@@ -1248,7 +1758,10 @@ fn a_rule_without_a_grant_is_not_kept() {
     let mut a = watcher(&s, Agent::Codex);
     let hook = s.hook("codex", 30, &codex_ask("npm test", "/p"));
     let got = events(&mut a, true);
-    let Event::Request { request_id, info } = &got[0] else {
+    let Event::Request {
+        request_id, info, ..
+    } = &got[0]
+    else {
         panic!("{got:?}")
     };
     let rule_id = info.always_rules[0].rule_id.clone();
@@ -1257,6 +1770,7 @@ fn a_rule_without_a_grant_is_not_kept() {
             request_id,
             ApprovalDecision::AllowAlways,
             Some(&rule_id),
+            None,
             None,
             None
         ),
@@ -1335,7 +1849,10 @@ fn a_session_holds_at_most_32_rules() {
     // A full session offers no more session rules on its cards.
     let hook = s.hook("codex", 30, &codex_ask("echo 100", "/p"));
     let got = events(&mut a, true);
-    let Event::Request { request_id, info } = &got[0] else {
+    let Event::Request {
+        request_id, info, ..
+    } = &got[0]
+    else {
         panic!("{got:?}")
     };
     assert!(info.always_rules.is_empty(), "{info:?}");
@@ -1430,7 +1947,10 @@ fn a_rule_the_full_session_cannot_keep_is_reported_before_the_answer_completes()
     // Offered while there was room…
     let hook = s.hook("codex", 30, &codex_ask("npm test", "/p"));
     let got = events(&mut a, true);
-    let Event::Request { request_id, info } = &got[0] else {
+    let Event::Request {
+        request_id, info, ..
+    } = &got[0]
+    else {
         panic!("{got:?}")
     };
     let offered = info.always_rules[0].rule_id.clone();
@@ -1443,6 +1963,7 @@ fn a_rule_the_full_session_cannot_keep_is_reported_before_the_answer_completes()
             ApprovalDecision::AllowAlways,
             Some(&offered),
             Some(&grant()),
+            None,
             None
         ),
         None

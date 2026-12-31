@@ -378,8 +378,10 @@ impl<'a> Router<'a> {
         }
     }
 
-    /// Sends `frame` on `handle`; the events of Atem's next record, or the
-    /// channel's close.
+    /// Sends `frame` on `handle`; the events of Atem's answer, or the
+    /// channel's close. A change of the host's lock state isn't the answer:
+    /// the host's first look at it after a start also finds which tools are
+    /// missing, and on a loaded machine that comes after the first channels.
     pub fn round(
         &mut self,
         handle: &str,
@@ -387,7 +389,12 @@ impl<'a> Router<'a> {
         frame: &[u8],
     ) -> Result<Vec<CEvent>, Option<String>> {
         self.frame(handle, frame);
-        self.events(handle, attached)
+        loop {
+            let events = self.events(handle, attached)?;
+            if !matches!(events[..], [CEvent::CredChanged(_)]) {
+                return Ok(events);
+            }
+        }
     }
 
     /// Atem's next record on `handle`, as events (or its close). One that

@@ -122,6 +122,10 @@ a kind other than `prompt`; and a prompt's `files`, a list of strings in its
 payload and digest, 1 to 10 different UUID v4s. And session/files-v1
 (session-v1 §6 "Files"): the field a described file breaks, the name a disk
 name is sent under, and which of the files' messages decode. And
+session/approvals-v1 (session-v1 §6a): each approval's card with questions or
+a plan, read or refused with the field that breaks its rule; what keeps an
+answer from fitting its question; which payloads decode; and which of them fit
+the card they name. And
 session/load-v1 (session-v1 R9.18): the `load` messages that read, and of
 each other one the field that breaks its rule. And
 session/commands-v1 (session-v1 R9.19): each command statement read,
@@ -12204,6 +12208,171 @@ def check_session_files(file, data, report):
         case.equal(codes, {"no_space", "digest_mismatch", "files_not_ready"}, "the three errors")
 
 
+# --------------------------------------------------- session/approvals-v1
+
+CARD_FIELDS = {"v", "op", "id", "approval_id", "session_id", "process_gen", "tool", "summary", "created_at", "always_rules"}
+ANSWER_PROBLEMS = {
+    "unknown_option": "no such option",
+    "nothing": "a question has no answer",
+    "text_empty": "the text is empty",
+    "text_too_long": "the text is over 2048 bytes",
+    "text_character": "the text has a control character",
+    "too_many": "one option or a text, not more",
+}
+
+
+def shown_text(v, low, high, spaces=""):
+    """`low` to `high` bytes of UTF-8 with no control character but `spaces`."""
+    return isinstance(v, str) and low <= len(v.encode()) <= high and not any(unicodedata.category(c) == "Cc" and c not in spaces for c in v)
+
+
+def question_breaks(q):
+    """The field of a question that breaks its rule, or None."""
+    if not isinstance(q, dict) or not isinstance(q.get("multi_select"), bool) or not isinstance(q.get("options"), list):
+        return "form"
+    options = q["options"]
+    if not all(isinstance(q.get(f), str) for f in ("header", "question")) or not all(isinstance(o, dict) and isinstance(o.get(f), str) for o in options for f in ("label", "description")):
+        return "form"
+    if not shown_text(q["header"], 0, 64):
+        return "header"
+    if not shown_text(q["question"], 1, 2048, "\n"):
+        return "question"
+    if not 1 <= len(options) <= 8:
+        return "options count"
+    for o in options:
+        if not shown_text(o["label"], 1, 256):
+            return "label"
+        if not shown_text(o["description"], 0, 1024, "\n"):
+            return "description"
+    return None
+
+
+def card_breaks(m):
+    """What breaks the rule of an `approval_request` (session-v1 §6a), `form`
+    for a missing field or a value of another type, or None. Unknown fields are
+    ignored."""
+    d = m["data"]
+    if m["type"] != "session" or d["v"] != 1 or d["op"] != "approval_request" or not CARD_FIELDS <= set(d):
+        return "form"
+    if not all(is_uuid(d[f], 4) for f in ("id", "approval_id", "process_gen")) or not re.fullmatch(SESSION_ID, d["session_id"]) or not safe_int(d["created_at"]):
+        return "form"
+    if not shown_text(d["tool"], 1, 128):
+        return "tool"
+    if not shown_text(d["summary"], 0, 512):
+        return "summary"
+    # `null` is no value of either: a field is there, or it isn't.
+    if "questions" in d and not isinstance(d["questions"], list) or "plan" in d and not isinstance(d["plan"], str):
+        return "form"
+    asks = [f for f in ("questions", "plan") if f in d]
+    if asks and d["always_rules"]:
+        return "always_rules beside a question or a plan"
+    if len(asks) == 2:
+        return "questions and plan"
+    if "plan" in d:
+        return None if shown_text(d["plan"], 1, 32 * 1024, "\n\t") else "plan"
+    if "questions" not in d:
+        return None
+    broken = [question_breaks(q) for q in d["questions"]]
+    if "form" in broken:
+        return "form"
+    if not 1 <= len(broken) <= 4:
+        return "questions count"
+    return next((b for b in broken if b), None)
+
+
+def answer_problem(answer, count, multi):
+    """What keeps an answer from a question of `count` options, the first that
+    applies, or None."""
+    options, text = answer["options"], answer.get("text")
+    if any(n >= count for n in options) or any(a >= b for a, b in zip(options, options[1:])):
+        return "unknown_option"
+    if not options and text is None:
+        return "nothing"
+    if text is not None and not shown_text(text, 1, 2048, "\n\t"):
+        return "text_empty" if text == "" else "text_too_long" if len(text.encode()) > 2048 else "text_character"
+    if not multi and len(options) + (text is not None) > 1:
+        return "too_many"
+    return None
+
+
+def answer_form(a):
+    return isinstance(a, dict) and {"options"} <= set(a) <= {"options", "text"} and isinstance(a["options"], list) and all(safe_int(n) for n in a["options"]) and ("text" not in a or isinstance(a["text"], str))
+
+
+def approval_payload_decodes(p):
+    """Whether the payload of an approval's answer has its form: what no card
+    could take isn't one."""
+    decision = p.get("decision")
+    beside = {"allow_always": {"rule_id"}, "answer": {"answers"}}.get(decision, set())
+    if decision not in ("allow_once", "allow_always", "deny", "answer") or not is_uuid(p.get("approval_id"), 4):
+        return False
+    more = set(p) - {"approval_id", "decision"}
+    if decision == "deny":
+        return more <= {"message"} and shown_text(p.get("message", ""), 0, 2048, "\n\t")
+    if more != beside:
+        return False
+    if decision == "allow_always":
+        return isinstance(p["rule_id"], str)
+    if decision == "allow_once":
+        return True
+    answers = p["answers"]
+    # Eight options of a question that takes several: the most any card has.
+    return isinstance(answers, list) and 1 <= len(answers) <= 4 and all(answer_form(a) and answer_problem(a, 8, True) is None for a in answers)
+
+
+def answer_refused(p, card):
+    """The detail of a host that refuses a payload its card can't take, or
+    None."""
+    questions = card.get("questions")
+    if p["decision"] == "answer":
+        if questions is None:
+            return "this approval asks no question"
+        if len(p["answers"]) != len(questions):
+            return "one answer for each question"
+        problems = [answer_problem(a, len(q["options"]), q["multi_select"]) for a, q in zip(p["answers"], questions)]
+        return next((ANSWER_PROBLEMS[x] for x in problems if x), None)
+    if questions is not None and p["decision"] == "allow_once":
+        return "a question needs an answer"
+    return None
+
+
+def check_session_approvals(file, data, report):
+    """session/approvals-v1: every verdict derived here, and what the cases
+    cover."""
+    with report.case(file, "file") as case:
+        case.equal((data.get("name"), data.get("kind"), data.get("requires")), (file, "vectors", "approvals"), "name, kind, requires")
+    with report.case(file, "cards") as case:
+        for c in data["read"]:
+            case.equal(card_breaks(c["message"]), None, f"{c['name']}: read")
+        for c in data["refused"]:
+            why = "form" if c["why"] is None else c["why"].removeprefix("invalid ")
+            case.equal(card_breaks(c["message"]), why, f"{c['name']}: refused")
+        read = [c["message"]["data"] for c in data["read"]]
+        questions = [q for d in read for q in d.get("questions", [])]
+        case.check(any("questions" not in d and "plan" not in d for d in read), "a card with neither")
+        case.check({len(d["questions"]) for d in read if "questions" in d} >= {1, 4}, "one question and four")
+        case.check({len(q["options"]) for q in questions} >= {1, 8}, "one option and eight")
+        case.check(any(len(d.get("plan", "").encode()) == 32 * 1024 for d in read), "the longest plan")
+        broken = {"questions and plan", "always_rules beside a question or a plan", "questions count", "options count", "header", "question", "label", "description", "plan", "form"}
+        case.check({card_breaks(c["message"]) for c in data["refused"]} >= broken, "every rule broken")
+    with report.case(file, "problems") as case:
+        for c in data["problems"]:
+            q = c["question"]
+            case.equal(question_breaks(q), None, f"{c['name']}: its question")
+            case.equal(answer_problem(c["answer"], len(q["options"]), q["multi_select"]), c["problem"], c["name"])
+        case.equal({c["problem"] for c in data["problems"]}, {None, *ANSWER_PROBLEMS}, "every problem, and none")
+    with report.case(file, "payloads") as case:
+        for c in data["payloads"]:
+            case.equal(approval_payload_decodes(c["payload"]), c["decodes"], f"{c['name']}: {'decodes' if c['decodes'] else 'refused'}")
+    with report.case(file, "answers") as case:
+        cards = {c["name"]: c["message"]["data"] for c in data["read"]}
+        for c in data["answers"]:
+            case.check(approval_payload_decodes(c["payload"]), f"{c['name']}: decodes")
+            case.equal(answer_refused(c["payload"], cards[c["card"]]), c["refused"], c["name"])
+        taken = {(c["card"], c["payload"]["decision"]) for c in data["answers"] if c["refused"] is None}
+        case.check(taken >= {("question", "answer"), ("question", "deny"), ("plan", "allow_once"), ("plan", "deny")}, "each way to answer")
+
+
 # -------------------------------------------------------- session/load-v1
 
 
@@ -13138,6 +13307,8 @@ def main(argv):
     check_session_submit(submits, load_strict(fixtures / f"{submits}.json"), report)
     files = "session/files-v1"
     check_session_files(files, load_strict(fixtures / f"{files}.json"), report)
+    approvals = "session/approvals-v1"
+    check_session_approvals(approvals, load_strict(fixtures / f"{approvals}.json"), report)
     loads = "session/load-v1"
     check_session_load(loads, load_strict(fixtures / f"{loads}.json"), report)
     commands = "session/commands-v1"
