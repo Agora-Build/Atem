@@ -47,7 +47,7 @@ fn a_devices_request_reaches_the_runtime() {
     let mut damaged = open.to_json();
     damaged["id"] = json!(id());
     damaged["more"] = json!(1);
-    let forbidden = ("forbidden".to_owned(), Some("needs control".to_owned()));
+    let forbidden = ("forbidden".to_owned(), None);
     for request in [&open.to_json(), &damaged] {
         assert_eq!(error(&mut rig, "ch-bot", request), forbidden);
     }

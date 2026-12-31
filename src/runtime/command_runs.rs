@@ -2,6 +2,7 @@
 //! designs/agent-hosting.md "Commands"): each in a login shell of its own,
 //! whose output is kept here for the devices that look. Who may run one is
 //! checked before; no command and no output is logged or stored.
+use super::host_clock::os::boot_ns;
 use super::host_work::BASIC_ENV;
 use crate::chat::session::redact;
 use crate::memory::secrets::{is_token_char, opens_private_key};
@@ -24,7 +25,8 @@ use tokio::time::{Instant, sleep, sleep_until};
 
 /// Kept of a run's output: this much of its start and of its end.
 const EDGE: usize = 128 * 1024;
-/// How long a run may take.
+/// How long a run may take. The time the machine sleeps doesn't count: the
+/// command sleeps too.
 const LONGEST: Duration = Duration::from_secs(30 * 60);
 /// From TERM to KILL.
 const GRACE: Duration = Duration::from_secs(3);
@@ -135,7 +137,7 @@ impl CommandRuns {
             device_id: new.device_id,
             text: new.text,
             started_at: host_now().wall_ms,
-            started: Instant::now(),
+            started: boot_ns(),
             stop,
             now: Mutex::new(Now {
                 state: RunState::Running,
@@ -266,7 +268,9 @@ struct Run {
     device_id: String,
     text: String,
     started_at: u64,
-    started: Instant,
+    /// The same on the clock that counts the machine's sleep, as the clocks of
+    /// the apps do.
+    started: u64,
     stop: UnboundedSender<Stop>,
     now: Mutex<Now>,
 }
@@ -289,7 +293,7 @@ impl Run {
     }
 
     fn elapsed_ms(&self) -> u64 {
-        self.started.elapsed().as_millis() as u64
+        boot_ns().saturating_sub(self.started) / 1_000_000
     }
 
     fn info(&self) -> wire::Run {

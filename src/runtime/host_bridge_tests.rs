@@ -2095,6 +2095,16 @@ fn a_re_authentication_under_another_host_identity_ends_the_links_channels() {
         channels.send(&link, "mac-1", &mut attached, &request);
         let next = channels.next(&mut link, "mac-1", &mut attached, WAIT).await;
         assert!(is_sessions(&next), "{next:?}");
+        // The switch of the owner's commands comes after it.
+        let next = channels.next(&mut link, "mac-1", &mut attached, WAIT).await;
+        let is_switch = |e: &Event| {
+            matches!(e, Event::Family(f)
+                if f.data.as_ref().is_some_and(|data| data["op"] == "commands"))
+        };
+        assert!(
+            matches!(&next, Next::Events(events) if events.iter().any(is_switch)),
+            "{next:?}"
+        );
         // The device's verification now names another account.
         let entry = json!({
             "device_id": DEVICE, "data_account": "acct-other", "sign_gen": 1,

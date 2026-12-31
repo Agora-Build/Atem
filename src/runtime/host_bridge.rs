@@ -1498,6 +1498,7 @@ impl HostBridge {
             now: R9Now {
                 mono: self.clock.now(),
                 host: host_now(),
+                boot_ms: super::host_clock::os::boot_ns() / 1_000_000,
             },
         };
         let out = f(&mut self.r9, &mut parts);

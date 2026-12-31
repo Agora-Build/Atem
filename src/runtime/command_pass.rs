@@ -11,6 +11,7 @@ use crate::session_protocol::host::code_name;
 use crate::session_protocol::membership::HostPin;
 use crate::session_protocol::r9::CommandCall;
 use crate::session_protocol::wire::ErrorCode;
+use atem_client::commands::CommandRun;
 use atem_client::encoding::Hash32;
 use atem_client::session::commands::{
     self as wire, CommandChanged, CommandText, Commands, CommandsRequest, RunState,
@@ -29,15 +30,24 @@ pub(super) struct OwnerCommands {
     /// The switch as it was last read, and when.
     on: bool,
     looked: Option<Instant>,
-    /// The switch as each attachment was last told.
-    told: HashMap<String, bool>,
-    /// What each attachment has open.
-    open: HashMap<String, Open>,
-    /// The statement of each run an attachment started, by the run's id.
-    started: HashMap<String, HashMap<String, Hash32>>,
+    pub(super) connections: HashMap<String, Connection>,
 }
 
-/// A session an attachment gets the runs of.
+/// What is kept of an attachment as long as it is there.
+#[derive(Default)]
+pub(super) struct Connection {
+    /// The switch as it was last told.
+    told: Option<bool>,
+    open: Option<Open>,
+    /// The statement of each run it started, by the run's id. One runs once,
+    /// also when its run isn't kept any more.
+    started: HashMap<String, Hash32>,
+    /// Its device asked for a session's runs on a newer connection, and takes
+    /// that answer as the truth: nothing starts here any more.
+    ended: bool,
+}
+
+/// The session it gets the runs of.
 struct Open {
     session: String,
     /// Each run as it was last told: its state and the size of its output.
@@ -54,18 +64,12 @@ impl Open {
 }
 
 impl OwnerCommands {
-    /// Keeps nothing of the attachments that are gone. What they started goes
-    /// on.
-    fn retain(&mut self, there: impl Fn(&str) -> bool) {
-        self.told.retain(|attachment, _| there(attachment));
-        self.open.retain(|attachment, _| there(attachment));
-        self.started.retain(|attachment, _| there(attachment));
+    fn connection(&mut self, attachment: &str) -> &mut Connection {
+        self.connections.entry(attachment.into()).or_default()
     }
 
-    /// How much is kept of the attachments.
-    #[cfg(test)]
-    pub(super) fn kept_for(&self) -> usize {
-        self.told.len() + self.open.len() + self.started.len()
+    fn open_of(&mut self, attachment: &str) -> Option<&mut Open> {
+        self.connections.get_mut(attachment)?.open.as_mut()
     }
 }
 
@@ -92,7 +96,9 @@ impl HostBridge {
             Some(session.state == SessionState::Running)
         });
         let r9 = &self.r9;
-        self.commands.retain(|attachment| r9.owns(attachment));
+        // What a connection that is gone started goes on.
+        let connections = &mut self.commands.connections;
+        connections.retain(|attachment, _| r9.owns(attachment));
         let looked = self.commands.looked;
         if looked.is_none_or(|at| at.elapsed() >= LOOK_EVERY) {
             self.commands_on();
@@ -163,8 +169,12 @@ impl HostBridge {
                 "atem runtime: commands from Astation: {now}, by {}",
                 call.device_id
             );
-            self.commands.told.insert(attachment.clone(), on);
+            self.commands.connection(attachment).told = Some(on);
             return Ok(Commands::new(Some(re), on).to_json());
+        }
+        if let (CommandsRequest::Run { signed, .. }, Some(run)) = (&call.request, &call.run) {
+            let now = self.command_run(call, Hash32::of(&signed.statement), run, cx)?;
+            return self.run_answer(attachment, re, &run.session_id, now);
         }
         if !self.commands_on() {
             return Err(OFF);
@@ -172,7 +182,7 @@ impl HostBridge {
         match &call.request {
             CommandsRequest::Open { session_id, .. } => {
                 let mut runs = Vec::new();
-                self.commands.open.remove(attachment);
+                self.commands.connection(attachment).open = None;
                 if let Some(session) = session_id {
                     self.running_session(session, None)?;
                     runs = self.commands.runs.list(session);
@@ -182,45 +192,13 @@ impl HostBridge {
                         due: Instant::now(),
                     };
                     runs.iter().for_each(|run| open.tell(run));
-                    self.commands.open.insert(attachment.clone(), open);
+                    self.commands.connection(attachment).open = Some(open);
+                }
+                for earlier in self.r9.earlier_of_device(attachment) {
+                    self.commands.connection(&earlier).ended = true;
                 }
                 let answer = wire::CommandRuns::new(re, session_id.as_deref(), runs);
                 Ok(answer.map_err(unreadable)?.to_json())
-            }
-            CommandsRequest::Run { signed, .. } => {
-                let run = call.run.as_ref().ok_or(NO_SUCH_RUN)?;
-                let session = &run.session_id;
-                self.running_session(session, Some(&run.process_gen))?;
-                let statement = Hash32::of(&signed.statement);
-                let started = self.commands.started.get(attachment);
-                let now = match started.and_then(|started| started.get(&run.run_id)) {
-                    // The same statement again starts nothing.
-                    Some(known) if *known == statement => {
-                        let known = self.commands.runs.get(session, &run.run_id);
-                        known.ok_or(NO_SUCH_RUN)?
-                    }
-                    Some(_) => return Err((ErrorCode::RequestIdReused, None)),
-                    None if self.commands.runs.is_taken(&run.run_id) => {
-                        return Err((ErrorCode::RequestIdReused, None));
-                    }
-                    None => {
-                        let new = NewRun {
-                            run_id: run.run_id.clone(),
-                            device_id: call.device_id.clone(),
-                            text: run.text.clone(),
-                            folder: session_of(cx, session)
-                                .ok_or((ErrorCode::UnknownSession, None))?
-                                .cwd
-                                .clone(),
-                        };
-                        let now = self.commands.runs.start(session, new);
-                        let now = now.map_err(|Busy| RUNS_ALREADY)?;
-                        let started = self.commands.started.entry(attachment.clone());
-                        started.or_default().insert(run.run_id.clone(), statement);
-                        now
-                    }
-                };
-                self.run_answer(attachment, re, session, now)
             }
             CommandsRequest::Stop {
                 session_id, run_id, ..
@@ -245,8 +223,49 @@ impl HostBridge {
                 let answer = CommandText::new(re, run_id, read.from, read.text);
                 Ok(answer.map_err(unreadable)?.to_json())
             }
-            CommandsRequest::Set { .. } => unreachable!("answered above"),
+            CommandsRequest::Set { .. } | CommandsRequest::Run { .. } => {
+                unreachable!("answered above")
+            }
         }
+    }
+
+    /// Starts `run`, once: the same `statement` again gets the run it started.
+    fn command_run(
+        &mut self,
+        call: &CommandCall,
+        statement: Hash32,
+        run: &CommandRun,
+        cx: &mut Cx,
+    ) -> Result<wire::Run, Refused> {
+        let (session, run_id) = (&run.session_id, &run.run_id);
+        let connection = self.commands.connection(&call.attachment);
+        let started = connection.started.get(run_id).copied();
+        if started == Some(statement) {
+            let known = self.commands.runs.get(session, run_id);
+            return known.ok_or(NO_SUCH_RUN);
+        }
+        if connection.ended {
+            return Err((ErrorCode::StaleTarget, None));
+        }
+        if !self.commands_on() {
+            return Err(OFF);
+        }
+        self.running_session(session, Some(&run.process_gen))?;
+        if started.is_some() || self.commands.runs.is_taken(run_id) {
+            return Err((ErrorCode::RequestIdReused, None));
+        }
+        let folder = session_of(cx, session).ok_or((ErrorCode::UnknownSession, None))?;
+        let new = NewRun {
+            run_id: run_id.clone(),
+            device_id: call.device_id.clone(),
+            text: run.text.clone(),
+            folder: folder.cwd.clone(),
+        };
+        let now = self.commands.runs.start(session, new);
+        let now = now.map_err(|Busy| RUNS_ALREADY)?;
+        let connection = self.commands.connection(&call.attachment);
+        connection.started.insert(run_id.clone(), statement);
+        Ok(now)
     }
 
     /// As a prompt's session is judged: there, still the process `gen`, and
@@ -272,7 +291,7 @@ impl HostBridge {
         session: &str,
         run: wire::Run,
     ) -> Result<Value, Refused> {
-        let open = self.commands.open.get_mut(attachment);
+        let open = self.commands.open_of(attachment);
         if let Some(open) = open.filter(|open| open.session == session) {
             open.tell(&run);
         }
@@ -285,10 +304,12 @@ impl HostBridge {
     fn tell_switch(&mut self) {
         let on = self.commands.on;
         for attachment in self.host.registry_subscribers() {
-            if self.commands.told.get(&attachment) != Some(&on) && self.sees_commands(&attachment) {
+            let connection = self.commands.connections.get(&attachment);
+            let told = connection.and_then(|connection| connection.told);
+            if told != Some(on) && self.sees_commands(&attachment) {
                 let event = Commands::new(None, on).to_json().to_string();
                 self.send_commands(&attachment, event.as_bytes());
-                self.commands.told.insert(attachment, on);
+                self.commands.connection(&attachment).told = Some(on);
             }
         }
     }
@@ -297,9 +318,11 @@ impl HostBridge {
     /// an end at once, more output when it is due. One that falls behind gets
     /// what is newest once it caught up.
     fn tell_runs(&mut self) {
-        let attachments: Vec<String> = self.commands.open.keys().cloned().collect();
+        let attachments: Vec<String> = self.commands.connections.keys().cloned().collect();
         for attachment in attachments {
-            let open = &self.commands.open[&attachment];
+            let Some(open) = &self.commands.connections[&attachment].open else {
+                continue;
+            };
             let more = Instant::now() >= open.due;
             let changed = self.commands.runs.changed(&open.session, &open.told, more);
             if changed.is_empty()
@@ -309,7 +332,7 @@ impl HostBridge {
                 continue;
             }
             for run in changed {
-                let Some(open) = self.commands.open.get_mut(&attachment) else {
+                let Some(open) = self.commands.open_of(&attachment) else {
                     break;
                 };
                 open.tell(&run);

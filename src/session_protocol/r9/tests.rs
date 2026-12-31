@@ -72,6 +72,7 @@ pub(super) fn now_at(wall: u64, mono: u64) -> Now {
             mono_ms: mono,
             boot_id: "boot-1".into(),
         },
+        boot_ms: mono,
     }
 }
 
@@ -355,6 +356,7 @@ impl Rig {
         self.now.mono += ms;
         self.now.host.mono_ms += ms;
         self.now.host.wall_ms += ms;
+        self.now.boot_ms += ms;
         self.rt.set_now(self.now.mono);
         self.route();
         self.run(|e, p| ((), e.tick(p)));

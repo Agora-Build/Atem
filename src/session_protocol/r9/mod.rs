@@ -310,11 +310,13 @@ pub enum DeviceList<'a> {
 }
 
 /// The clocks: the session host's monotonic ms, and the host clock of
-/// §R9.5 (wall time for expiry; its monotonic ms for channel timers).
+/// §R9.5 (wall time for expiry; its monotonic ms for channel timers). And the
+/// boot-time counter in ms, which counts the machine's sleep.
 #[derive(Debug, Clone)]
 pub struct Now {
     pub mono: u64,
     pub host: HostNow,
+    pub boot_ms: u64,
 }
 
 /// The group each session belongs to (its id; designs/groups.md §4),
@@ -367,6 +369,8 @@ struct Attached {
     /// I.5.8, "Native senders"): its tasks pass the revocation
     /// gate while this channel is open.
     caught_up: bool,
+    /// When it was welcomed ([`Now::boot_ms`]).
+    welcomed: u64,
 }
 
 enum Phase {
@@ -466,6 +470,9 @@ pub struct CommandCall {
     pub request: CommandsRequest,
     /// What the statement of a `command_run` says.
     pub run: Option<CommandRun>,
+    /// How long before it came its channel was welcomed, the machine's sleep
+    /// included.
+    pub elapsed_ms: u64,
 }
 
 /// A `host.keys` op of a custodian at the host's committed head (K rotation
@@ -2175,6 +2182,7 @@ impl R9Host {
             authority,
             grant: hello.grant.clone(),
             caught_up,
+            welcomed: parts.now.boot_ms,
         }));
         self.by_attachment.insert(attachment, handle.to_string());
         effects
@@ -2538,8 +2546,10 @@ impl R9Host {
             }
         };
         if let Err(denied) = verdict {
-            // Of all who may not: a command needs a device with `control`.
-            let detail = (need == Need::Command).then(|| commands::Refusal::NeedsControl.detail());
+            // Only a device is told what a command needs.
+            let device = matches!(authority.principal, Principal::Native { .. });
+            let detail =
+                (device && need == Need::Command).then(|| commands::Refusal::NeedsControl.detail());
             refuse(self, denied.code(), detail);
             return Vec::new();
         }
@@ -2929,6 +2939,10 @@ impl R9Host {
         parts: &mut Parts<'_, J>,
     ) {
         let mono = parts.now.host.mono_ms;
+        let Some(channel) = self.attached(att) else {
+            return;
+        };
+        let (channel_id, welcomed) = (channel.channel.channel_id(), channel.welcomed);
         let judge = |request: &CommandsRequest| {
             let principal = &authority.principal;
             let (DeviceList::Open { m, .. }, Principal::Native { device_id }) =
@@ -2948,7 +2962,6 @@ impl R9Host {
                 }
             };
             let host_id = &parts.host.context().atem_device_id;
-            let channel_id = self.channel_id_of(att).unwrap_or_default();
             let list = m.membership();
             let command = commands::verify_command(list, principal, host_id, channel_id, signed)?;
             Ok(match command.kind {
@@ -2968,6 +2981,7 @@ impl R9Host {
                     device_id,
                     request,
                     run,
+                    elapsed_ms: parts.now.boot_ms.saturating_sub(welcomed),
                 });
             }
         };
@@ -2981,6 +2995,20 @@ impl R9Host {
         let mut calls = std::mem::take(&mut self.command_calls);
         calls.retain(|call| self.by_attachment.contains_key(&call.attachment));
         calls.into()
+    }
+
+    /// The attachments of `attachment`'s device that were there before it.
+    pub fn earlier_of_device(&self, attachment: &str) -> Vec<String> {
+        let Some(this) = self.attached(attachment) else {
+            return Vec::new();
+        };
+        self.by_attachment
+            .keys()
+            .filter(|&other| other != attachment)
+            .filter_map(|other| self.attached(other))
+            .filter(|a| a.authority.name() == this.authority.name() && a.welcomed <= this.welcomed)
+            .map(|a| a.attachment.clone())
+            .collect()
     }
 
     /// Whether `attachment` may see the owner's commands at the committed
@@ -3775,17 +3803,13 @@ impl R9Host {
     }
 
     fn authority_of(&self, att: &str) -> Option<&Authority> {
-        let handle = self.by_attachment.get(att)?;
-        match &self.chans.get(handle)?.phase {
-            Phase::Open(a) => Some(&a.authority),
-            _ => None,
-        }
+        self.attached(att).map(|a| &a.authority)
     }
 
-    fn channel_id_of(&self, att: &str) -> Option<&str> {
+    fn attached(&self, att: &str) -> Option<&Attached> {
         let handle = self.by_attachment.get(att)?;
         match &self.chans.get(handle)?.phase {
-            Phase::Open(a) => Some(a.channel.channel_id()),
+            Phase::Open(a) => Some(a),
             _ => None,
         }
     }

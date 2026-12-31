@@ -6,7 +6,7 @@
 use crate::runtime::command_runs::Terms;
 use atem_client::account_key::SignedStatement;
 use atem_client::commands::{Command, CommandKind, CommandRun};
-use atem_client::session::commands::CommandsRequest;
+use atem_client::session::commands::{CommandsRequest, RunState};
 
 const DEVICES: [&str; 4] = ["mac", "phone", "tablet", "viewer"];
 
@@ -342,7 +342,8 @@ fn the_switch_is_told_to_the_devices_that_may_use_it() {
         // Everything of a service and a browser grant is refused.
         for handle in ["bot", "browser"] {
             for request in unsigned(rig.sid.as_str()) {
-                assert_eq!(error(&a.ask(&mut rig, handle, request)), NEEDS_CONTROL);
+                let refused = a.ask(&mut rig, handle, request);
+                assert_eq!(error(&refused), ("forbidden", None));
             }
         }
 
@@ -667,15 +668,8 @@ fn a_statement_runs_once() {
         let run = run_of(&command).run_id.clone();
         let signed = a.sign_as("dev-phone", &command);
         a.send(&mut rig, "phone", &signed);
-        let again = a.send(&mut rig, "phone", &signed);
-        assert_eq!(
-            (&again["op"], &again["run"]["state"]),
-            (&json!("command"), &json!("running"))
-        );
-        a.until(&mut rig, "phone", &run, "exited").await;
-        assert_eq!(a.send(&mut rig, "phone", &signed)["run"]["state"], "exited");
-
-        // Another text under its id, here and on another connection.
+        // Another text under its id, here and on another connection: also
+        // while it runs.
         let another = |a: &Astation, handle: &str| {
             let mut command = a.command(&rig, handle, "echo y");
             if let CommandKind::Run(new) = &mut command.kind {
@@ -684,14 +678,29 @@ fn a_statement_runs_once() {
             a.sign_as(device_of(handle), &command)
         };
         let (here, there) = (another(&a, "phone"), another(&a, "tablet"));
+        let again = a.send(&mut rig, "phone", &signed);
         assert_eq!(
-            error(&a.send(&mut rig, "phone", &here)).0,
-            "request_id_reused"
+            (&again["op"], &again["run"]["state"]),
+            (&json!("command"), &json!("running"))
         );
-        assert_eq!(
-            error(&a.send(&mut rig, "tablet", &there)).0,
-            "request_id_reused"
-        );
+        for state in ["running", "exited"] {
+            if state == "exited" {
+                a.until(&mut rig, "phone", &run, state).await;
+            }
+            assert_eq!(
+                error(&a.send(&mut rig, "phone", &here)).0,
+                "request_id_reused"
+            );
+            assert_eq!(
+                error(&a.send(&mut rig, "tablet", &there)).0,
+                "request_id_reused"
+            );
+        }
+        // What became of it is told with commands off too.
+        a.set(&mut rig, "mac", false);
+        assert_eq!(a.send(&mut rig, "phone", &signed)["run"]["state"], "exited");
+        assert_eq!(error(&a.send(&mut rig, "phone", &here)), IS_OFF);
+        a.set(&mut rig, "mac", true);
 
         for _ in 0..20 {
             let (run, _) = a.run(&mut rig, "phone", "true");
@@ -773,13 +782,9 @@ fn a_lost_connection_stops_nothing() {
         let run = run_of(&command).run_id.clone();
         let signed = a.sign_as("dev-phone", &command);
         a.send(&mut rig, "phone", &signed);
-        let kept = rig.bridge.commands.kept_for();
+        assert_eq!(rig.bridge.commands.connections.len(), 3);
         a.disconnect(&mut rig, "phone");
-        assert_eq!(
-            rig.bridge.commands.kept_for(),
-            kept - 3,
-            "of the connection"
-        );
+        assert_eq!(rig.bridge.commands.connections.len(), 2);
 
         a.connect(&mut rig, "phone-2");
         // Its old statement is worth nothing here.
@@ -790,6 +795,77 @@ fn a_lost_connection_stops_nothing() {
         a.until(&mut rig, "phone-2", &run, "exited").await;
         let read = a.output(&mut rig, "phone-2", &run, 0);
         assert_eq!(read["text"], "before\nafter\n");
+    });
+}
+
+/// What a device's newer connection was told of a session is the truth: an
+/// earlier one of it, whose messages may still be on their way, starts nothing
+/// more. It gets what it started, and other devices go on.
+#[test]
+fn a_devices_newer_connection_ends_the_earlier_ones() {
+    local_test(async |root| {
+        let mut rig = LocalRig::new(root).await;
+        let mut a = Astation::new(&mut rig, root);
+        a.set(&mut rig, "mac", true);
+        let sid = rig.sid.to_string();
+        let first = a.command(&rig, "phone", "sleep 0.2");
+        let first = a.sign_as("dev-phone", &first);
+        a.send(&mut rig, "phone", &first);
+        let [late, later] = ["echo x > late", "echo x > later"].map(|text| {
+            let command = a.command(&rig, "phone", text);
+            a.sign_as("dev-phone", &command)
+        });
+        let of_tablet = a.command(&rig, "tablet", "true");
+        let of_tablet = a.sign_as("dev-tablet", &of_tablet);
+
+        a.connect(&mut rig, "phone-2");
+        let runs = a.open(&mut rig, "phone-2", Some(&sid))["runs"].clone();
+        let run = runs[0]["run_id"].as_str().unwrap();
+        a.until(&mut rig, "phone-2", run, "exited").await;
+        assert_eq!(
+            error(&a.send(&mut rig, "phone", &late)),
+            ("stale_target", None)
+        );
+        assert_eq!(a.send(&mut rig, "phone", &first)["run"]["state"], "exited");
+        // The earlier one's own question ends nothing, nor does the newer
+        // one's end bring it back.
+        a.open(&mut rig, "phone", Some(&sid));
+        let (run, answer) = a.run(&mut rig, "phone-2", "true");
+        assert_eq!(answer["op"], "command", "{answer}");
+        a.until(&mut rig, "phone-2", &run, "exited").await;
+        a.disconnect(&mut rig, "phone-2");
+        assert_eq!(
+            error(&a.send(&mut rig, "phone", &later)),
+            ("stale_target", None)
+        );
+        assert_eq!(a.send(&mut rig, "tablet", &of_tablet)["op"], "command");
+        let folder = &rig.sessions[&rig.sid].cwd;
+        assert!(!folder.join("late").exists() && !folder.join("later").exists());
+    });
+}
+
+/// A device list that froze closes every channel. What runs goes on.
+#[test]
+fn a_frozen_list_leaves_what_runs() {
+    local_test(async |root| {
+        let mut rig = LocalRig::new(root).await;
+        let mut a = Astation::new(&mut rig, root);
+        a.set(&mut rig, "mac", true);
+        let sid = rig.sid.to_string();
+        let (run, _) = a.run(&mut rig, "phone", "sleep 1.5; echo end");
+        let conflict = a.log.conflicting_add("dev-x").to_string();
+        let conflict = StrictValue::parse(conflict.as_bytes(), usize::MAX).unwrap();
+        let mut cx = Cx {
+            client: &rig.app.astation_client,
+            sessions: &mut rig.sessions,
+        };
+        rig.bridge.carry(&[conflict], &mut cx).unwrap();
+        assert!(rig.bridge.membership.as_ref().unwrap().is_frozen());
+        passes(&mut rig, 1);
+        assert!(rig.bridge.commands.connections.is_empty(), "all closed");
+        let state = |rig: &LocalRig| rig.bridge.commands.runs.get(&sid, &run).unwrap().state;
+        rig.until(|r| state(r) != RunState::Running).await;
+        assert_eq!(state(&rig), RunState::Exited(0));
     });
 }
 
