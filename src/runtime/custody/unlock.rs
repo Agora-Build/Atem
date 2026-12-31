@@ -5,8 +5,9 @@
 //! At most one is open for the whole host and one for each session
 //! (designs/credentials.md "Unlock"): a [`Run`] each, its requests with the
 //! [`Ask`] every custodian reads beside them. A grant for the whole host
-//! ends the sessions' as granted; a lock ends them all, and a session's end
-//! its own ([`Unlocks::withdraw`]).
+//! ends the sessions' as granted; a lock ends them all, but for the copy of a
+//! lock by command (`lock_state.rs`), and a session's end its own
+//! ([`Unlocks::withdraw`]).
 //!
 //! Each asks every unlock custodian at the committed head at once, over two
 //! paths:

@@ -441,6 +441,32 @@ fn a_lock_by_command_holds_until_a_whole_host_grant_after_it() {
     assert_eq!(host_lock::load(&rig.paths).command_since, None);
 }
 
+/// The first manager's app that reads the lock signs it, to keep it outside
+/// the host: the unlock asked for since `atem cred lock` goes on. A lock that
+/// a manager gives the host ends it.
+#[test]
+fn the_copy_of_a_lock_by_command_ends_no_unlock() {
+    let mut rig = Rig::new();
+    rig.grant(150, None);
+    rig.turn();
+    let ends = |rig: &mut Rig, counter, locked| {
+        let statement = rig.log.host_lock(MAC, HOST, counter, (locked, true));
+        rig.holder.statement(statement, None);
+        rig.turn().ends_unlocks
+    };
+    rig.command(180);
+    assert!(!rig.turn().ends_unlocks);
+    assert!(!ends(&mut rig, 1, true), "the copy");
+    assert_eq!(rig.cred(), "locked command 180 - 1");
+    assert!(ends(&mut rig, 2, true), "locked again by a manager");
+
+    assert!(!ends(&mut rig, 3, false));
+    rig.grant(400, None);
+    rig.turn();
+    assert!(ends(&mut rig, 4, true), "no lock by command stands");
+    assert!(rig.cred().starts_with("locked manager "), "{}", rig.cred());
+}
+
 #[test]
 fn no_clock_decides_what_a_grant_opens() {
     let mut rig = Rig::new();

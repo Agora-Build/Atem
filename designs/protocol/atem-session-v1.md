@@ -5764,7 +5764,8 @@ e2e-encryption.md use):
   statement and signature (what `unlock_pending` hands out), the memo, and
   what the command and the bridge haven't seen yet. At most one is open for
   the whole host and one for each session; a grant for the whole host ends
-  the sessions' as granted, and a lock ends them all.
+  the sessions' as granted, and a lock ends them all, but for the copy of a
+  lock by command (`designs/credentials.md`, "Lock by hand").
   The first grant that verifies and opens the host's file wins, on either
   path (the cred agent unlocks once; a grant judged after finds it
   `already_unlocked`: `ended`).

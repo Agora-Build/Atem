@@ -86,7 +86,7 @@ pub struct Passed {
     /// what they hold.
     pub shut: bool,
     /// A manager, the removal or Station's refusal locked the host: no
-    /// unlock that was open goes on.
+    /// unlock that was open goes on. The copy of a lock by command ends none.
     pub ends_unlocks: bool,
     /// The host starts, Locked: the runtime did, or the cred agent lost its
     /// keys.
@@ -391,7 +391,12 @@ impl Holder {
         passed.answers = std::mem::take(&mut self.answers);
         // Another statement than the last turn's locks this host.
         let locks = found.kept.locked_by().is_some() && found.kept.counter() != self.kept.counter();
-        passed.ends_unlocks = locks || found.out;
+        // While `atem cred lock` holds the host and no statement does, it is
+        // that lock's copy, which a manager's app signs by itself: the unlock
+        // asked for since goes on. A manager's own lock then looks the same;
+        // no grant opens the keys before a newer statement clears it.
+        let copy = self.standing.cause == CredCause::Command && self.kept.locked_by().is_none();
+        passed.ends_unlocks = (locks && !copy) || found.out;
         let next = self.after(&found, locks, now);
         passed.shut = !next.is_open() && (self.standing.is_open() || found.locked);
         passed.started = !next.is_open()
