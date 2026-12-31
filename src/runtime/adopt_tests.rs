@@ -250,6 +250,22 @@ async fn the_worker_runs_the_agent_and_drops_writes_of_a_stale_epoch() {
         )
     })
     .await;
+
+    // A chat message goes whatever the epoch, which stays as it is.
+    let message = Pasted::Message;
+    handle
+        .paste_until(5, "message", 3, None, false, message)
+        .unwrap();
+    handle.write(6, b"after\r", 5).unwrap();
+    let mut written = Vec::new();
+    until(&mut handle, |m| {
+        if let WorkerMsg::WriteResult { seq, ok, .. } = m {
+            written.push((*seq, *ok));
+        }
+        written.len() == 2
+    })
+    .await;
+    assert_eq!(written, [(5, true), (6, true)]);
     stop(running, handle).await;
 }
 
@@ -873,7 +889,7 @@ async fn input_that_releases_a_waiting_hook_is_consumed() {
     assert!(all.contains("next") && !all.contains("zap"), "{all}");
     // A paste that releases one is consumed the same way.
     handle
-        .paste_until(4, "pasted", 0, None, true, None)
+        .paste_until(4, "pasted", 0, None, true, Pasted::Prompt)
         .unwrap();
     let seen = until(&mut handle, |m| {
         matches!(
@@ -913,7 +929,7 @@ async fn a_chat_prompt_never_reaches_codexs_own_dialog() {
     // At once, before the worker's next approvals pass (the release latched
     // the dialog): a chat prompt would answer it, so it is consumed.
     handle
-        .paste_until(3, "pasted", 0, None, true, None)
+        .paste_until(3, "pasted", 0, None, true, Pasted::Prompt)
         .unwrap();
     let seen = until(&mut handle, |m| {
         matches!(m, WorkerMsg::WriteResult { seq: 3, .. })
@@ -958,7 +974,7 @@ async fn a_prompt_reaching_the_writer_while_an_approval_waits_is_held() {
     // A paste that releases nothing (as one queued before the approval
     // opened): it reaches the PTY writer, which holds it back.
     handle
-        .paste_until(2, "pasted", 0, None, false, None)
+        .paste_until(2, "pasted", 0, None, false, Pasted::Prompt)
         .unwrap();
     let seen = until(&mut handle, |m| {
         matches!(m, WorkerMsg::WriteResult { seq: 2, .. })

@@ -1686,7 +1686,7 @@ impl Worker {
             } => {
                 let result = write_bytes(&bytes)
                     .map_err(|e| anyhow!(e))
-                    .and_then(|bytes| self.admit(input_epoch).map(|()| bytes));
+                    .and_then(|bytes| self.admit(input_epoch).map(|_| bytes));
                 match result {
                     Ok(bytes) => {
                         self.typed_at_the_terminal(&bytes);
@@ -1705,14 +1705,15 @@ impl Worker {
                 not_after,
                 mid_turn,
                 request_id,
+                message,
                 command,
                 ..
-            } => match self.admit(input_epoch) {
-                Ok(()) => match if mid_turn {
+            } => match self.admit(if message { OWN_EPOCH } else { input_epoch }) {
+                Ok(epoch) => match if mid_turn {
                     self.input
-                        .paste_fenced_mid_turn(&text, input_epoch, seq, not_after)
+                        .paste_fenced_mid_turn(&text, epoch, seq, not_after)
                 } else {
-                    self.input.paste_fenced(&text, input_epoch, seq, not_after)
+                    self.input.paste_fenced(&text, epoch, seq, not_after)
                 } {
                     Ok(()) => {
                         if command {
@@ -2344,7 +2345,7 @@ impl Worker {
     fn press_until(&mut self, keys: &[u8], fence: Option<(u64, u64)>) {
         self.typed_at = Some(Instant::now());
         let keys = keys.to_vec();
-        let (epoch, not_after) = fence.map_or((u64::MAX, None), |(e, at)| (e, Some(at)));
+        let (epoch, not_after) = fence.map_or((OWN_EPOCH, None), |(e, at)| (e, Some(at)));
         if let Err(error) = self.input.write_fenced(keys, epoch, OWN_KEYS, not_after) {
             eprintln!("atem worker: could not press a key: {error}");
         }
@@ -2524,16 +2525,19 @@ impl Worker {
     }
 
     /// A write or paste may go on: the agent runs and `input_epoch` is not
-    /// older than the current epoch (a newer one becomes current).
-    fn admit(&mut self, input_epoch: u64) -> Result<()> {
+    /// older than the current epoch (a newer one becomes current, but for
+    /// `OWN_EPOCH`). The epoch it goes under.
+    fn admit(&mut self, input_epoch: u64) -> Result<u64> {
         if self.exited.is_some() {
             bail!("the agent exited");
         }
         if input_epoch < self.input.input_epoch() {
             return Err(anyhow!(StaleEpoch));
         }
-        self.input.raise_input_epoch(input_epoch);
-        Ok(())
+        if input_epoch != OWN_EPOCH {
+            self.input.raise_input_epoch(input_epoch);
+        }
+        Ok(input_epoch)
     }
 
     fn refused(&mut self, seq: u64, error: anyhow::Error) {
@@ -2877,6 +2881,10 @@ struct Consume {
 
 /// The sequence number of the keys the worker presses itself.
 const OWN_KEYS: u64 = u64::MAX;
+
+/// The input epoch of what no change of control drops: the worker's own keys and
+/// chat messages.
+const OWN_EPOCH: u64 = u64::MAX;
 
 fn written(seq: u64, bytes_written: usize) -> WorkerMsg {
     WorkerMsg::WriteResult {

@@ -4860,6 +4860,32 @@ fn waiting_gone(dev: &mut Dev, r: &mut Router, rid: &str, outcome: &str) {
     assert_eq!(gone["outcome"], outcome, "{gone}");
 }
 
+/// A message was accepted when it was sent: its sender gives control back while
+/// the text is on its way, and it is written all the same.
+#[test]
+#[cfg_attr(
+    not(debug_assertions),
+    ignore = "release builds leave the debug hooks out"
+)]
+fn a_message_on_its_way_outlives_a_change_of_control() {
+    let (mut rig, _) = hooked_rig(|_| {});
+    rig.start();
+    let mut r = Router::new(&rig.astation);
+    let (mut mac, sid) = ready_session(&rig, &mut r);
+    let hold = rig.faults().join("hold");
+    private(&hold, "");
+    let f = uuid();
+    let id = send_prompt(&mut mac, &mut r, &sid, &f, "Say hello", Some("queue"));
+    let sent = mac.wait(&mut r, |v| v["re"] == id.as_str());
+    let mut binding = mac.read(&sid);
+    binding["lease_epoch"] = sent["lease"]["lease_epoch"].clone();
+    mac.request(&mut r, json!({"op": "release", "binding": binding}));
+    std::thread::sleep(Duration::from_millis(500));
+    std::fs::remove_file(&hold).unwrap();
+    let message = user_message(&mut mac, &mut r, "Say hello");
+    assert_eq!(message["requestId"], f.as_str());
+}
+
 /// chat-v1 `op` in `dev`'s conversation `chat`: the answer that says `rid`.
 fn chat_ask(dev: &mut Dev, r: &mut Router, sid: &str, chat: &str, op: &str, rid: &str) -> Value {
     let binding = dev.read(sid);

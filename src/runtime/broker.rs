@@ -39,7 +39,7 @@
 //! (final screen) until reaped `EXITED_KEEP` later. A worker connection that
 //! closes without an exit leaves the session `interrupted`, its record kept.
 
-use super::adopt::{self, Adoption, SpawnRequest, WorkerHandle};
+use super::adopt::{self, Adoption, Pasted, SpawnRequest, WorkerHandle};
 #[cfg(test)]
 use super::protocol::LaunchEnv;
 use super::protocol::SessionSummary;
@@ -901,37 +901,36 @@ impl BrokerSession {
     /// the current input epoch (and `not_after`, as `write_tagged`); its
     /// sequence number.
     pub fn paste(&mut self, text: &str, not_after: Option<u64>) -> anyhow::Result<u64> {
-        self.paste_with(text, not_after, None, false)
+        self.paste_with(text, not_after, Pasted::Prompt)
     }
 
-    /// The chat message `request_id` into a running turn: as `paste`, and the
-    /// worker's chat pairs the agent's records of it.
-    pub fn paste_mid_turn(
-        &mut self,
-        text: &str,
-        not_after: Option<u64>,
-        request_id: &str,
-    ) -> anyhow::Result<u64> {
-        self.paste_with(text, not_after, Some(request_id), false)
+    /// A chat message to a ready agent, as `paste`, whoever has control.
+    pub fn paste_message(&mut self, text: &str) -> anyhow::Result<u64> {
+        self.paste_with(text, None, Pasted::Message)
     }
 
-    /// The command `text` of `request_id`, as `paste_mid_turn`; answered once
-    /// it is known what became of it (`worker_command`).
+    /// The chat message `request_id` into a running turn: as `paste_message`,
+    /// and the worker's chat pairs the agent's records of it.
+    pub fn paste_mid_turn(&mut self, text: &str, request_id: &str) -> anyhow::Result<u64> {
+        self.paste_with(text, None, Pasted::MidTurn(request_id))
+    }
+
+    /// The command `text` of `request_id`; answered once it is known what
+    /// became of it (`worker_command`).
     pub fn command(
         &mut self,
         text: &str,
         not_after: Option<u64>,
         request_id: &str,
     ) -> anyhow::Result<u64> {
-        self.paste_with(text, not_after, Some(request_id), true)
+        self.paste_with(text, not_after, Pasted::Command(request_id))
     }
 
     fn paste_with(
         &mut self,
         text: &str,
         not_after: Option<u64>,
-        mid_turn: Option<&str>,
-        command: bool,
+        what: Pasted,
     ) -> anyhow::Result<u64> {
         if !self.is_live() {
             anyhow::bail!("The session has ended");
@@ -939,13 +938,7 @@ impl BrokerSession {
         let worker = self.worker.as_ref().expect("live");
         let seq = self.next_seq;
         let release = self.releases_approvals();
-        let epoch = self.input_epoch;
-        match mid_turn {
-            Some(request_id) if command => {
-                worker.command_until(seq, text, epoch, not_after, release, request_id)?
-            }
-            _ => worker.paste_until(seq, text, epoch, not_after, release, mid_turn)?,
-        }
+        worker.paste_until(seq, text, self.input_epoch, not_after, release, what)?;
         self.next_seq += 1;
         self.in_flight.insert(seq, (text.len(), WriteTag::Host));
         self.last_used = Instant::now();

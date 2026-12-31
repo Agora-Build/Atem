@@ -293,6 +293,20 @@ impl std::fmt::Debug for WorkerHandle {
     }
 }
 
+/// What a paste is; the last two name their request.
+#[derive(Debug, Clone, Copy)]
+pub enum Pasted<'a> {
+    /// A prompt, under its sender's lease or a task's.
+    Prompt,
+    /// A chat message to a ready agent.
+    Message,
+    /// A chat message into a running turn.
+    MidTurn(&'a str),
+    /// A command of the agent's own: its `write_result` comes once it is known
+    /// what became of it.
+    Command(&'a str),
+}
+
 impl WorkerHandle {
     fn send(&self, message: &BrokerMsg) -> Result<()> {
         self.tx
@@ -336,11 +350,11 @@ impl WorkerHandle {
     /// A bracketed paste plus Enter, under the same rule → `write_result`.
     #[cfg(test)]
     pub fn paste(&self, seq: u64, text: &str, input_epoch: u64) -> Result<()> {
-        self.paste_until(seq, text, input_epoch, None, false, None)
+        self.paste_until(seq, text, input_epoch, None, false, Pasted::Prompt)
     }
 
     /// `paste` with the remote write's deadline and the release (see
-    /// `write_until`).
+    /// `write_until`), of `what`.
     pub fn paste_until(
         &self,
         seq: u64,
@@ -348,40 +362,22 @@ impl WorkerHandle {
         input_epoch: u64,
         not_after: Option<u64>,
         release_approvals: bool,
-        mid_turn: Option<&str>,
+        what: Pasted,
     ) -> Result<()> {
+        let request_id = match what {
+            Pasted::Prompt | Pasted::Message => None,
+            Pasted::MidTurn(id) | Pasted::Command(id) => Some(id.to_string()),
+        };
         self.send(&BrokerMsg::Paste {
             seq,
             text: text.into(),
             input_epoch,
             not_after,
             release_approvals,
-            mid_turn: mid_turn.is_some(),
-            request_id: mid_turn.map(str::to_string),
-            command: false,
-        })
-    }
-
-    /// The command `text` of the request `request_id`, under the same rule →
-    /// `write_result`, once it is known what became of it.
-    pub fn command_until(
-        &self,
-        seq: u64,
-        text: &str,
-        input_epoch: u64,
-        not_after: Option<u64>,
-        release_approvals: bool,
-        request_id: &str,
-    ) -> Result<()> {
-        self.send(&BrokerMsg::Paste {
-            seq,
-            text: text.into(),
-            input_epoch,
-            not_after,
-            release_approvals,
-            mid_turn: true,
-            request_id: Some(request_id.to_string()),
-            command: true,
+            mid_turn: request_id.is_some(),
+            request_id,
+            message: matches!(what, Pasted::Message | Pasted::MidTurn(_)),
+            command: matches!(what, Pasted::Command(_)),
         })
     }
 

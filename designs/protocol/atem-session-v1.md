@@ -1699,8 +1699,9 @@ string naming how the prompt meets a busy agent:
   (§F).
 - **Order.** While a message is kept, later ones line up behind it, whoever sent
   them. Tasks and other agents' messages wait until none is kept; only a
-  rollback task goes before the messages (host-work-v1 §4 "Dispatch"). A device
-  that takes control after a message was taken doesn't hold it back.
+  rollback task goes before the messages (host-work-v1 §4 "Dispatch"). A change
+  of control after a message was taken doesn't hold it back, and drops nothing
+  of it while it is being written.
 - **Never kept**, refused as a prompt is (§6, §F): a sender without the right
   (`forbidden`), the lease (`lease_held`, `stale_lease`), a text over 32 KiB or
   one that starts with `!` (`invalid_request` with `acquire`, else `rejected`),

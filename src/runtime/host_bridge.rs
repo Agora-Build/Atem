@@ -3990,7 +3990,7 @@ impl HostBridge {
     /// prompt pending), its text is written into the agent's input now, its
     /// receipt completed once the worker reports the write (`write_result`).
     /// It may be given long after its sender's lease, so no lease's deadline
-    /// is its. Refused with the chat's text when it can't go (Codex before its
+    /// and no change of control ends it. Refused with the chat's text when it can't go (Codex before its
     /// first prompt).
     fn give_message(
         &mut self,
@@ -4012,7 +4012,7 @@ impl HostBridge {
             };
         let sent_ms = wall_ms() as i64;
         match submitted {
-            ChatSubmitted::Turn(text) => match session.paste(&text, None) {
+            ChatSubmitted::Turn(text) => match session.paste_message(&text) {
                 Ok(seq) => {
                     session
                         .chat
@@ -4027,7 +4027,7 @@ impl HostBridge {
                     Some(DispatchReport::FailedNoEffect)
                 }
             },
-            ChatSubmitted::Busy(text) => match session.paste_mid_turn(&text, None, request_id) {
+            ChatSubmitted::Busy(text) => match session.paste_mid_turn(&text, request_id) {
                 Ok(seq) => {
                     session
                         .chat

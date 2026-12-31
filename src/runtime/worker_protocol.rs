@@ -383,6 +383,11 @@ pub enum BrokerMsg {
         /// agent's record of it (an adopting broker's history then does).
         #[serde(default, skip_serializing_if = "Option::is_none")]
         request_id: Option<String>,
+        /// A chat message: it was accepted when it was sent, and may go long
+        /// after its sender's lease, so a change of control drops nothing of
+        /// it. A worker that doesn't know this goes by `input_epoch`.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        message: bool,
         /// A command of the agent's own (`/`) that a device sent, beside
         /// `mid_turn`: its `write_result` says what became of it
         /// (`worker_command`). Only for a worker whose `hello` has
@@ -1201,6 +1206,7 @@ mod tests {
                 release_approvals: false,
                 mid_turn: false,
                 request_id: None,
+                message: false,
                 command: false,
             },
             BrokerMsg::write_until(5, b"x", 3, Some(123_456_789), true),
@@ -1212,6 +1218,7 @@ mod tests {
                 release_approvals: true,
                 mid_turn: true,
                 request_id: Some("f1".into()),
+                message: true,
                 command: false,
             },
             BrokerMsg::SetInputEpoch { epoch: 4 },
@@ -1447,6 +1454,7 @@ mod tests {
             release_approvals: false,
             mid_turn: false,
             request_id: None,
+            message: false,
             command: false,
         };
         assert!(decode_broker(&encode_broker(&paste(MAX_PASTE))).is_ok());
@@ -1505,6 +1513,7 @@ mod tests {
             release_approvals: false,
             mid_turn: false,
             request_id: None,
+            message: false,
             command: false,
         };
         let deny = BrokerMsg::ApprovalDecision {
