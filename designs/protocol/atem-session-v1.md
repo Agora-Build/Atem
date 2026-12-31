@@ -6093,11 +6093,14 @@ so.
 - The user's login shell runs `text` with `-lc`, in the session's folder, with
   the environment of an ordinary terminal and nothing of the agent's session in
   it. It has no input and no terminal.
-- It gets a process group of its own. Stop, and the 30 minutes, send the group
-  TERM and three seconds later KILL. A program that leaves the group on purpose
-  goes on. A run is over when its shell ended and its output is closed.
-- Closing the session stops its command. A restart of Atem's runtime ends it.
-  Losing the connection doesn't.
+- Its shell leads a session (`setsid`) of its own. Stop, and the 30 minutes, send
+  every process of that session TERM and three seconds later KILL. A program that
+  starts a session of its own goes on. A run is over when its shell ended and its
+  output is closed.
+- Closing the agent's session stops its command. A restart of Atem's runtime ends
+  it, unless it is the command that asked for the restart, which goes on. Losing
+  the connection doesn't. What a runtime that was killed left, the next one ends
+  before it takes a command.
 - Turning the switch off stops what runs. A device that loses `control` loses
   its channel (R9.8) and can start nothing more; what it started goes on, and
   another device can stop it.

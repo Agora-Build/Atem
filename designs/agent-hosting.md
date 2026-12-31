@@ -948,20 +948,32 @@ side.
   through one pipe, in their order. Its environment has the basic names an agent
   gets too (`HOME`, `PATH`, `LANG` and the like, without a profile's
   `env_names`), with `SHELL` the login shell and `TERM` `dumb`. What the shell's
-  own startup files set comes on top.
+  own startup files set comes on top. `SSH_AUTH_SOCK` isn't among them, so `ssh`
+  and `git` use no ssh agent. While it runs, `ps` shows the command's text to the
+  machine's other users too, as it does for any command.
 - **How it ends.** A run is over when its shell ended and its output is closed.
   So a program started with `&` keeps the run open, unless its output goes
-  somewhere else. Stop, the 30 minutes, the session's end and the switch turned
-  off send its process group TERM, and KILL three seconds later. When the
-  runtime ends or restarts, KILL comes after one second. A program that left the
-  group goes on, and nobody waits for it. A runtime that is killed can't stop
-  anything: a command it leaves behind ends when it next writes. The time the
-  machine sleeps doesn't count for the 30 minutes, but `elapsed_ms` has it.
+  somewhere else. Its shell leads a session (`setsid`) of its own. Stop, the 30
+  minutes, the end of the agent's session and the switch turned off send every
+  process of the shell's session TERM, whatever process group it is in, and KILL
+  three seconds later. A program that starts a session of its own goes on, and
+  nobody waits for it. The time the machine sleeps doesn't count for the 30
+  minutes, but `elapsed_ms` has it.
+- **When the runtime ends** or restarts, its commands end the same way, with KILL
+  after one second. Only the one that asked for the restart
+  (`atem runtime restart` as a command) goes on without the runtime: it starts the
+  next one. Nobody reads its output any more, so a program in it that writes some
+  ends there. A runtime that is killed can't stop anything. So each command that
+  runs has a mark, an empty file `runtime/commands/<pid>-<start time>` of its
+  shell, and the next runtime ends the sessions of those that still run before it
+  takes any command. A program started with `&` whose shell had already ended
+  before the runtime was killed isn't found that way and goes on.
 - **The output** is cleaned as it comes: no escape sequences, no control
   character but line feed and tab. Values of credentials are replaced as in the
   chat, line by line. An unfinished line is shown after a quarter of a second
   without output, up to its last word when that may be the start of such a
-  value.
+  value. A title or another string sequence without an end hides the rest of its
+  line and no more.
 - **The switch** is `pairing/commands.json`: the pairing in which it was turned
   on. Without the file, with one that doesn't read, and in any other pairing
   commands are off. The runtime reads it at each request and once a second. When

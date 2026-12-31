@@ -11,6 +11,7 @@ pub mod client;
 pub mod collab;
 pub mod collab_context;
 pub mod command_runs;
+pub mod command_session;
 pub mod command_switch;
 pub mod commands;
 pub mod cred_launch;

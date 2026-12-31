@@ -1120,7 +1120,9 @@ impl HostBridge {
             prompt_tags: Default::default(),
             last_messages: Default::default(),
             loads: Default::default(),
-            commands: Default::default(),
+            commands: command_pass::OwnerCommands::marked_in(
+                profile.map(|p| p.paths.running_commands.clone()),
+            ),
             waiting: Default::default(),
             view_pauses: Default::default(),
             pauses_loaded: HashSet::new(),

@@ -115,6 +115,13 @@ impl Open {
 }
 
 impl OwnerCommands {
+    pub(super) fn marked_in(marks: Option<std::path::PathBuf>) -> Self {
+        Self {
+            runs: CommandRuns::marked_in(marks),
+            ..Self::default()
+        }
+    }
+
     fn connection(&mut self, attachment: &str) -> &mut Connection {
         self.connections.entry(attachment.into()).or_default()
     }
@@ -172,9 +179,15 @@ impl HostBridge {
         self.tell_runs();
     }
 
-    /// The runtime ends: so do the commands.
-    pub async fn end_commands(&mut self) {
-        self.commands.runs.end().await;
+    /// The runtime starts: what one that was killed left of its commands ends.
+    pub async fn end_left_commands(&self) {
+        self.commands.runs.end_left().await;
+    }
+
+    /// The runtime ends: so do the commands, but the one in the session `but`,
+    /// which asked for a restart.
+    pub async fn end_commands(&mut self, but: Option<u32>) {
+        self.commands.runs.end(but).await;
     }
 
     /// Whether commands are on, as the profile has it now. Turned off, what

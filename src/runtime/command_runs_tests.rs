@@ -36,9 +36,22 @@ impl Host {
         let dir = tempfile::tempdir().unwrap();
         let runs = CommandRuns {
             terms: Some(Terms::of_a_test(dir.path())),
-            ..CommandRuns::default()
+            ..CommandRuns::marked_in(Some(dir.path().join("marks")))
         };
         Self { runs, dir }
+    }
+
+    /// The names of the marks.
+    fn marks(&self) -> Vec<String> {
+        let files = std::fs::read_dir(self.dir.path().join("marks"));
+        let files = files.into_iter().flatten().flatten();
+        let names = files.map(|file| file.file_name().into_string().unwrap());
+        names.collect()
+    }
+
+    fn shell(&self, session: &str, run_id: &str) -> u32 {
+        let run = self.runs.find(session, run_id).unwrap();
+        until("a shell", || run.shell.get().map(|shell| shell.pid))
     }
 
     fn terms(&mut self) -> &mut Terms {
@@ -50,13 +63,7 @@ impl Host {
     }
 
     fn start_in(&mut self, folder: PathBuf, run_id: &str, text: &str) -> Result<wire::Run, Busy> {
-        let new = NewRun {
-            run_id: run_id.into(),
-            device_id: "phone".into(),
-            text: text.into(),
-            folder,
-        };
-        self.runs.start("s1", new)
+        self.runs.start("s1", new_run(folder, run_id, text))
     }
 
     fn info(&self, run_id: &str) -> wire::Run {
@@ -89,6 +96,15 @@ impl Host {
             let text = self.text(run_id);
             text.split_once('\n').map(|(pid, _)| pid.parse().unwrap())
         })
+    }
+}
+
+fn new_run(folder: PathBuf, run_id: &str, text: &str) -> NewRun {
+    NewRun {
+        run_id: run_id.into(),
+        device_id: "phone".into(),
+        text: text.into(),
+        folder,
     }
 }
 
@@ -258,10 +274,184 @@ fn what_ignores_the_stop_is_killed() {
     }
 }
 
-/// A program that left the group goes on, and keeps no run open.
+/// As `timeout 1h sleep 600; echo done` has it: a stop, the time's end and the
+/// switch end a program in a process group of its own too, with its output here
+/// or elsewhere, by KILL when it ignores TERM.
+#[test]
+fn a_program_in_a_group_of_its_own_ends_with_the_command() {
+    let ways: [fn(&mut Host); 3] = [
+        |host| assert!(host.runs.stop("s1", "r").is_some()),
+        |host| host.runs.stop_all(),
+        |_| {}, // The time's end.
+    ];
+    for (n, way) in ways.into_iter().enumerate() {
+        for (program, elsewhere) in [
+            ("sleep 30", ""),
+            ("(trap '' TERM; exec sleep 30)", ">/dev/null 2>&1"),
+        ] {
+            let mut host = Host::new();
+            if n == 2 {
+                host.terms().longest = Duration::from_millis(500);
+            }
+            let text = format!("set -m; {program} {elsewhere} & echo $!; wait; echo done");
+            let text = format!("bash -c \"{text}\"").replace("$!", "\\$!");
+            host.start("r", &text).unwrap();
+            let pid = host.printed_pid("r");
+            let shell = host.shell("s1", "r") as i32;
+            // SAFETY: plain syscalls.
+            let (group, session) = unsafe { (libc::getpgid(pid), libc::getsid(pid)) };
+            assert_eq!((group, session), (pid, shell), "{text}");
+            // Its `trap` was read.
+            std::thread::sleep(Duration::from_millis(100));
+            way(&mut host);
+            let state = host.ended("r").state;
+            assert_eq!(state == RunState::TimedOut, n == 2, "{state:?}");
+            gone(pid);
+            assert!(!host.text("r").contains("done"));
+        }
+    }
+}
+
+/// No signal goes to a session that can't be a command's: not to this
+/// process's own, nor to those of the kernel and the first process.
+#[test]
+fn only_a_commands_session_is_signalled() {
+    let pid = std::process::id();
+    let started = crate::runtime::adopt::process_start_time(pid).unwrap();
+    let own = processes::session_of(pid, started).unwrap();
+    for session in [0, 1, own] {
+        assert!(!processes::is_there(session), "{session}");
+    }
+    assert_eq!(processes::session_of(pid, started + 1), None);
+}
+
+/// It leads a session of its own, so it has no terminal of this process's, and
+/// it holds nothing this process had open.
+#[test]
+fn it_has_no_terminal_and_nothing_else_open() {
+    use std::os::fd::AsRawFd;
+    let mut host = Host::new();
+    let held = std::fs::File::open("/dev/null").unwrap();
+    // SAFETY: plain syscall; the copy isn't close-on-exec, as `dup` makes it.
+    let open = unsafe { libc::dup(held.as_raw_fd()) };
+    assert!(open > 2);
+    let text = format!(
+        "echo $$; [ -e /dev/fd/{open} ] && echo held; (: </dev/tty) 2>/dev/null && echo tty; \
+         sleep 0.5"
+    );
+    host.start("r", &text).unwrap();
+    let shell = host.printed_pid("r");
+    // SAFETY: plain syscall.
+    assert_eq!(unsafe { libc::getsid(shell) }, shell);
+    #[cfg(target_os = "linux")]
+    {
+        let fds = std::fs::read_dir(format!("/proc/{shell}/fd")).unwrap();
+        let mut fds: Vec<_> = fds.map(|fd| fd.unwrap().file_name()).collect();
+        fds.sort();
+        assert_eq!(fds, ["0", "1", "2"]);
+    }
+    assert_eq!(host.ended("r").state, RunState::Exited(0));
+    assert_eq!(host.text("r"), format!("{shell}\n"));
+    // SAFETY: the copy made above.
+    unsafe { libc::close(open) };
+}
+
+/// Its mark is there from its start until all of it has ended.
+#[test]
+fn a_command_that_runs_has_a_mark() {
+    use std::os::unix::fs::PermissionsExt;
+    let mut host = Host::new();
+    host.start("r1", "echo $$; sleep 0.3").unwrap();
+    let pid = host.printed_pid("r1") as u32;
+    let started = crate::runtime::adopt::process_start_time(pid).unwrap();
+    assert_eq!(host.marks(), [format!("{pid}-{started}")]);
+    let dir = host.dir.path().join("marks");
+    let mode = |path: &std::path::Path| {
+        let mode = std::fs::metadata(path).unwrap().permissions().mode();
+        mode & 0o777
+    };
+    assert_eq!(mode(&dir), 0o700);
+    assert_eq!(mode(&dir.join(&host.marks()[0])), 0o600);
+    host.ended("r1");
+    until("no mark", || host.marks().is_empty().then_some(()));
+
+    // Also until what ignores a stop is killed.
+    let ignores = "(trap '' TERM; exec sleep 30) >/dev/null 2>&1 & echo $!; sleep 30";
+    host.start("r2", ignores).unwrap();
+    let pid = host.printed_pid("r2");
+    std::thread::sleep(Duration::from_millis(100));
+    host.runs.stop("s1", "r2");
+    host.ended("r2");
+    assert_eq!((is_there(pid), host.marks().len()), (true, 1));
+    until("no mark", || host.marks().is_empty().then_some(()));
+    gone(pid);
+}
+
+/// What a runtime left that was killed: the next one ends it by its mark, with
+/// TERM first, also what ignores that or has a group of its own, and no process
+/// that only has the pid of one.
+#[tokio::test]
+async fn what_a_killed_runtime_left_is_ended() {
+    let mut host = Host::new();
+    let text = "bash -c 'set -m; sleep 30 & echo $!; trap \"\" TERM; wait; sleep 30'";
+    host.start("r1", text).unwrap();
+    let pid = host.printed_pid("r1");
+    let shell = host.shell("s1", "r1") as i32;
+    let tidy = "trap 'echo x > tidied' TERM; echo $$; sleep 30";
+    let tidied = host.dir.path().join("tidied");
+    let new = new_run(host.dir.path().into(), "r2", tidy);
+    host.runs.start("s2", new).unwrap();
+    until("its trap", || {
+        let read = host.runs.read("s2", "r2", 0).unwrap();
+        (!read.text.is_empty()).then_some(())
+    });
+    let mut other = std::process::Command::new("sleep");
+    pty_open::on_no_terminal(other.arg("30"));
+    let mut other = other.spawn().unwrap();
+    let started = crate::runtime::adopt::process_start_time(other.id()).unwrap();
+    let marks = host.dir.path().join("marks");
+    for name in [format!("{}-{}", other.id(), started + 1), "x".into()] {
+        std::fs::write(marks.join(name), "").unwrap();
+    }
+    let asked = Clock::now();
+    CommandRuns::marked_in(Some(marks)).end_left().await;
+    assert!(asked.elapsed() < 2 * LAST_GRACE);
+    assert!(tidied.exists());
+    assert_eq!(host.marks(), Vec::<String>::new());
+    gone(pid);
+    gone(shell);
+    assert!(other.try_wait().unwrap().is_none(), "it runs");
+    other.kill().unwrap();
+    other.wait().unwrap();
+
+    // With none there is nothing to wait for.
+    let asked = Clock::now();
+    host.runs.end_left().await;
+    assert!(asked.elapsed() < LAST_GRACE / 2);
+}
+
+/// The runtime ends without the command that asked for its restart, which has
+/// no mark any more; every other one ends.
+#[tokio::test]
+async fn the_command_that_restarts_the_runtime_goes_on() {
+    let mut host = Host::new();
+    host.start("r1", "echo $$; sleep 30").unwrap();
+    let asks = host.printed_pid("r1");
+    let folder = host.dir.path().to_path_buf();
+    let new = new_run(folder, "r2", "echo $$; sleep 30");
+    host.runs.start("s2", new).unwrap();
+    let other = host.shell("s2", "r2") as i32;
+    until("both marks", || (host.marks().len() == 2).then_some(()));
+    host.runs.end(Some(asks as u32)).await;
+    assert!(is_there(asks) && !is_there(other));
+    assert_eq!(host.marks(), Vec::<String>::new());
+    processes::signal(asks as u32, libc::SIGKILL);
+}
+
+/// A program with a session of its own goes on, and keeps no run open.
 #[cfg(target_os = "linux")]
 #[test]
-fn a_stopped_run_ends_without_what_left_its_group() {
+fn a_stopped_run_ends_without_what_left_its_session() {
     let mut host = Host::new();
     host.start("r1", "setsid sh -c 'echo $$; exec sleep 30' & wait")
         .unwrap();
@@ -312,7 +502,7 @@ async fn a_closed_session_and_the_runtimes_end_stop_the_command() {
     host.start("r2", "trap '' TERM; echo $$; sleep 30").unwrap();
     let pid = host.printed_pid("r2");
     let asked = Clock::now();
-    host.runs.end().await;
+    host.runs.end(None).await;
     assert!(!is_there(pid), "killed before the runtime goes");
     assert!((GRACE..LAST_GRACE + GRACE).contains(&asked.elapsed()));
 }
@@ -363,7 +553,7 @@ fn cleaned(parts: &[&[u8]]) -> String {
 
 #[test]
 fn the_output_is_plain_text() {
-    let cases: [(&[u8], &str); 14] = [
+    let cases: [(&[u8], &str); 17] = [
         (b"\x1b[1;31mred\x1b[0m\tx\n", "red\tx\n"),
         (b"a\r\nb\rc\r\r\nd\n\n", "a\nb\nc\nd\n\n"),
         (b"10%\r\x1b[K20%\r", "10%\n20%\n"),
@@ -387,6 +577,10 @@ fn the_output_is_plain_text() {
         (b"\x1b\nx", "\nx"),
         (b"\x1b[3\x1b[1mx", "x"),
         (b"\x1b]0;title\x1b[1mx", "x"),
+        // One without an end takes its line.
+        (b"a\x1b]0;title\nx\n", "a\nx\n"),
+        (b"\x1bPq#0\r\n\x1b]8;;x\ny", "\n\ny"),
+        (b"\x1b]0;title\nx\x07y", "\nxy"),
         (b"a\x1b[", "a"),
         (b"", ""),
     ];
@@ -439,6 +633,31 @@ fn a_value_cut_between_two_reads_is_still_taken_out() {
             assert!(shown.contains("[redacted]"), "{shown:?} cut at {cut}");
             for value in ["1234567", "IOSFODNN", "w0rd", "xxxx", "MIIE", "Ly5h9qt"] {
                 assert!(!shown.contains(value), "{shown:?} cut at {cut}");
+            }
+        }
+    }
+}
+
+/// A string without an end hides the rest of its line. The next line is judged
+/// whole, as any line: however the reads cut it, no part of a value shows.
+#[test]
+fn a_string_without_an_end_shows_no_part_of_a_value() {
+    for start in ["\x1b]", "\x1bP", "\x1b]0;"] {
+        let text = format!("a{start}{KEY}\nb {KEY}\n{KEY}{start}{KEY}\n{KEY}");
+        for cut in 0..text.len() {
+            for pauses in [false, true] {
+                let (mut cleaner, mut parts) = (Cleaner::default(), Vec::new());
+                for bytes in [&text.as_bytes()[..cut], &text.as_bytes()[cut..]] {
+                    let mut out = String::new();
+                    cleaner.push(bytes, &mut out);
+                    parts.push(out);
+                }
+                let parts: Vec<&str> = parts.iter().map(|part| &**part).collect();
+                let shown = redacted(&parts, pauses);
+                let whole = "a\nb [redacted]\n[redacted]\n[redacted]";
+                assert!(pauses || shown == whole, "{shown:?} cut at {cut}");
+                assert!(shown.starts_with("a\nb "), "{shown:?} cut at {cut}");
+                assert!(!shown.contains("1234567"), "{shown:?} cut at {cut}");
             }
         }
     }

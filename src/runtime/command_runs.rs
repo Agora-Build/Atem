@@ -2,19 +2,19 @@
 //! designs/agent-hosting.md "Commands"): each in a login shell of its own,
 //! whose output is kept here for the devices that look. Who may run one is
 //! checked before; no command and no output is logged or stored.
+use super::command_session as processes;
 use super::host_clock::os::boot_ns;
 use super::host_work::BASIC_ENV;
 use crate::chat::session::redact;
 use crate::memory::secrets::{is_token_char, opens_private_key};
 use crate::pty_open;
-use crate::pty_session::signal_group;
 use crate::session_protocol::membership::host_now;
 use atem_client::session::commands::{self as wire, MAX_READ_BYTES, MAX_RUNS, RunState};
 use std::collections::{HashMap, VecDeque};
 use std::ffi::OsString;
 use std::path::PathBuf;
 use std::process::Stdio;
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
 use std::thread::JoinHandle;
 use std::time::Duration;
 use tokio::io::AsyncReadExt;
@@ -33,7 +33,7 @@ const GRACE: Duration = Duration::from_secs(3);
 /// The same when the runtime ends.
 const LAST_GRACE: Duration = Duration::from_secs(1);
 /// How long a killed run's output may stay open: a program that left the
-/// group may hold it.
+/// session may hold it.
 const DRAIN: Duration = Duration::from_millis(250);
 /// After this long without output, what can be shown of an unfinished line is.
 const IDLE: Duration = Duration::from_millis(250);
@@ -110,12 +110,30 @@ pub struct CommandRuns {
     sessions: HashMap<String, VecDeque<Arc<Run>>>,
     /// Those whose processes may still be there, a closed session's too.
     live: Vec<(Arc<Run>, JoinHandle<()>)>,
+    /// Where each has its mark while it runs (`runtime/commands`).
+    marks: Option<PathBuf>,
     /// A test never runs anything in the user's own shell.
     #[cfg(test)]
     pub(super) terms: Option<Terms>,
 }
 
 impl CommandRuns {
+    /// The runs of a runtime that marks them in the folder `marks`.
+    pub fn marked_in(marks: Option<PathBuf>) -> Self {
+        Self {
+            marks,
+            ..Self::default()
+        }
+    }
+
+    /// Ends what an earlier runtime left when it was killed, within
+    /// [`LAST_GRACE`].
+    pub async fn end_left(&self) {
+        if let Some(marks) = &self.marks {
+            processes::end_marked(marks, LAST_GRACE).await;
+        }
+    }
+
     /// Runs `new` in `session`.
     pub fn start(&mut self, session: &str, new: NewRun) -> Result<wire::Run, Busy> {
         #[cfg(not(test))]
@@ -139,6 +157,7 @@ impl CommandRuns {
             started_at: host_now().wall_ms,
             started: boot_ns(),
             stop,
+            shell: OnceLock::new(),
             now: Mutex::new(Now {
                 state: RunState::Running,
                 ended: None,
@@ -148,7 +167,7 @@ impl CommandRuns {
         runs.push_back(run.clone());
         // A thread of its own: however much a command prints, the runtime
         // doesn't wait for it.
-        let (of, folder) = (run.clone(), new.folder);
+        let (of, folder, marks) = (run.clone(), new.folder, self.marks.clone());
         let thread = std::thread::Builder::new()
             .name("command".into())
             .spawn(move || {
@@ -156,7 +175,7 @@ impl CommandRuns {
                     .enable_all()
                     .build();
                 match runtime {
-                    Ok(runtime) => runtime.block_on(of.carry(&terms, folder, stops)),
+                    Ok(runtime) => runtime.block_on(of.carry(&terms, folder, marks, stops)),
                     Err(_) => of.over(RunState::Failed),
                 }
             });
@@ -237,8 +256,18 @@ impl CommandRuns {
         });
     }
 
-    /// The runtime ends: so does every command, within [`LAST_GRACE`].
-    pub async fn end(&mut self) {
+    /// The runtime ends: so does every command, within [`LAST_GRACE`], but the
+    /// one in the session `but`, which asked for that end and starts the next
+    /// runtime: it goes on by itself.
+    pub async fn end(&mut self, but: Option<u32>) {
+        self.live.retain(|(run, _)| {
+            let goes_on = but.is_some() && run.shell.get().map(|shell| shell.pid) == but;
+            if goes_on {
+                run.unmark();
+                eprintln!("atem runtime: command {} goes on by itself", run.run_id);
+            }
+            !goes_on
+        });
         for (run, _) in &self.live {
             let _ = run.stop.send(Stop::Last);
         }
@@ -272,7 +301,15 @@ struct Run {
     /// the apps do.
     started: u64,
     stop: UnboundedSender<Stop>,
+    /// Once it was started.
+    shell: OnceLock<Shell>,
     now: Mutex<Now>,
+}
+
+/// The shell a command runs in. Its pid is the id of their session.
+struct Shell {
+    pid: u32,
+    mark: Option<PathBuf>,
 }
 
 /// What changes of a run.
@@ -329,16 +366,42 @@ impl Run {
         eprintln!("atem runtime: command {run_id} of {device_id}: {how}");
     }
 
-    /// Runs the command to its end: the shell has ended and its output is
-    /// closed, as with ssh. So a server started with `&` keeps the run going,
-    /// and one whose output goes elsewhere goes on by itself.
-    async fn carry(&self, terms: &Terms, folder: PathBuf, mut stops: UnboundedReceiver<Stop>) {
-        let Ok((mut child, mut pipe)) = start(terms, folder, &self.text) else {
+    fn unmark(&self) {
+        if let Some(mark) = self.shell.get().and_then(|shell| shell.mark.as_ref()) {
+            let _ = std::fs::remove_file(mark);
+        }
+    }
+
+    /// Runs the command to its end, with a mark in `marks` meanwhile.
+    async fn carry(
+        &self,
+        terms: &Terms,
+        folder: PathBuf,
+        marks: Option<PathBuf>,
+        stops: UnboundedReceiver<Stop>,
+    ) {
+        let Ok((child, pipe)) = start(terms, folder, &self.text) else {
             return self.over(RunState::Failed);
         };
-        // Its group has the shell's pid, which stays taken until the shell is
-        // waited for, after its output closed.
-        let group = child.id().expect("a child that wasn't waited for");
+        let pid = child.id().expect("a child that wasn't waited for");
+        let mark = marks.and_then(|marks| processes::mark(&marks, pid));
+        let _ = self.shell.set(Shell { pid, mark });
+        self.watch(terms, pid, child, pipe, stops).await;
+        self.unmark();
+    }
+
+    /// A run is over when its shell has ended and its output is closed, as with
+    /// ssh. So a server started with `&` keeps the run going, and one whose
+    /// output goes elsewhere goes on by itself. `session` has the shell's pid,
+    /// which stays taken until the shell is waited for, after its output closed.
+    async fn watch(
+        &self,
+        terms: &Terms,
+        session: u32,
+        mut child: Child,
+        mut pipe: Receiver,
+        mut stops: UnboundedReceiver<Stop>,
+    ) {
         let longest = Instant::now() + terms.longest;
         let mut cleaner = Cleaner::default();
         let mut redactor = Redactor::default();
@@ -357,7 +420,7 @@ impl Run {
                     let kill = Instant::now() + stop.grace(terms);
                     match &mut ending {
                         None => {
-                            signal_group(group, libc::SIGTERM);
+                            processes::signal(session, libc::SIGTERM);
                             ending = Some((RunState::Stopped, kill));
                         }
                         Some((_, due)) => *due = kill.min(*due),
@@ -365,11 +428,11 @@ impl Run {
                 }
                 _ = sleep_until(due) => match &mut ending {
                     None => {
-                        signal_group(group, libc::SIGTERM);
+                        processes::signal(session, libc::SIGTERM);
                         ending = Some((RunState::TimedOut, due + terms.grace));
                     }
                     Some((_, due)) if !killed => {
-                        signal_group(group, libc::SIGKILL);
+                        processes::signal(session, libc::SIGKILL);
                         killed = true;
                         *due += DRAIN;
                     }
@@ -416,14 +479,14 @@ impl Run {
             (None, Some(status)) => RunState::Exited(exit_code(status)),
             (None, None) => RunState::Failed,
         });
-        // A stop takes what is left of the group too, whose output goes
-        // elsewhere: its id stays taken as long as one is left.
+        // A stop takes what is left of the session too, whose output goes
+        // elsewhere.
         let Some((_, mut kill)) = ending.filter(|_| !killed) else {
             return;
         };
-        while group_is_there(group) {
+        while processes::is_there(session) {
             if Instant::now() >= kill {
-                return signal_group(group, libc::SIGKILL);
+                return processes::signal(session, libc::SIGKILL);
             }
             tokio::select! {
                 Some(stop) = stops.recv() => {
@@ -471,11 +534,6 @@ fn exit_code(status: std::process::ExitStatus) -> u8 {
     status.code().or_else(signal).unwrap_or_default() as u8
 }
 
-fn group_is_there(group: u32) -> bool {
-    // SAFETY: plain syscall; signal 0 only asks.
-    unsafe { libc::killpg(group as libc::pid_t, 0) == 0 }
-}
-
 /// Makes plain text of what a program prints: no escape sequence and no
 /// control character but line breaks and tabs. What two reads cut in half is
 /// kept for the next one.
@@ -497,7 +555,7 @@ enum Escape {
     Begun,
     /// `ESC [` up to its last character.
     Control,
-    /// A string (a title, a link) up to BEL or `ESC \`.
+    /// A string (a title, a link) up to BEL or `ESC \`, or the line's end.
     Text,
 }
 
@@ -540,6 +598,11 @@ impl Cleaner {
                 // Starts one, or ends a string and starts what follows.
                 (_, '\x1b') => Escape::Begun,
                 (Escape::Text, '\x07' | '\x18' | '\x1a') => Escape::None,
+                // One without an end takes no more than its line.
+                (Escape::Text, '\n') => {
+                    self.plain(c, out);
+                    Escape::None
+                }
                 (Escape::Text, _) => Escape::Text,
                 (Escape::Begun, '[') => Escape::Control,
                 (Escape::Begun, ']' | 'P' | 'X' | '^' | '_') => Escape::Text,

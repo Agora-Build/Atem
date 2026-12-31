@@ -1,5 +1,6 @@
 //! Background diagnostics must not write over an active terminal renderer.
 use std::collections::VecDeque;
+use std::io::Write;
 use std::sync::Mutex;
 
 static CAPTURE: Mutex<Option<VecDeque<String>>> = Mutex::new(None);
@@ -45,7 +46,10 @@ pub fn warn(message: impl Into<String>) {
     if let Some(queue) = capture.as_mut() {
         self::queue(queue, message);
     } else {
-        eprintln!("{message}");
+        // Not `eprintln!`, which panics when nobody reads stderr any more: the
+        // command goes on (`atem runtime restart` in a command from Astation,
+        // whose output the old runtime read).
+        let _ = writeln!(std::io::stderr(), "{message}");
     }
 }
 

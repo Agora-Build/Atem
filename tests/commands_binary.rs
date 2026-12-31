@@ -5,7 +5,9 @@
 //! command runs in the user's login shell with the temp HOME: it is read while
 //! it runs, outlives its connection, is stopped, ends with the runtime and
 //! with `atem config set commands off`, and leaves nothing of itself in the
-//! log. The rules one by one are in `src/runtime/command_pass_tests.rs`.
+//! log. One that restarts the runtime goes on, and what a killed runtime left
+//! ends with the next one's start. The rules one by one are in
+//! `src/runtime/command_pass_tests.rs`.
 #![cfg(target_os = "linux")]
 
 mod support;
@@ -173,8 +175,8 @@ fn shown(sandbox: &Sandbox) -> String {
     line.expect("the switch").to_owned()
 }
 
-#[test]
-fn the_owner_runs_commands_in_a_sessions_folder() {
+/// A paired host with its device list: the Mac and a phone.
+fn paired() -> (Sandbox, TestLog, FakeAstation) {
     let sandbox = Sandbox::new();
     write_verified_pairing(&sandbox.config(), "acct", HOST, 1);
     let host_seed = secret("commands host seed");
@@ -182,9 +184,11 @@ fn the_owner_runs_commands_in_a_sessions_folder() {
     log.add_host(HOST, 1, &host_seed);
     log.add_native("dev-phone", &["control", "view"]);
     write_pin(&sandbox.config(), &log, HOST, 1, &host_seed);
-    let astation = FakeAstation::start();
-    let _station = support::station::Online::unproved(&astation, &log, HOST, 1);
-    let runtime = Runtime::start(&sandbox, &astation);
+    (sandbox, log, FakeAstation::start())
+}
+
+/// A session with a fake agent.
+fn session(sandbox: &Sandbox) -> String {
     let agent = sandbox.script("claude", "echo READY; exec cat");
     let agent = agent.to_str().unwrap();
     let launch = ["agent", "launch", "claude"];
@@ -192,6 +196,21 @@ fn the_owner_runs_commands_in_a_sessions_folder() {
     frontend.shows("READY");
     let sid = frontend.detach();
     sandbox.track();
+    sid
+}
+
+/// The marks of the commands that run.
+fn marks(sandbox: &Sandbox) -> usize {
+    let marks = std::fs::read_dir(sandbox.config().join("runtime/commands"));
+    marks.map_or(0, |marks| marks.count())
+}
+
+#[test]
+fn the_owner_runs_commands_in_a_sessions_folder() {
+    let (sandbox, log, astation) = paired();
+    let _station = support::station::Online::unproved(&astation, &log, HOST, 1);
+    let runtime = Runtime::start(&sandbox, &astation);
+    let sid = session(&sandbox);
     let mut router = Router::new(&astation);
     let router = &mut router;
     let mut mac = Dev::connect(router, &log, "mac", MAC);
@@ -283,4 +302,89 @@ fn the_owner_runs_commands_in_a_sessions_folder() {
             "{private} in the log:\n{written}"
         );
     }
+}
+
+/// `atem runtime restart` as a command ends every other command but not its
+/// own, which starts the next runtime and goes on to its end.
+#[test]
+fn a_command_restarts_the_runtime_and_goes_on() {
+    let (sandbox, log, astation) = paired();
+    let _station = support::station::Online::unproved(&astation, &log, HOST, 1);
+    let mut runtime = Runtime::start(&sandbox, &astation);
+    let (sid, other) = (session(&sandbox), session(&sandbox));
+    let mut router = Router::new(&astation);
+    let router = &mut router;
+    let mut mac = Dev::connect(router, &log, "mac", MAC);
+    mac.turn_on(router, &log);
+    let file = |name: &str| sandbox.home.join(name);
+    let read = |name: &str| {
+        std::fs::read_to_string(file(name))
+            .ok()?
+            .trim()
+            .parse()
+            .ok()
+    };
+    let long = "sleep 600 & echo $! > pid; wait";
+    mac.run(router, &log, &other, long);
+    within("the other command", || read("pid").is_some());
+    let other: u32 = read("pid").unwrap();
+
+    // It goes on well after the next runtime started.
+    let atem = env!("CARGO_BIN_EXE_atem");
+    let text = format!(
+        "export ATEM_SERVICE=off ASTATION_RELAY_URL={}; \
+         {atem} runtime restart && echo 1 > restarted; sleep 1; echo 1 > after",
+        astation.url
+    );
+    let run = mac.run(router, &log, &sid, &text)["run"].clone();
+    assert_eq!(run["state"], "running");
+    within("the restart", || file("restarted").exists());
+    let old = runtime.0.id();
+    assert!(runtime.0.wait().unwrap().success());
+    let new = sandbox.runtime_pid().expect("the next runtime");
+    sandbox.track();
+    assert_ne!(new, old);
+    assert!(start_time(other).is_none(), "the other one ends");
+    let sessions = sandbox.list();
+    assert!(
+        sessions.iter().any(|row| row.contains(&sid)),
+        "{sessions:?}"
+    );
+    within("the command's end", || file("after").exists());
+    assert_eq!(marks(&sandbox), 0);
+    assert_eq!(sandbox.runtime_pid(), Some(new));
+}
+
+/// A runtime that was killed ends nothing. The next one does.
+#[test]
+fn what_a_killed_runtime_left_ends_with_the_next_start() {
+    let (sandbox, log, astation) = paired();
+    let _station = support::station::Online::unproved(&astation, &log, HOST, 1);
+    let mut runtime = Runtime::start(&sandbox, &astation);
+    let sid = session(&sandbox);
+    let mut router = Router::new(&astation);
+    let router = &mut router;
+    let mut mac = Dev::connect(router, &log, "mac", MAC);
+    mac.turn_on(router, &log);
+    let pids = sandbox.home.join("pids");
+    // The second one in a process group of its own.
+    let text = "sleep 600 & echo $$ $! > pids; timeout 1h sleep 600 & echo $! >> pids; wait";
+    mac.run(router, &log, &sid, text);
+    let read = || -> Vec<u32> {
+        let text = std::fs::read_to_string(&pids).unwrap_or_default();
+        let pids = text.split_whitespace();
+        pids.map(|pid| pid.parse().unwrap()).collect()
+    };
+    within("the command's processes", || read().len() == 3);
+    assert_eq!(marks(&sandbox), 1);
+    runtime.0.kill().unwrap();
+    runtime.0.wait().unwrap();
+    std::thread::sleep(Duration::from_millis(200));
+    assert!(read().iter().all(|pid| start_time(*pid).is_some()));
+
+    let _runtime = Runtime::start(&sandbox, &astation);
+    within("their end", || {
+        read().iter().all(|pid| start_time(*pid).is_none())
+    });
+    within("no mark", || marks(&sandbox) == 0);
 }

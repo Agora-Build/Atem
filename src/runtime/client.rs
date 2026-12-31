@@ -826,7 +826,7 @@ pub async fn restart() -> Result<()> {
         match crate::service::follow(service.as_ref(), &crate::service::System) {
             // The service manager started one as it read the new file.
             Ok(true) => {
-                println!("{STARTED_BY_SERVICE}");
+                say(STARTED_BY_SERVICE);
                 return Ok(());
             }
             Ok(false) => {}
@@ -835,11 +835,15 @@ pub async fn restart() -> Result<()> {
             }
         }
     }
-    println!(
-        "{}",
-        restart_runtime(&locator, own, &start, START_WAIT).await?
-    );
+    say(&restart_runtime(&locator, own, &start, START_WAIT).await?);
     Ok(())
+}
+
+/// Prints `line`. Typed as a command from Astation, the restart ended the
+/// runtime that read its output: that is no failure.
+fn say(line: &str) {
+    use std::io::Write;
+    let _ = writeln!(std::io::stdout(), "{line}");
 }
 
 // ── A passive, synchronous look (`atem status`, `atem --version`) ──
