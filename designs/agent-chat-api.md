@@ -447,8 +447,9 @@ Reported as `rejected`/`error` with these texts. A message sent with `deliver:
 
 Admission errors (not receipts) use session-v1 codes: `forbidden` (no
 `control`), `stale_lease`, `stale_target`, `session_closed`, `busy` (also
-"too many requests in flight", 64 per attachment; `20 messages wait already`;
-`other messages wait` for a prompt without `deliver` while any wait), `paused`
+"too many requests in flight", 64 per attachment, messages that wait not
+counted; `20 messages wait already`; `other messages wait` for a prompt without
+`deliver` or a command while any wait), `paused`
 (authorization expired), `unauthorized`. In chat form they arrive as `error{requestId, code, text}`.
 
 While Codex shows its "Implement this plan?" prompt or its rate-limit

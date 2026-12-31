@@ -4469,11 +4469,13 @@ impl<J: Journal> SessionHost<J> {
         if held >= self.config.max_receipts_per_session {
             return Err(ErrorCode::ReceiptLimit);
         }
+        // A message that waits is none: the session's own limit holds it (§J).
+        let waits_still = |s: &Stored| s.queue && s.state == ReceiptState::Accepted;
         let in_flight = self
             .receipts
             .values()
             .filter(|e| e.submitted_by.as_deref() == Some(att))
-            .filter(|e| !journal::is_final(e.stored.state))
+            .filter(|e| !journal::is_final(e.stored.state) && !waits_still(&e.stored))
             .count();
         if in_flight >= MAX_IN_FLIGHT {
             return Err(ErrorCode::Busy);

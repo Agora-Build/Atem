@@ -6,7 +6,7 @@ use super::file_journal::FileJournal;
 use super::fixtures::{HostEvent, HostUnderTest};
 use super::host::*;
 use super::journal::{Journal, MemJournal, Provenance};
-use super::wire::{Permission, ReceiptState};
+use super::wire::{MAX_IN_FLIGHT, Permission, ReceiptState};
 use atem_client::principal::{self, Authority, ClientKind, Op, ScopeView};
 use serde_json::{Value, json};
 use std::collections::HashSet;
@@ -288,6 +288,37 @@ const REASONS: [WaitReason; 7] = [
     WaitReason::Menu,
     WaitReason::Agent,
 ];
+
+/// Messages that wait take no place of the device's other requests: with 64 of
+/// them, on four agents, its `interrupt` goes in.
+#[test]
+fn messages_that_wait_are_no_requests_in_flight() {
+    let sids = [S1, S2, "ses-cccccccccccc", "ses-dddddddddddd"];
+    let mut setup = setup_json();
+    let gen_of = |sid: &str| if sid == S1 { P1 } else { P2 };
+    setup["sessions"] = (sids.iter())
+        .map(|sid| json!({"session_id": sid, "process_gen": gen_of(sid), "chat": true}))
+        .collect();
+    let mut rt = FakeRuntime::from_json_with(setup, HostConfig::default(), MemJournal::default());
+    for sid in sids {
+        rt.host.set_wait_reason(sid, Some(WaitReason::Task));
+    }
+    for n in 0..MAX_IN_FLIGHT as u64 {
+        let sid = sids[n as usize / MAX_MESSAGES_WAITING];
+        accepted(&send_to(&mut rt, MAC, sid, n, |_| {}));
+    }
+    lease(&mut rt, MAC, "acquire", S1);
+    let epoch = rt.host.lease_epoch(S1);
+    let interrupt = send_to(&mut rt, MAC, S1, 100, |m| {
+        m["binding"]["lease_epoch"] = json!(epoch);
+        m["kind"] = json!("interrupt");
+        m["payload"] = json!({});
+        m.as_object_mut()
+            .unwrap()
+            .retain(|k, _| k != "deliver" && k != "acquire");
+    });
+    assert_eq!(interrupt["op"], "receipt", "{interrupt}");
+}
 
 /// Whatever the reason: the message is taken, waits, and goes by itself once
 /// nothing is in the way.
