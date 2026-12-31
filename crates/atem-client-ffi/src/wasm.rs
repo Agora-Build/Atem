@@ -5145,10 +5145,10 @@ impl ClientConnection {
     /// `command_run` with a signed statement `{statement, signature}`: `{id,
     /// frame}`.
     #[wasm_bindgen(js_name = sendCommandRun)]
-    pub fn send_command_run(&self, signed: JsValue, now_ms: f64) -> JsResult<JsValue> {
+    pub fn send_command_run(&self, command: JsValue, now_ms: f64) -> JsResult<JsValue> {
         ok(self
             .0
-            .send_command_run(io_js(signed, SIGNED, "signed")?, ms(now_ms)?))
+            .send_command_run(io_js(command, SIGNED, "command")?, ms(now_ms)?))
     }
     /// `command_stop`: `{id, frame}`.
     #[wasm_bindgen(js_name = sendCommandStop)]

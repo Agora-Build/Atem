@@ -616,7 +616,7 @@ or with `on` false, show no place for commands.
 4. `sign_command(provider, request)`. The provider is asked with purpose
    `Command`, a fresh confirmation every time. For a signer that answers later,
    sign `request.sign_request()` yourself, then `request.finish(signature)`.
-5. `send_command_run(signed, now)`, or `send_commands_set(signed, now)`. Keep
+5. `send_command_run(command, now)`, or `send_commands_set(signed, now)`. Keep
    the statement's `run_id`: the runs are listed by it.
 
 A statement fits only the connection it was built on. After a lost one, send
@@ -629,7 +629,7 @@ A statement fits only the connection it was built on. After a lost one, send
 | `request.sign_request()`, `request.finish(signature)` | the `SignRequest`: purpose `Command`, `label` `atem-command-v1`, `input` the statement itself, no `body_json`; the `CredSigned{statement, signature}` to send, low S, once the signature verifies (`Invalid{bad_signature}` otherwise) |
 | `sign_command(provider, request)` | both in one call. `Invalid{cancelled}` when the person declined, `Invalid{signing_failed}` when the provider failed otherwise. In JS `signCommand(store, request)` with a `SoftwareKeyStore`, for tests and tools only |
 | `connection.send_commands_set(on, now)` | the switch: on with a signed statement, off with none (`nil`, `null`), which asks nobody. Answered with a `commands` |
-| `connection.send_command_run(signed, now)` | answered with a `command`. The same statement again answers with the run and starts nothing |
+| `connection.send_command_run(command, now)` | answered with a `command`. The same statement again answers with the run and starts nothing |
 | `connection.send_command_open(session_id, now)` | the session's runs, a `command_runs`, and from then on its `command` events on this connection, in place of the session before; none ends them |
 | `connection.send_command_stop(session_id, run_id, now)` | stops a run, any device's. Answered with a `command` |
 | `connection.send_command_read(session_id, run_id, from, now)` | a part of the output from the byte `from`, 0 or the `next` of the answer before. Answered with a `command_text` |

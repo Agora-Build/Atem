@@ -1148,8 +1148,8 @@ impl ClientConnection {
     /// `command_run`: runs the signed statement of `command_run_request`. The
     /// answer is a `command` with the run. The same statement again on this
     /// connection answers with the run and starts nothing.
-    pub fn send_command_run(&self, signed: CredSigned, now_ms: u64) -> Result<Outgoing> {
-        let signed = crate::cred_requests::statement_of(signed);
+    pub fn send_command_run(&self, command: CredSigned, now_ms: u64) -> Result<Outgoing> {
+        let signed = crate::cred_requests::statement_of(command);
         self.request(|a| a.send_command_run(&signed, now_ms))
     }
 
