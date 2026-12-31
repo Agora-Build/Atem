@@ -38,8 +38,21 @@ impl Running {
     }
 }
 
-/// A worker for a `/bin/sh -c AGENT` session served in this process, and the
-/// broker connection that started it.
+/// The shell script `agent` as a program. A child writes it: one this process has
+/// open for writing doesn't run ("text file busy") once another test forks.
+fn program(dir: &Path, agent: &str) -> String {
+    let path = dir.join("agent.sh");
+    let script = format!("#!/bin/sh\n{agent}\n");
+    let ok = std::process::Command::new("/bin/sh")
+        .args(["-c", "printf %s \"$1\" >\"$2\" && chmod 700 \"$2\"", "sh"])
+        .args([&script, path.to_str().unwrap()])
+        .status();
+    assert!(ok.unwrap().success());
+    path.to_str().unwrap().to_string()
+}
+
+/// A worker for an `AGENT` session served in this process, and the broker
+/// connection that started it.
 async fn start() -> (Running, WorkerHandle) {
     start_with(AGENT, |_| Vec::new()).await
 }
@@ -63,7 +76,7 @@ async fn start_with(
         session_id: sid.to_string(),
         process_gen: uuid::Uuid::new_v4().to_string(),
         provider: "codex".into(),
-        args: vec!["-c".into(), agent.into()],
+        args: vec![],
         cwd: dir.path().to_path_buf(),
         rows: 24,
         cols: 80,
@@ -95,7 +108,7 @@ async fn start_with(
     let running = Running { dir, spec, served };
     let mut vars: Vec<(String, String)> = vec![
         ("PATH".into(), "/usr/bin:/bin".into()),
-        ("CODEX_CLI_BIN".into(), "/bin/sh".into()),
+        ("CODEX_CLI_BIN".into(), program(running.dir.path(), agent)),
     ];
     vars.extend(extra);
     let env = LaunchEnv(vars);
@@ -645,6 +658,7 @@ async fn a_silent_connection_does_not_use_up_the_first_connect_window() {
         .tempdir_in("/tmp")
         .unwrap();
     let sid = SessionId::new();
+    let agent = program(dir.path(), AGENT);
     let spec = WorkerSpec {
         group_id: None,
         model: None,
@@ -652,7 +666,7 @@ async fn a_silent_connection_does_not_use_up_the_first_connect_window() {
         session_id: sid.to_string(),
         process_gen: uuid::Uuid::new_v4().to_string(),
         provider: "codex".into(),
-        args: vec!["-c".into(), AGENT.into()],
+        args: Vec::new(),
         cwd: dir.path().to_path_buf(),
         rows: 24,
         cols: 80,
@@ -685,7 +699,7 @@ async fn a_silent_connection_does_not_use_up_the_first_connect_window() {
     let running = Running { dir, spec, served };
     let env = LaunchEnv(vec![
         ("PATH".into(), "/usr/bin:/bin".into()),
-        ("CODEX_CLI_BIN".into(), "/bin/sh".into()),
+        ("CODEX_CLI_BIN".into(), agent),
     ]);
     let mut handle =
         WorkerHandle::connect(&running.spec.socket, &running.expect(), Some(Some(env)))

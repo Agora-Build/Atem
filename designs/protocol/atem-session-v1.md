@@ -647,9 +647,10 @@ lease (appendix §G).
   Allow once and Deny only). For an agent whose hook can't take a persistent
   decision (Codex) the host offers one Atem session rule instead (below).
   Bounds §1.
-- **Questions and plans.** Claude Code's `AskUserQuestion` and `ExitPlanMode`
-  come as approvals too. Their card has one of two more fields, never both and
-  never `null`, and `always_rules: []`:
+- **Questions and plans.** What the agent asks the person comes as an approval
+  too: Claude Code's `AskUserQuestion` and `ExitPlanMode`, and Codex's
+  `request_user_input` (more on it below). The card has one of two more fields,
+  never both and never `null`, and `always_rules: []`:
 
 | field | bounds |
 |---|---|
@@ -690,6 +691,21 @@ lease (appendix §G).
   tells the host of a switch to `default` after which no prompt was sent before
   plan mode.) `deny` refuses either; a wish for the plan is its `message`. The app and the host
   check an answer against its card with one function of the shared core.
+- **Codex's question** stops it, and Atem types the answer into Codex's own view
+  in the terminal. So:
+  - The card comes once the question is on the screen; `multi_select` is `false`.
+  - While somebody at the terminal is answering (another option is marked, a text
+    begun, a later question of the card open), an answer is refused `busy` with
+    `detail: "somebody is answering in the terminal"`, and the card stays. When
+    they begin while Atem types, or the screen doesn't show what a key should have
+    done, the receipt is `rejected` with that `detail` and the question comes
+    again as a new approval.
+  - `deny` is an Escape: Codex ends its turn. The `message` of a `deny` is the
+    answer to each question of the card, as own words, and Codex works on.
+  - The chat card has what Codex got, `answers` beside `answered_terminal` too.
+    There an entry may be an option with words, or nothing.
+  - Outside Plan mode Codex goes on without an answer after about 2 minutes. That
+    is `timed_out`.
 - **Recipients.** `approval_request` and `approval_closed` go to every
   attachment subscribed by `list` with `control` (a view-only attachment
   gets neither); after each `sessions` snapshot the pending ones are sent
@@ -715,7 +731,7 @@ lease (appendix §G).
   is asked, `allow_once` for a question, another number of answers, an option
   that isn't there, more than one choice without `multi_select`) is
   `invalid_request` with the reason as `detail`: nothing recorded, and the
-  approval stays pending.
+  approval stays pending. So it is with `busy` for a question of Codex's (above).
 - **Lifecycle of the receipt:**
 
 | state | when |
@@ -729,8 +745,9 @@ lease (appendix §G).
 - **How long it waits.** Claude's request 24 h, its dialog in the terminal
   beside the card. A background agent's dialog comes to the terminal only after
   the wait: 10 minutes, and the input box on the screen, or the prefix and `a`
-  there (below). Until then it is answered from an app. Codex's 300 s: it shows
-  its dialog only afterwards. An answer in the last seconds is `rejected`.
+  there (below). Until then it is answered from an app. A permission request of
+  Codex's 300 s: it shows its dialog only afterwards. An answer in the last seconds
+  is `rejected`. A question of Codex's waits as long as Codex does.
 - **Closing without the remote answer** (`approval_closed`, the card goes
   away, push resolved): `answered_terminal` (answered in the agent's own
   prompt first, below), `interrupted` (Esc or a plain no there, or the hook was
@@ -771,11 +788,12 @@ lease (appendix §G).
   `outcome_unknown` ("the agent did not confirm the decision"), which frees
   its in-flight slot. A decision that could not be handed over (`rejected`)
   also releases the waiting prompt ("no decision").
-- **Restart of the runtime.** Claude's dialog doesn't depend on the runtime, so
-  its request waits on in the session's worker. The new runtime opens it again
-  as the same approval, with its `approval_id`, `created_at` and card. A card
-  whose request ended meanwhile is `closed`. A Codex request gets "no decision"
-  when the runtime ends, and Codex shows its dialog. An `accepted` answer that
+- **Restart of the runtime.** Claude's dialog and Codex's question don't depend
+  on the runtime, so the request waits on in the session's worker. The new runtime
+  opens it again as the same approval, with its `approval_id`, `created_at` and
+  card. A card whose request ended meanwhile is `closed`. A permission request of
+  Codex's gets "no decision" when the runtime ends, and Codex shows its dialog. An
+  `accepted` answer that
   wasn't handed over is `rejected`; the card can be answered again.
 - A later answer to a closed approval is `stale_target` and is never applied;
   a duplicate of the answer that was handed over returns its receipt.
@@ -851,7 +869,8 @@ lease (appendix §G).
   always_rules, questions?, plan?, state, answers?}`; `state` is `pending`, then
   `allowed`, `always_allowed`, `denied`, `answered` (answered remotely: set when
   the answer is handed over; `answered`, a question's, comes with its `answers`
-  as they were sent, secrets taken out), `answered_terminal`, `expired` (timed out), or `closed`
+  as they were sent, secrets taken out), `answered_terminal` (a question of Codex's
+  with its `answers` too), `expired` (timed out), or `closed`
   (interrupted, released, the process ended, or a remote answer the agent
   didn't take or whose outcome is unknown, including at the 630 s hand-off
   deadline); `auto_allowed` is a request a session rule allowed without asking,

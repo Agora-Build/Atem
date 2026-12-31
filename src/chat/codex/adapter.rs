@@ -74,6 +74,7 @@ use std::path::{Component, Path, PathBuf};
 
 use serde_json::Value;
 
+use super::questions::{self, Sign};
 use super::rollout::RolloutReader;
 use crate::chat::adapter::{
     AgentAdapter, AgentEvent, Capabilities, LaunchPlan, LogItem, Outcome,
@@ -194,6 +195,8 @@ pub struct CodexAdapter {
     clear_since: Option<i64>,
     /// A tool ended after a dialog opened (`take_answer_hint`).
     answer_hint: bool,
+    /// What was read of its questions since the last `take_signs`.
+    signs: Vec<Sign>,
     /// The newest event sequence read.
     last_seq: u64,
     /// The pinned session was pinned by a hook other than its SessionStart
@@ -229,7 +232,7 @@ impl CodexAdapter {
             dialogs: Vec::new(),
             clear_since: None,
             answer_hint: false,
-
+            signs: Vec::new(),
             last_seq: 0,
             start_unseen: false,
             session_started: false,
@@ -327,6 +330,11 @@ impl CodexAdapter {
     /// the terminal can say (the prefix `a`).
     pub fn take_answer_hint(&mut self) -> bool {
         std::mem::take(&mut self.answer_hint)
+    }
+
+    /// What Codex said of its questions since the last call, in order.
+    pub fn take_signs(&mut self) -> Vec<Sign> {
+        std::mem::take(&mut self.signs)
     }
 
     /// The script's events counter (`events/seq`): the newest event
@@ -478,6 +486,7 @@ impl CodexAdapter {
 
     /// The pinned session's hook as an event.
     fn map(&mut self, hook: Hook, out: &mut Vec<AgentEvent>) {
+        self.signs.extend(hook.sign());
         match hook.event.as_str() {
             "UserPromptSubmit" => {
                 // A prompt went in: no dialog was taking the keys.
@@ -682,6 +691,7 @@ impl AgentAdapter for CodexAdapter {
             // (the worker's count) wait again.
             self.extra.clear();
             self.dialogs.clear();
+            self.signs.push(Sign::Another);
             if self.approvals > 0 {
                 self.extra.push(waiting_event());
             }
@@ -715,8 +725,16 @@ impl AgentAdapter for CodexAdapter {
                     self.withdrawn.get_or_insert_with(|| detail.clone());
                 }
                 LogItem::TurnStarted { .. } => self.turn_open = true,
-                LogItem::TurnEnded { turn_id, at_ms, .. } => {
+                LogItem::TurnEnded {
+                    turn_id,
+                    at_ms,
+                    outcome,
+                } => {
                     self.turn_open = false;
+                    self.signs.push(Sign::TurnOver {
+                        turn: Some(turn_id.clone()),
+                        interrupted: *outcome == Outcome::Interrupted,
+                    });
                     for d in self.dialogs.iter_mut() {
                         d.turn_over |= d.turn.as_ref() == Some(turn_id)
                             && d.seen.is_some_and(|seen| seen <= *at_ms)
@@ -793,6 +811,8 @@ pub struct Hook {
     pub tool_name: Option<String>,
     pub command: Option<String>,
     pub tool_use_id: Option<String>,
+    /// Its question's `tool_input`, or with `PostToolUse` its `tool_response`.
+    pub question: Option<Value>,
 }
 
 impl Hook {
@@ -815,7 +835,36 @@ impl Hook {
                 .pointer("/tool_input/command")
                 .and_then(Value::as_str)
                 .map(str::to_string),
+            question: (s("tool_name") == Some(questions::TOOL)
+                && json.get("agent_id").is_none_or(Value::is_null))
+            .then(|| match s("hook_event_name") {
+                Some("PostToolUse") => json.get("tool_response"),
+                _ => json.get("tool_input"),
+            })
+            .flatten()
+            .cloned(),
         })
+    }
+
+    /// What it says of Codex's questions.
+    fn sign(&self) -> Option<Sign> {
+        let over = |interrupted| Sign::TurnOver {
+            turn: self.turn_id.clone(),
+            interrupted,
+        };
+        let call = self.tool_use_id.clone();
+        match (self.event.as_str(), call, self.question.clone()) {
+            ("Stop", ..) => Some(over(false)),
+            ("Interrupt", ..) => Some(over(true)),
+            ("PreToolUse", Some(call), Some(input)) => Some(Sign::Asked {
+                call,
+                turn: self.turn_id.clone(),
+                input,
+                at_ms: self.at_ms,
+            }),
+            ("PostToolUse", Some(call), Some(response)) => Some(Sign::Got { call, response }),
+            _ => None,
+        }
     }
 }
 

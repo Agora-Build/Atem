@@ -646,16 +646,18 @@ message waits. Only a rollback task goes before the messages.
   control (`rollback_next`).
 - `question` is what an Enter would answer: Claude's
   `AskUserQuestion`/`ExitPlanMode` from its PreToolUse to its end, while its card
-  waits, or its selector on the screen (`chat::claude::question_on_screen`); Codex 0.173's
-  `request_user_input` view, its permissions and network-access requests and its
-  prompt to send input to a terminal (`chat::codex::question_on_screen`), which
-  show only during a turn and count only then; and its "Implement this plan?" and
-  rate-limit prompts, which show after a turn has ended, while Codex reads
-  `ready`, and always count (`chat::codex::ready_question_on_screen`, each
-  pattern needing all of its strings: "Yes, implement this plan" and "stay in
-  Plan mode"; "Approaching rate limits", "Switch to another model now" and "Keep
-  current model"). Codex's strings are from its binary, not a captured screen;
-  its hooks and rollout don't record these prompts.
+  waits, or its selector on the screen (`chat::claude::question_on_screen`);
+  Codex's `request_user_input`, from its hook to its end ("Codex's questions"
+  below) and by its view on the screen; Codex 0.173's permissions and
+  network-access requests and its prompt to send input to a terminal
+  (`chat::codex::question_on_screen`), which show only during a turn and count only
+  then; and its "Implement this plan?" and rate-limit prompts, which show after a
+  turn has ended, while Codex reads `ready`, and always count
+  (`chat::codex::ready_question_on_screen`, each pattern needing all of its
+  strings: "Yes, implement this plan" and "stay in Plan mode"; "Approaching rate
+  limits", "Switch to another model now" and "Keep current model"). But for the
+  first, Codex's strings are from its binary, not a captured screen, and its hooks
+  and rollout don't record these prompts.
 - `agent` also while a command, a `model` switch or a menu's Escape is on its way
   to the terminal.
 
@@ -1245,3 +1247,34 @@ and a failure is a session notice (Codex starts anyway).
   prompt with the same text typed just before is a local turn. A
   whole-second time counts up to the end of its second. This applies to
   Claude as well.
+
+### Codex's questions
+
+The wire is [session-v1 §6a](protocol/atem-session-v1.md), "Codex's question". No
+hook of Codex's answers its question, so the session's worker types the answer.
+
+- **Codex may ask.** With the hooks on, a launch adds
+  `-c features.default_mode_request_user_input=true`, since Codex refuses its own
+  `request_user_input` outside Plan mode without it, and
+  `-c suppress_unstable_features_warning=true`, since Codex warns of such a feature
+  at every start (it then warns of none in that session). They come before the
+  person's own arguments, which win; `config.toml` isn't touched.
+- **What is asked and answered** comes from the hooks: `PreToolUse` has the call and
+  its questions, `PostToolUse` what Codex got. The card opens with the question on
+  the screen and ends with what Codex got, whoever answered; or with the turn, the
+  process, or the input box back on the screen for 2 s.
+- **The screen** (`chat::codex::questions::look`) shows which question of the call
+  stands there, which option is marked and what the notes hold. It is compared
+  without spaces and line breaks, so it reads the same in a narrow terminal. A view that isn't clearly the question counts as somebody
+  answering.
+- **Typing** (`worker_codex_asks`) is one key at a time, each only when the screen
+  shows what the key before had to do, at most 2 s later: the digit of an option;
+  for own words Up (to "None of the above"), the paste, then Enter, with the words
+  read back from the notes first. A key of the person's stops it. A paste over 1000
+  characters shows as "[Pasted Content … chars]", which counts too.
+- **Prompts** wait from the hook on, at most 5 s for a question that never comes
+  (a call Codex refuses has no `PostToolUse`), and while its view is on the screen.
+
+The view's words and keys are from a capture of Codex 0.180.0. Only from its source:
+the 2 minutes, "Submit with unanswered questions?", the paging of a long question
+and the placeholder of a long paste.

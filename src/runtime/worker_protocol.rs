@@ -882,6 +882,18 @@ pub enum WorkerMsg {
         request_id: String,
         outcome: ApplyOutcome,
     },
+    /// Somebody at the terminal is answering this question, or no longer is: an
+    /// answer of an app is refused meanwhile (Codex, whose questions the
+    /// worker answers by typing).
+    ApprovalBusy {
+        request_id: String,
+        busy: bool,
+    },
+    /// What the terminal answered to a question, before its `approval_closed`.
+    ApprovalAnswers {
+        request_id: String,
+        answers: Vec<QuestionAnswer>,
+    },
     /// The worker answered a request allow itself: it matched the Atem
     /// session rule `rule_id` (r7.2). `tool`/`summary` redacted as on a
     /// card; no approval was opened.
@@ -930,6 +942,9 @@ pub enum ApplyOutcome {
     /// Never handed over: unknown or closed request, a rule that wasn't
     /// offered, or the file couldn't be written (nothing reached the agent).
     NotDelivered,
+    /// Somebody at the terminal is answering, or the screen isn't clearly the
+    /// question: not typed, or not to its end. The question gets a new card.
+    Busy,
 }
 
 impl WorkerMsg {
@@ -1463,6 +1478,17 @@ mod tests {
             WorkerMsg::ApprovalApplied {
                 request_id: "a1".into(),
                 outcome: ApplyOutcome::Unknown,
+            },
+            WorkerMsg::ApprovalBusy {
+                request_id: "a1".into(),
+                busy: true,
+            },
+            WorkerMsg::ApprovalAnswers {
+                request_id: "a1".into(),
+                answers: vec![QuestionAnswer {
+                    options: vec![1],
+                    text: None,
+                }],
             },
         ];
         for message in messages {

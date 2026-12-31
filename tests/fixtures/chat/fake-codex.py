@@ -29,15 +29,26 @@
 #                  "plan", "Implement this plan?"; "limits", the rate-limit
 #                  model switch; removing the file clears the screen
 #                  ("answered")
+#   request-<n>.json  {questions, refused?}: a `request_user_input` call
+#                  (call-<n>) of the running turn, as Codex 0.180 handles it:
+#                  PreToolUse, then its view on the whole screen, which takes
+#                  every key ("asks <n>", "key <n> <key>") until each question
+#                  has its answer (PostToolUse, "told <n> <answers>") or an Esc
+#                  interrupts the turn. `refused`: no view and no PostToolUse
+#                  ("refused <n>")
+#   mark           while a view stands: the number of the option to mark, as if
+#                  chosen by a key Atem didn't see
+#   resolve        the view is given up without an answer, as Codex does after
+#                  two minutes outside Plan mode
 #   box            its composer is drawn as Codex 0.180.0 draws it, empty with
 #                  its hint; Up brings back what was sent or emptied with
 #                  Ctrl+C before. While the file says "stuck", Ctrl+C does
 #                  nothing; "kept", what it empties never comes back
 #   exit           the agent exits (SessionEnd)
-# What it saw, in $FAKE_DIR/events: "started", "new <session>",
+# Its arguments: $FAKE_DIR/argv. What it saw, in $FAKE_DIR/events: "started", "new <session>",
 # "prompt <turn> <text>", "model <name>", "emptied <text>", "quit",
 # "completed <turn>", "interrupted <turn>", "asked <n>", "answer <n> <behavior>", "dialog <n> allow".
-import json, os, select, subprocess, sys, time, tty, uuid
+import json, os, select, subprocess, sys, textwrap, time, tty, uuid
 
 # `login status` is answered first, as Codex CLI 0.177.3 answers it (on
 # stderr), by $FAKE_AUTH_STATUS: signed_in (default), signed_out, key or
@@ -89,6 +100,8 @@ if sys.argv[1:3] == ["login", "status"]:
 
 ctl = os.environ["FAKE_DIR"]
 os.makedirs(ctl, exist_ok=True)
+with open(os.path.join(ctl, "argv"), "w") as f:
+    json.dump(sys.argv[1:], f)
 events = open(os.path.join(ctl, "events"), "a", buffering=1)
 home = os.environ["CODEX_HOME"]
 try:
@@ -233,9 +246,126 @@ def box_mode():
         return None
 
 
+NOTES, SUBMIT = "tab to add notes", "enter to submit "
+
+
+class View:
+    """The view of a `request_user_input` call (codex-cli 0.180.0)."""
+
+    def __init__(self, n, questions):
+        self.n, self.questions, self.at = n, questions, 0
+        self.marked = [0] * len(questions)
+        self.notes = [None] * len(questions)
+        self.given = [None] * len(questions)
+
+    def labels(self):
+        return [o["label"] for o in self.questions[self.at]["options"]] + ["None of the above"]
+
+    def lines(self):
+        wide = os.get_terminal_size(0).columns
+        q, notes = self.questions[self.at], self.notes[self.at]
+        of, open_ = len(self.questions), self.given.count(None)
+        text = [l for t in q["question"].split("\n") for l in textwrap.wrap(t, wide - 4) or [""]]
+        head = "Question %d/%d" % (self.at + 1, of) + (" (%d unanswered)" % open_ if open_ else "")
+        if len(text) > 8:
+            head += " \u00b7 page 1/%d (\u2325pgup/\u2325pgdn)" % -(-len(text) // 8)
+        out = [head] + text[:8] + [""]
+        about = [o["description"] for o in q["options"]] + ["Optionally, add details in notes (tab)"]
+        column = min(max(map(len, self.labels())) + 7, (wide - 4) * 7 // 10)
+        for i, (label, more) in enumerate(zip(self.labels(), about)):
+            left = textwrap.wrap(label, column - 7)
+            right = textwrap.wrap(more, wide - 4 - column)
+            for k in range(max(len(left), len(right))):
+                mark = ("\u203a " if i == self.marked[self.at] else "  ") + "%d. " % (i + 1) if k == 0 else " " * 5
+                row = mark + (left[k] if k < len(left) else "")
+                out.append(row.ljust(column) + right[k] if k < len(right) else row)
+        out.append("")
+        if notes is not None:
+            shown = notes if len(notes) <= 1000 else "[Pasted Content %d chars]" % len(notes)
+            rows = [l for t in shown.split("\n") for l in textwrap.wrap(t, wide - 6) or [""]]
+            rule = "\u2500" * (wide - 4)
+            out += [rule, "\u203a " + rows[0]] + ["  " + r for r in rows[1:]] + [rule, ""]
+        last = of > 1 and self.at + 1 == of
+        tips = ["tab or esc to clear notes"] if notes is not None else [NOTES]
+        tips += [SUBMIT + ("all" if last else "answer")]
+        if notes is None:
+            tips += ["\u2190/\u2192 to navigate questions"] * (of > 1) + ["esc to interrupt"]
+        row = ""
+        for tip in tips:
+            if row and len(row) + 3 + len(tip) > wide - 4:
+                out.append(row)
+                row = ""
+            row += (" | " if row else "") + tip
+        return [("  " + l).rstrip() for l in out + [row]]
+
+    def give(self):
+        given = [self.labels()[self.marked[self.at]]]
+        if (self.notes[self.at] or "").strip():
+            given.append("user_note: " + self.notes[self.at].strip())
+        self.given[self.at] = given
+        if self.at + 1 < len(self.questions):
+            self.at += 1
+        elif None not in self.given:
+            self.tell({q["id"]: {"answers": g} for q, g in zip(self.questions, self.given)})
+
+    def tell(self, answers):
+        global view
+        view = None
+        fire("PostToolUse", {"turn_id": turn, "tool_name": "request_user_input",
+                             "tool_use_id": "call-%d" % self.n,
+                             "tool_input": {"questions": self.questions},
+                             "tool_response": json.dumps({"answers": answers})})
+        events.write("told %d %s\n" % (self.n, json.dumps(answers)))
+
+    def take(self, buf):
+        """One key or paste at the front of `buf`; what is left."""
+        global view
+        if buf.startswith(START):
+            e = buf.find(END)
+            if e < 0:
+                return None
+            text, rest = buf[len(START):e].decode("utf-8", "replace"), buf[e + len(END):]
+            self.notes[self.at] = (self.notes[self.at] or "") + text
+            events.write("key %d paste %s\n" % (self.n, json.dumps(text)))
+            return rest
+        if len(buf) > 1 and START.startswith(buf):
+            return None
+        count = len(self.labels())
+        step = {b"\x1b[A": -1, b"\x1b[B": 1}.get(buf[:3])
+        key, rest = (buf[:3], buf[3:]) if step else (buf[:1], buf[1:])
+        events.write("key %d %r\n" % (self.n, key.decode("latin-1")))
+        if step:
+            self.marked[self.at] = (self.marked[self.at] + step) % count
+        elif key == b"\x1b" and self.notes[self.at] is not None:
+            self.notes[self.at] = None
+        elif key == b"\x1b":
+            view = None
+            end(True)
+        elif key == b"\r":
+            self.give()
+        elif self.notes[self.at] is not None:
+            self.notes[self.at] += key.decode("latin-1")
+        elif key == b"\t":
+            self.notes[self.at] = ""
+        elif key.isdigit() and 1 <= int(key) <= count:
+            self.marked[self.at] = int(key) - 1
+            self.give()
+        return rest
+
+
+view = None
+
+
 def draw():
     """The composer at the bottom, the cursor where the next letter goes."""
     global drawn
+    if view:
+        drawn = None
+        shown = "\r\n".join(["", ""] + view.lines())
+        if shown != view.__dict__.get("shown"):
+            view.shown = shown
+            os.write(1, ("\x1b[2J\x1b[H" + shown).encode("utf-8"))
+        return
     if asking or box_mode() is None or drawn == composer:
         return
     drawn = composer
@@ -247,6 +377,7 @@ def draw():
 
 asks = {}
 asking = False
+requested = set()
 while True:
     ready, _, _ = select.select([0], [], [], 0.02)
     if ready:
@@ -255,7 +386,14 @@ while True:
             break
         buf += data
     while buf:
-        if buf.startswith(START):
+        if view:
+            rest = view.take(buf)
+            if rest is None:
+                break
+            buf = rest
+            if view is None and box_mode() is None:
+                os.write(1, b"\x1b[2J\x1b[H\xe2\x80\xba \r\n")
+        elif buf.startswith(START):
             e = buf.find(END)
             if e < 0:
                 break
@@ -317,8 +455,27 @@ while True:
         else:
             os.write(1, b"\x1b[2J\x1b[H")
             events.write("answered\n")
+    for name in sorted(os.listdir(ctl)):
+        if turn and not view and name.startswith("request-") and name.endswith(".json") and name not in requested:
+            requested.add(name)
+            n, given = int(name[8:-5]), json.load(open(os.path.join(ctl, name)))
+            fire("PreToolUse", {"turn_id": turn, "tool_name": "request_user_input", "tool_use_id": "call-%d" % n,
+                                "tool_input": {"questions": given["questions"]}})
+            if given.get("refused"):
+                events.write("refused %d\n" % n)
+            else:
+                view = View(n, given["questions"])
+                events.write("asks %d\n" % n)
+    mark, resolve = os.path.join(ctl, "mark"), os.path.join(ctl, "resolve")
+    if view and os.path.exists(mark):
+        view.marked[view.at] = int(open(mark).read()) - 1
+        os.remove(mark)
+    if view and os.path.exists(resolve):
+        os.remove(resolve)
+        view.tell({})
+        os.write(1, b"\x1b[2J\x1b[H\xe2\x80\xba \r\n")
     complete = os.path.join(ctl, "complete")
-    if turn and os.path.exists(complete):
+    if turn and not view and os.path.exists(complete):
         os.remove(complete)
         end(False)
     for name in sorted(os.listdir(ctl)):

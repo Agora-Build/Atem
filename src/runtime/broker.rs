@@ -1447,6 +1447,16 @@ impl BrokerSession {
                 request_id,
                 outcome,
             }),
+            WorkerMsg::ApprovalBusy { request_id, busy } => self
+                .approval_events
+                .push(ApprovalEvent::Busy { request_id, busy }),
+            WorkerMsg::ApprovalAnswers {
+                request_id,
+                answers,
+            } => self.approval_events.push(ApprovalEvent::Answers {
+                request_id,
+                answers,
+            }),
             WorkerMsg::ApprovalAutoAllowed {
                 request_id,
                 rule_id,

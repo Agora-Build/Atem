@@ -48,12 +48,13 @@ pub struct ApprovalCard {
     /// pending and on `auto_allowed` (no approval was opened).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reason: Option<crate::session_protocol::wire::ApprovalCloseReason>,
-    /// What Claude Code asks, as in the approval's request.
+    /// What the agent asks, as in the approval's request.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub questions: Option<Vec<Question>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub plan: Option<String>,
-    /// Beside `Answered`: what was chosen.
+    /// Beside `Answered`: what was chosen. Beside `AnsweredTerminal`: what Codex
+    /// got there.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub answers: Option<Vec<QuestionAnswer>>,
 }

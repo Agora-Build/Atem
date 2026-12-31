@@ -77,11 +77,11 @@ use crate::runtime::session_group::Place;
 use crate::session::{Provider, SessionId};
 use crate::session_protocol::file_journal::FileJournal;
 use crate::session_protocol::host::{
-    AdoptedChat, Attach, ChatReply, DETAIL_DELIVERED_WHILE_BUSY, DETAIL_MENU_CLOSED,
-    DETAIL_MENU_NOT_CLOSED, DETAIL_SENT_AS_COMMAND, DETAIL_TURN_DONE, DETAIL_TURN_INTERRUPTED,
-    DETAIL_UNKNOWN_COMMAND, DispatchReport, Effect, HostConfig, HostContext, HostInterrupt,
-    LEASE_EPOCH_BLOCK, LEASE_MS, Origin, RECONCILE_MS, Reconciled, SessionHost, SessionSpec,
-    random_ids, reconcile_turn,
+    AdoptedChat, Attach, ChatReply, DETAIL_ANSWERED_THERE, DETAIL_DELIVERED_WHILE_BUSY,
+    DETAIL_MENU_CLOSED, DETAIL_MENU_NOT_CLOSED, DETAIL_SENT_AS_COMMAND, DETAIL_TURN_DONE,
+    DETAIL_TURN_INTERRUPTED, DETAIL_UNKNOWN_COMMAND, DispatchReport, Effect, HostConfig,
+    HostContext, HostInterrupt, LEASE_EPOCH_BLOCK, LEASE_MS, Origin, RECONCILE_MS, Reconciled,
+    SessionHost, SessionSpec, random_ids, reconcile_turn,
 };
 use crate::session_protocol::journal::TurnIds;
 use crate::session_protocol::membership::{
@@ -4591,9 +4591,35 @@ impl HostBridge {
                                 None => Vec::new(),
                             }
                         }
+                        // Not typed, or not to its end: its new card follows.
+                        ApplyOutcome::Busy => {
+                            self.card_state(&id, ApprovalCardState::Closed, cx);
+                            let receipt = self.approvals.get(&id).and_then(|a| a.receipt.clone());
+                            let refused = DispatchReport::Refused {
+                                detail: DETAIL_ANSWERED_THERE.into(),
+                            };
+                            receipt
+                                .map(|rid| self.host.dispatch_report(&rid, refused))
+                                .unwrap_or_default()
+                        }
                     };
                     self.exec(effects, cx);
                     self.approvals.remove(&id);
+                }
+                ApprovalEvent::Busy { request_id, busy } => {
+                    if let Some(id) = self.approval_of(sid, &request_id) {
+                        self.host.approval_busy(&id, busy);
+                    }
+                }
+                ApprovalEvent::Answers {
+                    request_id,
+                    answers,
+                } => {
+                    let id = self.approval_of(sid, &request_id);
+                    let open = id.and_then(|id| self.approvals.get_mut(&id));
+                    if let Some(card) = open.and_then(|open| open.card.as_mut()) {
+                        card.answers = Some(answers);
+                    }
                 }
                 ApprovalEvent::RuleNotKept { request_id } => {
                     let Some(id) = self.approval_of(sid, &request_id) else {
@@ -4878,7 +4904,9 @@ impl HostBridge {
     fn approval_opened(&mut self, request: ApprovalRequest, cx: &mut Cx) {
         let sid = request.session_id.clone();
         let codex = session_of(cx, &sid).is_some_and(|s| s.provider == Provider::Codex.as_str());
-        let timeout = if codex {
+        // Codex's questions wait on, as Claude's do.
+        let asks = request.questions.is_some() || request.plan.is_some();
+        let timeout = if codex && !asks {
             crate::chat::approvals::CODEX_TIMEOUT
         } else {
             crate::chat::approvals::CLAUDE_TIMEOUT
@@ -4971,7 +4999,10 @@ impl HostBridge {
             return;
         }
         card.state = state;
-        if state != ApprovalCardState::Answered {
+        if !matches!(
+            state,
+            ApprovalCardState::Answered | ApprovalCardState::AnsweredTerminal
+        ) {
             card.answers = None;
         }
         let Some(sid) = self.approvals.get(approval_id).map(|a| a.sid.clone()) else {

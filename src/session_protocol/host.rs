@@ -179,6 +179,9 @@ pub const DETAIL_APPROVAL_CLOSED: &str = "the approval closed before the answer 
 pub const DETAIL_APPROVAL_CROSSED: &str = "the terminal answered too; which answer won is unknown";
 pub const DETAIL_APPROVAL_UNCONFIRMED: &str = "the agent did not confirm the decision";
 pub const DETAIL_DECISION_NOT_DELIVERED: &str = "could not hand the decision to the agent";
+/// An answer to a question of Codex's (`busy`, or `rejected` when it was accepted
+/// before): the worker would have to type it.
+pub const DETAIL_ANSWERED_THERE: &str = "somebody is answering in the terminal";
 pub const DETAIL_RULE_NOT_REVOKED: &str = "could not revoke the rule";
 pub const DETAIL_TRUST_CHANGED: &str = "host trust changed";
 pub const DETAIL_SESSION_CLOSED: &str = "session closed";
@@ -650,7 +653,7 @@ pub fn reconcile_turn(turn: &TurnIds, chat: &AdoptedChat<'_>, expired: bool) -> 
 /// file path (never full inputs such as file contents) and rule labels are
 /// stripped of secrets the same way; the host only checks the bounds.
 /// `always_rules` are the agent's own suggestions, offered as they are;
-/// `questions` or `plan` is what Claude Code asks (§6a "Questions and plans").
+/// `questions` or `plan` is what the agent asks (§6a "Questions and plans").
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct ApprovalInfo {
     /// Its id, when the worker keeps the prompt over a restart of the runtime
@@ -818,6 +821,8 @@ struct Approval {
     handed_off: Option<String>,
     /// Monotonic time by which the agent must confirm a handed-off answer.
     handoff_deadline: Option<u64>,
+    /// Somebody at the terminal is answering it.
+    busy: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -4428,10 +4433,14 @@ impl<J: Journal> SessionHost<J> {
                 return Err(ErrorCode::StaleTarget);
             }
             // The card stays: nothing is recorded.
-            let card = &self.approvals[&answer.approval_id].request;
-            if let Err(why) = card.check(answer) {
+            let approval = &self.approvals[&answer.approval_id];
+            if let Err(why) = approval.request.check(answer) {
                 self.refused.detail = Some(why);
                 return Err(ErrorCode::InvalidRequest);
+            }
+            if approval.busy {
+                self.refused.detail = Some(DETAIL_ANSWERED_THERE);
+                return Err(ErrorCode::Busy);
             }
         }
         if kind == ReceiptKind::ApprovalRuleRevoke {
@@ -5196,6 +5205,7 @@ impl<J: Journal> SessionHost<J> {
                 order: self.approvals_opened,
                 handed_off: None,
                 handoff_deadline: None,
+                busy: false,
             },
         );
         for att in self.approval_viewers() {
@@ -5203,6 +5213,14 @@ impl<J: Journal> SessionHost<J> {
         }
         self.out.push(Effect::PushApproval { request });
         Ok(approval_id)
+    }
+
+    /// Whether somebody at the terminal is answering `approval_id`: an answer to
+    /// it is refused meanwhile (`busy`), and it stays pending.
+    pub fn approval_busy(&mut self, approval_id: &str, busy: bool) {
+        if let Some(a) = self.approvals.get_mut(approval_id) {
+            a.busy = busy;
+        }
     }
 
     /// The runtime saw the approval end without the remote answer: answered

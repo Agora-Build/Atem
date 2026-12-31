@@ -719,9 +719,10 @@ notification may linger, and a tap on it then returns `stale_target`.
 
 ### 5.6 Questions and plans
 
-When Claude asks the person something (`AskUserQuestion`) or shows its plan
-(`ExitPlanMode`), the card carries it: `questions` or `plan` (session-v1 §6a
-"Questions and plans" has the fields, their bounds and the answer's form). Show
+When the agent asks the person something (Claude's `AskUserQuestion`, Codex's
+`request_user_input`) or shows its plan (Claude's `ExitPlanMode`), the card carries
+it: `questions` or `plan` (session-v1 §6a "Questions and plans" has the fields,
+their bounds, the answer's form, and what differs with Codex). Show
 a question's options as choices, with a text field for the person's own words if
 the principal holds `prompt`; show a plan as Markdown.
 
@@ -732,7 +733,9 @@ the principal holds `prompt`; show a plan as Markdown.
   `message` of a `deny`, and Claude plans again.
 - `deny` without a `message`: the person doesn't answer.
 - `invalid_request` leaves the card pending, its `detail` says what doesn't fit.
-- The final card's state is `answered` with the `answers`, `allowed` or `denied`.
+- `busy` leaves it pending too: somebody is answering in the terminal.
+- The final card's state is `answered` with the `answers`, `allowed` or `denied`;
+  with Codex also `answered_terminal` with the `answers`.
 
 ## 6. Per-agent differences
 
@@ -747,8 +750,8 @@ the principal holds `prompt`; show a plan as Markdown.
 | Always allow | agent's `permission_suggestions` as `always_rules` | an Atem session rule, shell commands only (section 5.5) |
 | Approval `waiting` | from Notification and open approvals | only from approvals this session has open (no native event) |
 | A message written during a turn (sent with `deliver: "queue"`, or typed in the terminal) | queued: during a tool, a message **in the running turn** (answered in the same reply); during text, **a turn of its own** once the turn ends (for a sent one the status stays `working` across that end; those queued together may come back as one entry, shown as one message each) | steered **into the running turn** (answered in the same reply) |
-| What makes a message wait while the agent works (reason `question`: an Enter would answer it) | `AskUserQuestion`/`ExitPlanMode` (hooks and screen) | `request_user_input`, "Implement this plan?", the rate-limit model switch, the permissions and network-access requests, sending input to a terminal (screen only, 0.173's UI strings) |
-| An approval waits, its card pending | at most 24 h, also over a restart of the runtime | 300 s |
+| What makes a message wait while the agent works (reason `question`: an Enter would answer it) | `AskUserQuestion`/`ExitPlanMode` (hooks and screen) | `request_user_input` (hooks and screen), "Implement this plan?", the rate-limit model switch, the permissions and network-access requests, sending input to a terminal (screen only, 0.173's UI strings) |
+| An approval waits, its card pending | at most 24 h, also over a restart of the runtime | a permission 300 s; a question as long as Codex waits, also over a restart |
 
 A message written during a turn shows as the user's, `origin: "remote"` with
 the submit's `requestId` (`"local"` when typed in the terminal), where

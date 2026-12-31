@@ -156,6 +156,14 @@ pub enum Event {
     /// session already holds `MAX_SESSION_RULES`: allowed once, not kept
     /// (reported before its `Applied`).
     RuleNotKept { request_id: String },
+    /// Somebody at the terminal is answering, or no longer is
+    /// (`worker_codex_asks`, as the next).
+    Busy { request_id: String, busy: bool },
+    /// What the terminal answered, before its `Closed`.
+    Answers {
+        request_id: String,
+        answers: Vec<QuestionAnswer>,
+    },
 }
 
 /// What the agent did, as the worker learns it besides the hook files.
