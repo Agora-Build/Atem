@@ -79,6 +79,7 @@ mod tests;
 #[cfg(test)]
 mod unlock_tests;
 
+use super::chat_command::{ChatCommand, Judged};
 use super::host::{Attach, Effect, SessionHost};
 use super::journal::Journal;
 #[cfg(test)]
@@ -475,6 +476,19 @@ pub struct CommandCall {
     pub elapsed_ms: u64,
 }
 
+/// A `!` command of the chat (session-v1 R9.19), judged here at the host's
+/// committed head. The runtime lets it in (`runtime::command_pass`), before
+/// the next message is read.
+pub struct ChatCommandCall {
+    pub attachment: String,
+    /// The submit it came as.
+    pub message: R8Envelope,
+    pub command: ChatCommand,
+    pub judged: Judged,
+    /// As [`CommandCall::elapsed_ms`].
+    pub elapsed_ms: u64,
+}
+
 /// A `host.keys` op of a custodian at the host's committed head (K rotation
 /// v2, session-v1 R9.16), read strictly and checked here in
 /// `host_enc_key_get`'s order (`unsupported_version`, `invalid_request`,
@@ -513,6 +527,7 @@ pub struct R9Host {
     creds_calls: VecDeque<CredsCall>,
     /// The `host.commands` requests waiting for the runtime.
     command_calls: VecDeque<CommandCall>,
+    chat_commands: VecDeque<ChatCommandCall>,
     /// A custodian's channel was welcomed ([`R9Host::take_custodian_came`]).
     custodian_came: bool,
     /// K rotation v2's carrier (`host.keys`, session-v1 R9.16): served on a
@@ -1164,6 +1179,7 @@ impl R9Host {
             cred: None,
             creds_calls: VecDeque::new(),
             command_calls: VecDeque::new(),
+            chat_commands: VecDeque::new(),
             custodian_came: false,
             keys: false,
             keys_calls: VecDeque::new(),
@@ -2679,7 +2695,46 @@ impl R9Host {
                 _ => {}
             }
         }
-        parts.host.receive(att, plain, parts.now.mono)
+        let message = r8::decode(plain);
+        if let Ok(message) = &message
+            && let Some(command) = ChatCommand::of(message)
+        {
+            self.chat_command(att, authority, message.clone(), command, parts);
+            return Vec::new();
+        }
+        parts.host.receive_decoded(att, message, parts.now.mono)
+    }
+
+    /// A `!` command of the chat: judged, then handed to the runtime.
+    fn chat_command<J: Journal>(
+        &mut self,
+        att: &str,
+        authority: &Authority,
+        message: R8Envelope,
+        command: ChatCommand,
+        parts: &mut Parts<'_, J>,
+    ) {
+        let Some(channel) = self.attached(att) else {
+            return;
+        };
+        let list = match &parts.list {
+            DeviceList::Open { m, .. } => Some(m.membership()),
+            _ => None,
+        };
+        let host_id = &parts.host.context().atem_device_id;
+        let judged = command.judge(authority, list, host_id, channel.channel.channel_id());
+        self.chat_commands.push_back(ChatCommandCall {
+            attachment: att.to_owned(),
+            message,
+            command,
+            judged,
+            elapsed_ms: parts.now.boot_ms.saturating_sub(channel.welcomed),
+        });
+    }
+
+    /// The `!` commands that came with the last message.
+    pub fn take_chat_commands(&mut self) -> Vec<ChatCommandCall> {
+        std::mem::take(&mut self.chat_commands).into()
     }
 
     /// `host_enc_key_get` → `host_enc_key{re}` (session-v1 R9.14 item 8;

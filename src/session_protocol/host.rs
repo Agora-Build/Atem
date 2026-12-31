@@ -131,6 +131,7 @@
 //! runtime's, passed in as the request whose turn the chat shows running.
 
 use super::canonical::{self, MAX_SAFE_INTEGER};
+use super::chat_command::{self, Door};
 pub use super::journal::Provenance;
 use super::journal::{self, ControlState, Journal, JournalError, Record, Refusal, Stored, TurnIds};
 use super::revision::{FEATURES, RECEIPT_RESULT};
@@ -231,6 +232,15 @@ pub const DETAIL_TURN_INTERRUPTED: &str = "interrupted";
 /// A command of the agent's own (designs/agent-chat-api.md §3.7) that was
 /// typed: `completed`, with no `result`.
 pub const DETAIL_SENT_AS_COMMAND: &str = "sent as a command";
+/// A `!` command that came another way than through its door
+/// (`super::chat_command`).
+const DETAIL_NOT_FROM_THE_CHAT: &str = "shell commands (!) are not available here";
+/// One that was accepted and not typed when Atem stopped (`rejected`).
+pub const DETAIL_COMMAND_NOT_TYPED: &str = "Atem restarted before the command was typed";
+/// One that the agent left in its input (`rejected`).
+pub const DETAIL_COMMAND_NOT_TAKEN: &str = "the agent didn't take the command";
+/// `busy` for a `!` command while the agent works, as the chat says it.
+pub const DETAIL_AGENT_BUSY: &str = "the agent is busy; wait for the current turn to finish";
 /// One the agent refused (`rejected`), nothing of it left in its input.
 pub const DETAIL_UNKNOWN_COMMAND: &str = "the agent doesn't know this command";
 /// A prompt, command or `model` switch refused (`busy`, or `rejected` when
@@ -955,6 +965,8 @@ struct Entry {
     last_run: bool,
     /// A chat message whose text is being written (`written`).
     on_its_way: bool,
+    /// A `!` command: it is over when its turn ends, not when it was typed.
+    shell: bool,
 }
 
 pub type IdSource = Box<dyn FnMut() -> String + Send>;
@@ -1140,6 +1152,8 @@ pub struct SessionHost<J: Journal> {
     /// (`submit_host_work`, session-v1 R9.14 item 2), recorded with its
     /// `accepted`; `None` for every other request.
     admitting: Option<Provenance>,
+    /// The door of the `!` command being admitted (`receive_command`).
+    door: Option<Door>,
     /// Host-work's start check (R9.14 item 3); none: every `host-work`
     /// request is withdrawn at its start (fail closed).
     start_check: Option<Box<dyn StartCheck>>,
@@ -1222,6 +1236,7 @@ impl<J: Journal> SessionHost<J> {
             refused: Refused::default(),
             out: Vec::new(),
             admitting: None,
+            door: None,
             start_check: None,
             listed: HashMap::new(),
             unlisted: HashSet::new(),
@@ -2697,6 +2712,7 @@ impl<J: Journal> SessionHost<J> {
                     chat: None,
                     turn_id: None,
                     at_once: false,
+                    shell: false,
                 };
                 (rid, entry)
             })
@@ -2917,7 +2933,7 @@ impl<J: Journal> SessionHost<J> {
         });
         for (_, rid) in queued {
             debug_assert!(!on_list.contains(&rid));
-            let (principal, control_gen, trust, host_work, own_message) = {
+            let (principal, control_gen, trust, host_work, own_message, shell) = {
                 let s = &self.receipts[&rid].stored;
                 let host_work = by_host_work(s);
                 (
@@ -2926,6 +2942,8 @@ impl<J: Journal> SessionHost<J> {
                     s.target.host_trust_gen,
                     host_work,
                     s.queue && is_own_device(&s.principal),
+                    s.kind == ReceiptKind::Prompt
+                        && s.payload.as_ref().is_some_and(chat_command::is_one),
                 )
             };
             let detail = if host_work {
@@ -2940,6 +2958,9 @@ impl<J: Journal> SessionHost<J> {
                 Some(DETAIL_TRUST_CHANGED)
             } else if control_gen < self.principal(&principal).control_gen {
                 Some(DETAIL_CONTROL_REVOKED)
+            } else if shell {
+                // It never waits, not for its principal either.
+                Some(DETAIL_COMMAND_NOT_TYPED)
             } else {
                 None
             };
@@ -2993,6 +3014,7 @@ impl<J: Journal> SessionHost<J> {
                 at_once: false,
                 last_run: false,
                 on_its_way: false,
+                shell: false,
             },
         );
         Ok(())
@@ -3209,6 +3231,7 @@ impl<J: Journal> SessionHost<J> {
 
     /// One message from `attachment`, arriving at monotonic `now`, strictly
     /// decoded here.
+    #[cfg(test)]
     pub fn receive(&mut self, attachment: &str, bytes: &[u8], now: u64) -> Vec<Effect> {
         self.receive_decoded(attachment, wire::decode(bytes), now)
     }
@@ -3240,6 +3263,36 @@ impl<J: Journal> SessionHost<J> {
             Ok(Envelope::Family(f)) => self.on_family(attachment, f),
         }
         self.take()
+    }
+
+    /// `receive_decoded` for a submit that is a `!` command
+    /// (`super::chat_command`), with what the runtime says of it. The only way
+    /// one gets in.
+    pub fn receive_command(
+        &mut self,
+        attachment: &str,
+        message: Envelope,
+        door: Door,
+        now: u64,
+    ) -> Vec<Effect> {
+        self.door = Some(door);
+        let effects = self.receive_decoded(attachment, Ok(message), now);
+        self.door = None;
+        effects
+    }
+
+    /// The first refusal of the `!` command `request_id` that comes before the
+    /// lease. One that was accepted and comes again gets its receipt (§6).
+    fn check_command(&mut self, request_id: &str) -> Checked {
+        let no_door = Some((ErrorCode::InvalidRequest, Some(DETAIL_NOT_FROM_THE_CHAT)));
+        let refused = self.door.map_or(no_door, |door| door.refused);
+        match refused.filter(|_| !self.receipts.contains_key(request_id)) {
+            Some((code, detail)) => {
+                self.refused.detail = detail;
+                Err(code)
+            }
+            None => Ok(()),
+        }
     }
 
     /// Delegated host work (session-v1 R9.14 item 2): the `host-work`
@@ -4292,9 +4345,12 @@ impl<J: Journal> SessionHost<J> {
         if is_host_work(&self.attachments[att].principal) != self.admitting.is_some() {
             return Err(ErrorCode::InvalidRequest);
         }
-        // No `!` command runs yet, so none is taken for an ordinary prompt.
-        if payload.get(wire::COMMAND_FIELD).is_some() {
-            return Err(ErrorCode::UnsupportedVersion);
+        // Host work's is refused with its text, below.
+        let shell = kind == ReceiptKind::Prompt
+            && self.admitting.is_none()
+            && chat_command::is_one(&payload);
+        if shell {
+            self.check_command(request_id)?;
         }
         self.check_binding(att, b)?;
         // `deliver` (session-v1 §6): a mode this host takes (`queue`,
@@ -4394,6 +4450,8 @@ impl<J: Journal> SessionHost<J> {
                 _ => self.lease_plan(att, &sid, expected.as_ref())?,
             });
             let clean = match command {
+                // Judged at its door.
+                _ if shell => Ok(text),
                 true => crate::chat::session::clean_command(text),
                 false => crate::chat::session::clean_prompt(text, !files.is_empty()),
             };
@@ -4460,8 +4518,11 @@ impl<J: Journal> SessionHost<J> {
                 // Host work has its own order: a rollback goes first.
                 let prompt = kind == ReceiptKind::Prompt && !host_work;
                 let others = prompt && !s.kept.is_empty();
-                (s.reason.and_then(|r| r.refusal(command)))
-                    .or(others.then_some(DETAIL_MESSAGES_WAIT))
+                let reason = match self.door.filter(|_| shell) {
+                    Some(door) => door.busy,
+                    None => s.reason.and_then(|r| r.refusal(command)),
+                };
+                reason.or(others.then_some(DETAIL_MESSAGES_WAIT))
             }
             _ => None,
         };
@@ -4551,9 +4612,10 @@ impl<J: Journal> SessionHost<J> {
                 observe_deadline: None,
                 chat,
                 turn_id: None,
-                at_once: queue || command,
+                at_once: queue || command || shell,
                 last_run: false,
                 on_its_way: false,
+                shell,
             },
         );
         if !files.is_empty() {
@@ -4661,6 +4723,7 @@ impl<J: Journal> SessionHost<J> {
                     at_once: false,
                     last_run: false,
                     on_its_way: false,
+                    shell: false,
                 });
                 self.out.push(Effect::Chat {
                     attachment: att.to_string(),
@@ -4768,6 +4831,12 @@ impl<J: Journal> SessionHost<J> {
             .filter(|e| e.stored.queue)
             .filter_map(|e| e.stored.payload.as_ref())
             .any(|p| payload_files(p).iter().any(|f| f == file_id))
+    }
+
+    /// The request `rid` is a `!` command that came through its door
+    /// (`receive_command`) in this run.
+    pub fn is_shell(&self, rid: &str) -> bool {
+        self.receipts.get(rid).is_some_and(|e| e.shell)
     }
 
     /// The request `rid` is a chat message (`deliver: "queue"`).
@@ -5862,6 +5931,10 @@ impl<J: Journal> SessionHost<J> {
                         .unwrap_or_default()
                         .to_string(),
                 };
+                if chat_command::is_one(&payload) {
+                    // Its refusals come first, a `deliver`'s among them.
+                    self.check_command(&request_id)?;
+                }
                 // §F: the same admission parameters as the session form.
                 let send = chat_send_params(data)?;
                 self.submit(
@@ -5947,6 +6020,11 @@ fn chat_reply(e: &Entry) -> ChatReply {
     };
     match s.state {
         ReceiptState::Accepted | ReceiptState::Executing => ChatReply::Accepted {
+            request_id: request_id.clone(),
+            lease: None,
+        },
+        // Typed: its `complete` comes when it is over, to every chat.
+        ReceiptState::Completed if e.shell => ChatReply::Accepted {
             request_id: request_id.clone(),
             lease: None,
         },

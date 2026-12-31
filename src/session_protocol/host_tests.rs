@@ -5,12 +5,15 @@
 //! restarts, the registry's per-attachment `seq`, durable-write failures and
 //! the crash rules.
 
+use super::chat_command::{ChatCommand, Door};
 use super::client::{RegistryClient, RegistryOutcome};
 use super::fake_runtime::{AUTHORIZATION_MS, FailFsync, FakeRuntime, connect_welcomed};
 use super::file_journal::FileJournal;
 use super::host::*;
 use super::journal::{Journal, MemJournal, Record};
-use super::wire::{self, Envelope, Op, Permission, ReceiptKind, ReceiptState, Target};
+use super::wire::{self, Envelope, ErrorCode, Op, Permission, ReceiptKind, ReceiptState, Target};
+use crate::session_protocol::membership::r9log::{TestLog, secret};
+use atem_client::principal::Authority;
 use serde_json::{Value, json};
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -2355,8 +2358,9 @@ fn marked(
 /// The shared vectors (`fixtures/session/submit-v1.json`) against this
 /// host: each that decodes gets the verdict the file names, from a fresh
 /// host whose S1 runs with chat and whose lease nobody holds (the case's
-/// binding pointed at S1 and `c1`'s attachment). A `!` command, for which the
-/// file names none, is refused, since this host runs none yet.
+/// binding pointed at S1 and `c1`'s attachment). A `!` command goes through its
+/// door with what the r9 host finds of it, for a service with all five
+/// permissions and for an own device. No statement here fits its signature.
 #[test]
 fn submit_vectors_meet_the_host_as_they_say() {
     let path = concat!(
@@ -2388,9 +2392,11 @@ fn submit_vectors_meet_the_host_as_they_say() {
         }
         seen += 1;
         let Some(verdict) = case["host"].as_str() else {
-            assert_eq!(reply["op"], "error", "{name}: {reply}");
-            assert!(rt.host.receipt(&rid(1)).is_none(), "{name}");
-            assert_eq!(rt.host.lease_holder(S1), None, "{name}");
+            assert_eq!(reply["detail"], "shell commands (!) are not available here");
+            let m = json!({"type": "session", "data": data});
+            for by in ["own_device", "service"] {
+                shell_vector(&mut rt, &m, by, &case["chat_command"][by], name);
+            }
             continue;
         };
         match verdict {
@@ -2408,6 +2414,44 @@ fn submit_vectors_meet_the_host_as_they_say() {
         }
     }
     assert_eq!(seen, 40);
+}
+
+fn shell_vector(rt: &mut FakeRuntime, m: &Value, by: &str, detail: &Value, name: &str) {
+    use atem_client::channel::Principal;
+    use atem_client::principal::Op;
+    let mut authority = scoped(&Op::ALL, false);
+    if by == "own_device" {
+        authority.principal = Principal::Native {
+            device_id: "mgr-1".into(),
+        };
+        authority.scope = None;
+    }
+    let mut log = TestLog::genesis("account-a", &secret("vectors mac"));
+    log.add_native("mgr-1", &["control", "view"]);
+    let command = ChatCommand::of(&wire::decode(m.to_string().as_bytes()).unwrap()).expect(name);
+    let judged = command.judge(&authority, Some(&log.log), "host-a", &"0".repeat(32));
+    assert!(judged.statement.is_none(), "{name}");
+    let door = Door {
+        refused: judged.refused,
+        busy: None,
+    };
+    rt.send_command("c1", m, door);
+    let mut replies = got(rt, "c1").into_iter();
+    let reply = replies.find(|r| r["re"] == m["data"]["id"]).expect(name);
+    let recorded = rt.host.receipt(&rid(1)).is_some();
+    if let Some(detail) = detail.as_str() {
+        assert_error(&reply, "invalid_request");
+        assert_eq!(reply["detail"], detail, "{name} {by}");
+    } else if m["data"]["payload"].get("command").is_some() {
+        assert_error(&reply, "forbidden");
+        assert_eq!(reply["detail"], "the signature doesn't fit", "{name}");
+    } else {
+        assert_eq!(reply["state"], "accepted", "{name}: {reply}");
+        assert!(recorded, "{name}");
+        return;
+    }
+    assert!(!recorded, "{name} {by}");
+    assert_eq!(rt.host.lease_holder(S1), None, "{name} {by}");
 }
 
 /// A chat message starts at once beside the executing prompt (never queued
@@ -2671,15 +2715,11 @@ fn a_question_refuses_a_plain_prompt_only_while_the_agent_is_ready() {
     }
 }
 
-/// Agreed point 6: by rights, not by name. A service or a browser grant needs
-/// all of `prompt`, `interrupt`, `stop`, `launch` and `approval`; with any of
-/// them missing it is `forbidden`, nothing recorded and no lease moved. A
-/// native device with `control` always may.
-#[test]
-fn only_who_runs_the_session_sends_a_command() {
+/// What an integration or a browser grant with `ops` may.
+fn scoped(ops: &[atem_client::principal::Op], browser: bool) -> Authority {
     use atem_client::keys::{Alg, PublicKey};
-    use atem_client::principal::{self, Authority, ClientKind, Op, ScopeView};
-    let scoped = |ops: &[Op], browser: bool| Authority {
+    use atem_client::principal::{self, ClientKind, ScopeView};
+    Authority {
         principal: match browser {
             true => atem_client::channel::Principal::Browser {
                 grant_id: "aaaaaaaa-2222-4222-8222-000000000001".into(),
@@ -2703,7 +2743,16 @@ fn only_who_runs_the_session_sends_a_command() {
         }),
         expires_at: None,
         issuer: None,
-    };
+    }
+}
+
+/// Agreed point 6: by rights, not by name. A service or a browser grant needs
+/// all of `prompt`, `interrupt`, `stop`, `launch` and `approval`; with any of
+/// them missing it is `forbidden`, nothing recorded and no lease moved. A
+/// native device with `control` always may.
+#[test]
+fn only_who_runs_the_session_sends_a_command() {
+    use atem_client::principal::Op;
     let five = [
         Op::Prompt,
         Op::Interrupt,
@@ -2742,39 +2791,207 @@ fn only_who_runs_the_session_sends_a_command() {
     assert_error(&only(&mut rt, "v"), "forbidden");
 }
 
-/// A `!` command's signed prompt isn't served yet: refused as any message of
-/// another version, nothing recorded and no lease moved.
+// ── `!` commands (session-v1 R9.19), which have one door ──
+
+/// A `!` command that came another way than through `receive_command` is
+/// refused in both its forms, signed or not, nothing recorded and no lease
+/// moved.
 #[test]
-fn a_signed_prompt_is_not_taken() {
+fn a_shell_command_has_one_door() {
     let mut rt = setup();
+    let signed = json!({"statement": "AA==", "signature": "AA=="});
+    let mut sends = Vec::new();
+    for text in ["!ls", " \u{feff}!ls"] {
+        sends.push(text_submit(&rt, None, 1, text));
+        sends.push(chat_text(&rt, None, 1, text));
+    }
     for text in ["!ls", "run the tests"] {
         let mut m = text_submit(&rt, None, 1, text);
-        m["data"]["payload"]["command"] = json!({"statement": "AA==", "signature": "AA=="});
+        m["data"]["payload"]["command"] = signed.clone();
+        sends.push(m);
+    }
+    for m in sends {
         rt.send("c1", &m);
-        assert_error(&only(&mut rt, "c1"), "unsupported_version");
+        let reply = only(&mut rt, "c1");
+        assert_error(&reply, "invalid_request");
+        let detail = [&reply["detail"], &reply["text"]];
+        assert!(detail.contains(&&json!("shell commands (!) are not available here")));
     }
     assert!(rt.host.receipt(&rid(1)).is_none());
     assert_eq!(rt.host.lease_holder(S1), None);
 }
 
-/// A command takes no files and is one line, and shell mode stays refused.
+/// A chat-v1 submit of `text` on S1, acquiring without an `epoch`.
+fn chat_text(rt: &FakeRuntime, epoch: Option<u64>, n: u64, text: &str) -> Value {
+    let mut m = json!({"type": "agentChat", "data": {"v": 1, "op": "submit",
+        "conversationId": "conv-1", "agentId": S1, "generation": P1,
+        "requestId": rid(n), "text": text, "binding": binding(rt, "c1", S1, epoch)}});
+    if epoch.is_none() {
+        m["data"]["acquire"] = json!(true);
+    }
+    m
+}
+
+/// Through its door it goes in as any prompt, with the lease it acquires,
+/// starts at once and is typed as it is: its receipt has a detail and no
+/// `result`, and comes again when it is sent again. chat-v1 says `accepted`:
+/// its `complete` comes when the command is over.
 #[test]
-fn a_command_with_files_and_shell_mode_are_refused() {
+fn a_shell_command_goes_in_through_its_door() {
+    for chat in [false, true] {
+        let mut rt = setup();
+        let text = "!echo  \"a\"";
+        let m = match chat {
+            true => chat_text(&rt, None, 1, text),
+            false => text_submit(&rt, None, 1, text),
+        };
+        rt.send_command("c1", &m, Door::default());
+        assert!(rt.host.is_shell(&rid(1)));
+        assert!(rt.host.lease_holder(S1).is_some());
+        let typed = rt.effects.iter().find_map(|e| match e {
+            Effect::Dispatch {
+                request_id,
+                payload,
+                ..
+            } if *request_id == rid(1) => Some(payload["text"].clone()),
+            _ => None,
+        });
+        assert_eq!(typed, Some(json!(text)));
+        got(&mut rt, "c1");
+        rt.dispatch_report(&rid(1), sent_as_a_command());
+        let r = rt.host.receipt(&rid(1)).unwrap();
+        assert_eq!(
+            (r.state, r.detail.as_deref(), r.result.is_none()),
+            (ReceiptState::Completed, Some("sent as a command"), true)
+        );
+        let msgs = got(&mut rt, "c1");
+        if chat {
+            assert!(msgs.iter().all(|m| m["op"] != "complete"), "{msgs:#?}");
+        }
+        rt.effects.clear();
+        // Sent again, whatever its door says then.
+        let refused = Some((ErrorCode::RequestIdReused, None));
+        let door = Door {
+            refused,
+            ..Door::default()
+        };
+        rt.send_command("c1", &m, door);
+        let msgs = got(&mut rt, "c1");
+        let again = if chat { "accepted" } else { "receipt" };
+        assert!(msgs.iter().any(|m| m["op"] == again), "{msgs:#?}");
+        let typed = |e: &Effect| matches!(e, Effect::Dispatch { .. });
+        assert!(!rt.effects.iter().any(typed), "{:?}", rt.effects);
+    }
+}
+
+/// What its door refuses comes before the lease, the lease before what the
+/// agent does; none records anything or moves a lease. With a `takeover` it
+/// goes in, as any prompt.
+#[test]
+fn a_shell_commands_refusals_come_in_their_order() {
+    let mut rt = setup();
+    hold(&mut rt, "c2", S1);
+    let controller = only(&mut rt, "c1")["controller"].clone();
+    let holder = rt.host.lease_holder(S1).map(str::to_owned);
+    let off = Some((ErrorCode::Forbidden, Some("commands are off on this host")));
+    let busy = Some(DETAIL_AGENT_BUSY);
+    let m = text_submit(&rt, None, 1, "!ls");
+    let cases = [
+        (
+            off,
+            busy,
+            "forbidden",
+            json!("commands are off on this host"),
+        ),
+        (None, busy, "lease_held", Value::Null),
+    ];
+    for (refused, busy, code, detail) in cases {
+        rt.send_command("c1", &m, Door { refused, busy });
+        let reply = only(&mut rt, "c1");
+        assert_error(&reply, code);
+        assert_eq!(reply["detail"], detail);
+        assert_eq!(rt.host.lease_holder(S1).map(str::to_owned), holder);
+    }
+    let mut over = m.clone();
+    over["data"]["takeover"] = json!(true);
+    over["data"]["expected_controller"] = controller;
+    let door = Door {
+        refused: None,
+        busy,
+    };
+    rt.send_command("c1", &over, door);
+    let reply = only(&mut rt, "c1");
+    assert_error(&reply, "busy");
+    assert_eq!(reply["detail"], DETAIL_AGENT_BUSY);
+    assert_eq!(rt.host.lease_holder(S1).map(str::to_owned), holder);
+    assert!(rt.host.receipt(&rid(1)).is_none());
+    rt.send_command("c1", &over, Door::default());
+    assert!(rt.host.receipt(&rid(1)).is_some());
+    let c1 = rt.attachment("c1");
+    assert_eq!(rt.host.lease_holder(S1), Some(c1.as_str()));
+}
+
+/// One that was accepted and not typed when Atem stopped is `rejected` after
+/// the restart, though the stop was a clean one, and a new one goes in.
+#[test]
+fn a_restart_types_no_shell_command() {
+    let mut j = MemJournal::default();
+    j.append_ok(control_record());
+    let mut record = accepted_record(1, 1);
+    if let Record::Accepted { payload, .. } = &mut record {
+        *payload = json!({"text": "!ls"});
+    }
+    j.append_ok(record);
+    let mut host = start_host(j, 1, true);
+    host.restore_session(spec(S1, P1)).unwrap();
+    let mut fx = host.recover();
+    fx.extend(welcome_principal(&mut host, "c1", C1));
+    assert!(!fx.iter().any(|e| matches!(e, Effect::Dispatch { .. })));
+    let r = host.receipt(&rid(1)).unwrap();
+    assert_eq!(
+        (r.state, r.detail.as_deref()),
+        (ReceiptState::Rejected, Some(DETAIL_COMMAND_NOT_TYPED))
+    );
+}
+
+/// Messages that wait go first: the last of its refusals.
+#[test]
+fn a_shell_command_passes_no_message_that_waits() {
+    let mut rt = setup();
+    rt.host.set_wait_reason(S1, Some(WaitReason::Task));
+    let m = marked(&rt, None, 1, Some("queue"));
+    rt.send("c1", &m);
+    got(&mut rt, "c1");
+    let epoch = rt.host.lease_epoch(S1);
+    let m = text_submit(&rt, epoch, 2, "!ls");
+    for (busy, detail) in [
+        (Some(DETAIL_TASK_RUNNING), DETAIL_TASK_RUNNING),
+        (None, "other messages wait"),
+    ] {
+        let door = Door {
+            refused: None,
+            busy,
+        };
+        rt.send_command("c1", &m, door);
+        let reply = only(&mut rt, "c1");
+        assert_error(&reply, "busy");
+        assert_eq!(reply["detail"], detail);
+    }
+}
+
+/// A command takes no files and is one line.
+#[test]
+fn a_command_with_files_or_two_lines_is_refused() {
     let mut rt = setup();
     let mut m = text_submit(&rt, None, 1, "/context");
     m["data"]["payload"]["files"] = json!([fid(1)]);
     rt.send("c1", &m);
     assert_error(&only(&mut rt, "c1"), "invalid_request");
-    for (text, why) in [
-        ("!ls", "shell commands (!) are not available from the chat"),
-        ("/context\ngo", "a command is one line"),
-    ] {
-        let m = text_submit(&rt, None, 1, text);
-        rt.send("c1", &m);
-        let reply = only(&mut rt, "c1");
-        assert_error(&reply, "invalid_request");
-        assert_eq!(reply["detail"], why);
-    }
+    let m = text_submit(&rt, None, 1, "/context\ngo");
+    rt.send("c1", &m);
+    let reply = only(&mut rt, "c1");
+    assert_error(&reply, "invalid_request");
+    assert_eq!(reply["detail"], "a command is one line");
     assert!(rt.host.receipt(&rid(1)).is_none());
     assert_eq!(rt.host.lease_holder(S1), None);
 }
