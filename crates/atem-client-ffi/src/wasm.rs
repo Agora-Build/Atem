@@ -187,6 +187,7 @@ fn label(name: &str) -> JsResult<SignLabelKind> {
         "unlock_grant_v2" => SignLabelKind::UnlockGrantV2,
         "account_state_v2" => SignLabelKind::AccountStateV2,
         "grant_v2" => SignLabelKind::GrantV2,
+        "command" => SignLabelKind::Command,
         _ => return Err(bad("unknown label")),
     })
 }

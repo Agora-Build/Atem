@@ -11,7 +11,8 @@
 //! Attached: list / acquire / submit / receipt_query / approval_seen /
 //!           revoke_grant / membership / host_enc_key_get /
 //!           unlock_get / unlock_answer / cred_requests / cred_answer /
-//!           host_lock / unlock_begin, and on_frame → events
+//!           host_lock / unlock_begin / commands_set / command_open /
+//!           command_run / command_stop / command_read, and on_frame → events
 //! ```
 //!
 //! Sans-I/O like the channel: the caller moves frames, passes the monotonic
@@ -29,11 +30,13 @@ use base64::{Engine, engine::general_purpose::STANDARD};
 use serde_json::{Value, json};
 
 use crate::SignedObject;
+use crate::account_key::SignedStatement;
 use crate::channel::carriage::{Carriage, CarryError, HeadRelation};
 use crate::channel::{
     Accepted, AwaitAccept, Channel, ChannelError, HostHead, Initiator, NATIVE_LIFETIME_MS,
     Principal, Signed,
 };
+use crate::commands::{Command, CommandKind, CommandRequest, CommandRun, command_request};
 use crate::custody::unlock::UnlockRequest;
 use crate::domain::SigningInput;
 use crate::error::Error;
@@ -45,6 +48,7 @@ use crate::session::client::{
     ChatClient, LeaseClient, LeaseRequest, RegistryClient, RegistryOutcome, ReplyOutcome,
     RequestRefused,
 };
+use crate::session::commands::{CommandsRequest, commands_allowed};
 use crate::session::creds::{CredAnswer, CredsRequest};
 use crate::session::files::{ChatFile, PIECE_BYTES, check_file_ids};
 use crate::session::new_id;
@@ -468,6 +472,7 @@ impl AwaitWelcome {
             host_enc_key_new: HashMap::new(),
             unlock: HashMap::new(),
             creds: HashMap::new(),
+            commands: HashMap::new(),
             keys: HashMap::new(),
             items: HashMap::new(),
             activity: false,
@@ -615,6 +620,8 @@ pub struct Attached {
     keys: HashMap<String, KeysAsked>,
     /// The `host.creds` requests awaiting their answers, by `id`.
     creds: HashMap<String, CredsRequest>,
+    /// The `host.commands` requests awaiting their answers, by `id`.
+    commands: HashMap<String, CommandsRequest>,
     /// The requests of [`crate::session::items::Request`] awaiting their
     /// answers, by `id` (designs/messages-and-tasks.md §4.2, §9, §12).
     items: HashMap<String, crate::session::items::Request>,
@@ -770,7 +777,7 @@ impl Attached {
     /// Any session-family message the app built (terminal-v1, chat-v1). Host
     /// work ops, `host_enc_key_get`, `host_enc_key_new`,
     /// `unlock_get` and `unlock_answer`, `key_get` and `key_put`, the
-    /// `host.creds` requests, and the requests of
+    /// `host.creds` and `host.commands` requests, and the requests of
     /// [`crate::session::items::Request`] (`message_publish` among them,
     /// which has no method of its own), are checked first, as their own
     /// methods check them: against the features the host advertised, with
@@ -799,6 +806,9 @@ impl Attached {
             )
         {
             return self.send_creds_message(message, now_ms);
+        }
+        if message["type"] == "session" && data["op"].as_str().is_some_and(CommandsRequest::is_op) {
+            return self.send_commands_message(message, now_ms);
         }
         if message["type"] == "session" && data["op"] == "host_enc_key_get" {
             return self.send_host_enc_key_get_message(message, now_ms);
@@ -890,8 +900,8 @@ impl Attached {
 
     /// Whether `id` names a request still waiting for its answer, in any of
     /// the request maps (host work, `host_enc_key_get`,
-    /// `host_enc_key_new`, the unlock, key and `host.creds` ops): one id is
-    /// one pending request, so an `error{re}` can only ever name one.
+    /// `host_enc_key_new`, the unlock, key, `host.creds` and `host.commands`
+    /// ops): one id is one pending request, so an `error{re}` can only ever name one.
     fn id_pending(&self, id: &str) -> bool {
         self.host_work.contains_key(id)
             || self.host_enc_key.contains(id)
@@ -899,6 +909,7 @@ impl Attached {
             || self.unlock.contains_key(id)
             || self.keys.contains_key(id)
             || self.creds.contains_key(id)
+            || self.commands.contains_key(id)
             || self.items.contains_key(id)
     }
 
@@ -1575,6 +1586,184 @@ impl Attached {
         Ok(frame)
     }
 
+    /// The statement that turns commands on at this host, to be signed with a
+    /// fresh confirmation ([`crate::commands`]; session-v1 R9.19): for this
+    /// connection only. `list` is the app's, at its head. Refused, before the
+    /// person is asked, as the host would refuse it: without `host.commands`
+    /// in the welcome, on another account's list, or for a device without
+    /// `control` or `manage`.
+    pub fn commands_on_request(&self, list: &Membership) -> Result<CommandRequest, ConnectError> {
+        self.command_request(list, CommandKind::On)
+    }
+
+    /// The statement that runs `text` in the folder of the session
+    /// `session_id`, as the registry holds it, under a new `run_id`. Show the
+    /// person the text of [`CommandRequest::statement`], which is what is
+    /// signed. Refused as [`Attached::commands_on_request`], and for a text
+    /// outside the rule ([`crate::commands::check_text`]).
+    pub fn command_run_request(
+        &self,
+        list: &Membership,
+        session_id: &str,
+        text: &str,
+    ) -> Result<CommandRequest, ConnectError> {
+        let target = self
+            .target(session_id)
+            .ok_or(ConnectError::Request("unknown session"))?;
+        let run = CommandRun {
+            session_id: target.session_id,
+            process_gen: target.process_gen,
+            run_id: new_id(),
+            text: text.to_owned(),
+        };
+        self.command_request(list, CommandKind::Run(run))
+    }
+
+    fn command_request(
+        &self,
+        list: &Membership,
+        kind: CommandKind,
+    ) -> Result<CommandRequest, ConnectError> {
+        if !commands_allowed(&self.welcome.features) {
+            return Err(ConnectError::Request("host feature not available"));
+        }
+        // A native's principal is `member:<device_id>`.
+        let signer = self
+            .welcome
+            .principal
+            .strip_prefix("member:")
+            .ok_or(ConnectError::Request("only the owner's devices"))?;
+        let command = Command {
+            account: self.welcome.account_id.clone(),
+            signer: signer.to_owned(),
+            host_id: self.welcome.atem_device_id.clone(),
+            channel_id: self.channel_id().to_owned(),
+            kind,
+        };
+        command_request(list, command).map_err(|refusal| ConnectError::Request(refusal.detail()))
+    }
+
+    /// `commands_set`: turns commands on at this host with the signed
+    /// statement of [`Attached::commands_on_request`], or off (`None`). Only
+    /// to a host that advertised `host.commands` ("host feature not
+    /// available" otherwise: nothing is sealed). The answer, a `commands`
+    /// echoing this request's `id`, arrives as a `session` [`Event::Family`]
+    /// message (read it with
+    /// [`crate::session::commands::Commands::from_data`]), as the host's own
+    /// `commands` and `command` events do.
+    pub fn send_commands_set(
+        &mut self,
+        on: Option<&SignedStatement>,
+        now_ms: u64,
+    ) -> Result<(String, Vec<u8>), ConnectError> {
+        let on = on.cloned();
+        self.send_commands(|id| CommandsRequest::Set { id, on }, now_ms)
+    }
+
+    /// `command_open`: the runs of a session, whose `command` events this
+    /// connection gets from then on, in place of the session before; `None`
+    /// ends them. The answer is a `command_runs`
+    /// ([`crate::session::commands::CommandRuns`]). As
+    /// [`Attached::send_commands_set`].
+    pub fn send_command_open(
+        &mut self,
+        session_id: Option<&str>,
+        now_ms: u64,
+    ) -> Result<(String, Vec<u8>), ConnectError> {
+        let session_id = session_id.map(str::to_owned);
+        self.send_commands(|id| CommandsRequest::Open { id, session_id }, now_ms)
+    }
+
+    /// `command_run`: runs the signed statement of
+    /// [`Attached::command_run_request`]. The answer is a `command`
+    /// ([`crate::session::commands::CommandChanged`]) with the run. The same
+    /// statement again on this connection answers with the run and starts
+    /// nothing. As [`Attached::send_commands_set`].
+    pub fn send_command_run(
+        &mut self,
+        signed: &SignedStatement,
+        now_ms: u64,
+    ) -> Result<(String, Vec<u8>), ConnectError> {
+        let signed = signed.clone();
+        self.send_commands(|id| CommandsRequest::Run { id, signed }, now_ms)
+    }
+
+    /// `command_stop`: stops a run. The answer is a `command` with it. As
+    /// [`Attached::send_commands_set`].
+    pub fn send_command_stop(
+        &mut self,
+        session_id: &str,
+        run_id: &str,
+        now_ms: u64,
+    ) -> Result<(String, Vec<u8>), ConnectError> {
+        let (session_id, run_id) = (session_id.to_owned(), run_id.to_owned());
+        self.send_commands(
+            |id| CommandsRequest::Stop {
+                id,
+                session_id,
+                run_id,
+            },
+            now_ms,
+        )
+    }
+
+    /// `command_read`: a run's output from the byte `from` on, 0 or the
+    /// `next` of the answer before. The answer is a `command_text`
+    /// ([`crate::session::commands::CommandText`]). As
+    /// [`Attached::send_commands_set`].
+    pub fn send_command_read(
+        &mut self,
+        session_id: &str,
+        run_id: &str,
+        from: u64,
+        now_ms: u64,
+    ) -> Result<(String, Vec<u8>), ConnectError> {
+        let (session_id, run_id) = (session_id.to_owned(), run_id.to_owned());
+        self.send_commands(
+            |id| CommandsRequest::Read {
+                id,
+                session_id,
+                run_id,
+                from,
+            },
+            now_ms,
+        )
+    }
+
+    fn send_commands(
+        &mut self,
+        request: impl FnOnce(String) -> CommandsRequest,
+        now_ms: u64,
+    ) -> Result<(String, Vec<u8>), ConnectError> {
+        let request = request(new_id());
+        let frame = self.send_commands_message(&request.to_json(), now_ms)?;
+        Ok((request.id().to_owned(), frame))
+    }
+
+    /// A `host.commands` request, however it was built: read as the host
+    /// reads it, sent only to a host that advertised `host.commands` and
+    /// tracked until its answer comes. At most 64 wait at once.
+    fn send_commands_message(
+        &mut self,
+        message: &Value,
+        now_ms: u64,
+    ) -> Result<Vec<u8>, ConnectError> {
+        if !commands_allowed(&self.welcome.features) {
+            return Err(ConnectError::Request("host feature not available"));
+        }
+        let request = CommandsRequest::decode(message.to_string().as_bytes())
+            .map_err(ConnectError::Request)?;
+        if self.id_pending(request.id()) {
+            return Err(ConnectError::Request("duplicate host.commands request id"));
+        }
+        if self.commands.len() >= 64 {
+            return Err(ConnectError::Request("too many host.commands requests"));
+        }
+        let frame = self.seal(message, now_ms)?;
+        self.commands.insert(request.id().to_owned(), request);
+        Ok(frame)
+    }
+
     /// `work_resume`: the decision to resume a task Paused with its turn
     /// over ([`crate::session::items::Request::WorkResume`];
     /// designs/messages-and-tasks.md §9). `request_id` is the decision's
@@ -2000,6 +2189,24 @@ impl Attached {
                     request: None,
                 })]);
             }
+            Incoming::Commands(commands) => {
+                let data = commands.to_json()["data"].clone();
+                let re = commands.re.as_deref();
+                return self.commands_message(re, |asked| commands.answers(asked), data);
+            }
+            Incoming::Command(command) => {
+                let data = command.to_json()["data"].clone();
+                let re = command.re.as_deref();
+                return self.commands_message(re, |asked| command.answers(asked), data);
+            }
+            Incoming::CommandRuns(runs) => {
+                let data = runs.to_json()["data"].clone();
+                return self.commands_message(Some(&runs.re), |asked| runs.answers(asked), data);
+            }
+            Incoming::CommandText(text) => {
+                let data = text.to_json()["data"].clone();
+                return self.commands_message(Some(&text.re), |asked| text.answers(asked), data);
+            }
             Incoming::Error(error) => {
                 if let Some(re) = &error.re {
                     self.host_work.remove(re);
@@ -2008,6 +2215,7 @@ impl Attached {
                     self.unlock.remove(re);
                     self.keys.remove(re);
                     self.creds.remove(re);
+                    self.commands.remove(re);
                     self.items.remove(re);
                 }
                 // r8's machines see r8's errors (a lease request's refusal).
@@ -2068,6 +2276,29 @@ impl Attached {
             return Err(ConnectError::Malformed("unbound host.creds answer"));
         }
         self.creds.remove(re);
+        Ok(vec![Event::Family(FamilyMessage {
+            family: "session".into(),
+            data: Some(data),
+            binding: None,
+            request: None,
+        })])
+    }
+
+    /// A `host.commands` message: an event (no `re`), or the answer to the
+    /// request `re` that waits for it, and `answers` it. Handed up as a
+    /// `session` message.
+    fn commands_message(
+        &mut self,
+        re: Option<&str>,
+        answers: impl FnOnce(&CommandsRequest) -> bool,
+        data: Value,
+    ) -> Result<Vec<Event>, ConnectError> {
+        if let Some(re) = re {
+            if !self.commands.get(re).is_some_and(answers) {
+                return Err(ConnectError::Malformed("unbound host.commands answer"));
+            }
+            self.commands.remove(re);
+        }
         Ok(vec![Event::Family(FamilyMessage {
             family: "session".into(),
             data: Some(data),

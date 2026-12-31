@@ -5067,3 +5067,348 @@ mod item_ops {
         attached.send(&request.to_json(), now()).unwrap();
     }
 }
+
+/// The owner's commands on the client (session-v1 R9.19): the statement built
+/// for this connection, sent only to a host that lists `host.commands`, each
+/// answer taken only for its own request, and the host's events handed up.
+/// The stand-in's answers are the test's (`HostCore::items`).
+mod commands_ops {
+    use super::*;
+    use atem_client::channel::Principal;
+    use atem_client::commands::{Command, CommandKind, CommandRequest, verify_command};
+    use atem_client::session::commands::{
+        COMMANDS_FEATURE, CommandChanged, CommandRuns, CommandText, Commands, CommandsRequest, Run,
+        RunState,
+    };
+
+    const RUN: &str = "aaaaaaaa-0000-4000-8000-0000000000c1";
+    const OTHER: &str = "aaaaaaaa-0000-4000-8000-0000000000c2";
+
+    type Answers = fn(&Value, &str, &str) -> Vec<Value>;
+
+    /// The host lists `host.commands` and answers with `answers`.
+    fn serve(world: &World, answers: Answers) {
+        let mut core = world.core.lock().unwrap();
+        core.welcome_override = Some(|w| w.features.push(COMMANDS_FEATURE.into()));
+        core.items = Some(answers);
+    }
+
+    fn run(run_id: &str, text: &str, state: RunState) -> Run {
+        Run {
+            run_id: run_id.into(),
+            device_id: "dev-mac".into(),
+            text: text.into(),
+            started_at: WALL,
+            ended_at: (state != RunState::Running).then_some(WALL + 1),
+            elapsed_ms: 1,
+            state,
+            size: 3,
+        }
+    }
+
+    /// What a host says to each request: the switch as asked; a run that
+    /// starts, after an event of another one; the list; a stopped run; and
+    /// three bytes of output.
+    fn honest(data: &Value, _: &str, _: &str) -> Vec<Value> {
+        let message = json!({"type": "session", "data": data});
+        let request = CommandsRequest::decode(message.to_string().as_bytes()).unwrap();
+        let re = Some(request.id());
+        match &request {
+            CommandsRequest::Set { on, .. } => vec![Commands::new(re, on.is_some()).to_json()],
+            CommandsRequest::Open { id, session_id } => {
+                let runs = match session_id {
+                    Some(_) => vec![run(RUN, "ls", RunState::Exited(0))],
+                    None => Vec::new(),
+                };
+                let runs = CommandRuns::new(id, session_id.as_deref(), runs).unwrap();
+                vec![runs.to_json()]
+            }
+            CommandsRequest::Run { signed, .. } => {
+                let CommandKind::Run(asked) = Command::parse(&signed.statement).unwrap().kind
+                else {
+                    panic!("a run");
+                };
+                let other = run(OTHER, "make", RunState::TimedOut);
+                let started = run(&asked.run_id, &asked.text, RunState::Running);
+                vec![
+                    CommandChanged::new(None, &asked.session_id, other)
+                        .unwrap()
+                        .to_json(),
+                    CommandChanged::new(re, &asked.session_id, started)
+                        .unwrap()
+                        .to_json(),
+                ]
+            }
+            CommandsRequest::Stop {
+                session_id, run_id, ..
+            } => {
+                let run = run(run_id, "ls", RunState::Stopped);
+                vec![CommandChanged::new(re, session_id, run).unwrap().to_json()]
+            }
+            CommandsRequest::Read {
+                id, run_id, from, ..
+            } => vec![
+                CommandText::new(id, run_id, *from, "ok\n".into())
+                    .unwrap()
+                    .to_json(),
+            ],
+        }
+    }
+
+    /// The `data` of the host's messages.
+    fn messages(events: &[Event]) -> Vec<&Value> {
+        events
+            .iter()
+            .filter_map(|e| match e {
+                Event::Family(f) if f.family == "session" => f.data.as_ref(),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// Sends a request; the messages up to its answer.
+    fn ask(
+        attached: &mut Attached,
+        wire: &mut Wire,
+        (id, frame): (String, Vec<u8>),
+        now: u64,
+    ) -> Vec<Value> {
+        let events = exchange(attached, wire, &frame, now, |e| {
+            messages(e).iter().any(|data| data["re"] == id)
+        });
+        messages(&events).into_iter().cloned().collect()
+    }
+
+    fn sign(
+        world: &World,
+        device: &str,
+        request: &CommandRequest,
+    ) -> atem_client::account_key::SignedStatement {
+        use atem_client::KeyProvider;
+        let signature = world
+            .book
+            .provider
+            .sign(&world.book.auth(device), request.signing_input())
+            .unwrap();
+        request.finish(&signature).unwrap()
+    }
+
+    /// The text of the refusal of a request that wasn't sent or built.
+    fn refusal<T: std::fmt::Debug>(got: Result<T, ConnectError>) -> &'static str {
+        match got.unwrap_err() {
+            ConnectError::Request(why) => why,
+            other => panic!("{other:?}"),
+        }
+    }
+
+    /// Nothing is built for, or sent to, a host that doesn't list the
+    /// feature.
+    #[test]
+    fn client_refuses_without_feature() {
+        const NONE: &str = "host feature not available";
+        let world = World::new(&L);
+        let now = || world.mono();
+        let log = world.log(&L);
+        let mac = Device::native(&world, "dev-mac", log.clone());
+        let mut wire = world.tcp();
+        let mut attached = mac.connect(&mut wire).unwrap();
+        list(&mut attached, &mut wire, now());
+        assert_eq!(refusal(attached.commands_on_request(&log)), NONE);
+        assert_eq!(
+            refusal(attached.command_run_request(&log, SES_A, "ls")),
+            NONE
+        );
+        assert_eq!(refusal(attached.send_commands_set(None, now())), NONE);
+        assert_eq!(
+            refusal(attached.send_command_open(Some(SES_A), now())),
+            NONE
+        );
+        assert_eq!(refusal(attached.send_command_stop(SES_A, RUN, now())), NONE);
+        assert_eq!(
+            refusal(attached.send_command_read(SES_A, RUN, 0, now())),
+            NONE
+        );
+        let request = CommandsRequest::Open {
+            id: OTHER.into(),
+            session_id: None,
+        };
+        assert_eq!(refusal(attached.send(&request.to_json(), now())), NONE);
+    }
+
+    /// The switch, a run, its output, its stop and its session's list; an
+    /// event between them is handed up as it comes.
+    #[test]
+    fn a_device_turns_commands_on_and_runs_one() {
+        let world = World::new(&L);
+        serve(&world, honest);
+        let now = || world.mono();
+        let log = world.log(&L);
+        let mac = Device::native(&world, "dev-mac", log.clone());
+        let mut wire = world.tcp();
+        let mut attached = mac.connect(&mut wire).unwrap();
+        assert_eq!(
+            refusal(attached.command_run_request(&log, SES_A, "ls")),
+            "unknown session"
+        );
+        list(&mut attached, &mut wire, now());
+
+        // The switch: for this host and this connection.
+        let request = attached.commands_on_request(&log).unwrap();
+        let on = sign(&world, "dev-mac", &request);
+        let principal = Principal::Native {
+            device_id: "dev-mac".into(),
+        };
+        let command =
+            verify_command(&log, &principal, "host-a", attached.channel_id(), &on).unwrap();
+        assert_eq!(command.kind, CommandKind::On);
+        let sent = attached.send_commands_set(Some(&on), now()).unwrap();
+        let got = ask(&mut attached, &mut wire, sent, now());
+        assert!(Commands::from_data(&got[0]).unwrap().on);
+
+        // A run: the statement holds the session's process_gen and a new
+        // run_id, and the text as it was given.
+        let text = "cargo test\n\tnaïve";
+        let request = attached.command_run_request(&log, SES_A, text).unwrap();
+        let CommandKind::Run(asked) = request.statement().kind.clone() else {
+            panic!("a run");
+        };
+        assert_eq!(
+            (
+                asked.session_id.as_str(),
+                asked.process_gen.as_str(),
+                asked.text.as_str()
+            ),
+            (SES_A, "22222222-2222-4222-8222-222222222222", text)
+        );
+        let again = attached.command_run_request(&log, SES_A, text).unwrap();
+        assert_ne!(again.statement(), request.statement(), "a new run_id");
+        let signed = sign(&world, "dev-mac", &request);
+        let sent = attached.send_command_run(&signed, now()).unwrap();
+        let got = ask(&mut attached, &mut wire, sent, now());
+        assert_eq!(got.len(), 2, "the event of another run came first: {got:?}");
+        let event = CommandChanged::from_data(&got[0]).unwrap();
+        assert_eq!((event.re, event.run.run_id.as_str()), (None, OTHER));
+        let started = CommandChanged::from_data(&got[1]).unwrap().run;
+        assert_eq!(
+            (started.run_id, started.text.as_str(), started.state),
+            (asked.run_id.clone(), text, RunState::Running)
+        );
+
+        let sent = attached
+            .send_command_read(SES_A, &asked.run_id, 0, now())
+            .unwrap();
+        let got = ask(&mut attached, &mut wire, sent, now());
+        assert_eq!(CommandText::from_data(&got[0]).unwrap().next, 3);
+        let sent = attached
+            .send_command_stop(SES_A, &asked.run_id, now())
+            .unwrap();
+        let got = ask(&mut attached, &mut wire, sent, now());
+        assert_eq!(
+            CommandChanged::from_data(&got[0]).unwrap().run.state,
+            RunState::Stopped
+        );
+        for session in [Some(SES_A), None] {
+            let sent = attached.send_command_open(session, now()).unwrap();
+            let got = ask(&mut attached, &mut wire, sent, now());
+            let runs = CommandRuns::from_data(&got[0]).unwrap();
+            assert_eq!(runs.session_id.as_deref(), session);
+        }
+        let sent = attached.send_commands_set(None, now()).unwrap();
+        let got = ask(&mut attached, &mut wire, sent, now());
+        assert!(!Commands::from_data(&got[0]).unwrap().on);
+    }
+
+    /// Refused before the person is asked: a text outside the rule, the
+    /// switch without `manage`, and a principal that is none of the owner's
+    /// devices.
+    #[test]
+    fn a_request_the_host_would_refuse_is_not_built() {
+        // The phone holds `control` without `manage`.
+        let entries = ["E1", "E2", "E3", "E4", "E5", "C6_mac"];
+        let world = World::new(&entries);
+        serve(&world, honest);
+        let now = || world.mono();
+        let log = world.log(&entries);
+        let phone = Device::native(&world, "dev-phone", log.clone());
+        let mut wire = world.tcp();
+        let mut attached = phone.connect(&mut wire).unwrap();
+        list(&mut attached, &mut wire, now());
+        assert_eq!(
+            refusal(attached.command_run_request(&log, SES_A, "ls \u{202E}")),
+            "text has a character that changes the reading direction"
+        );
+        assert_eq!(refusal(attached.commands_on_request(&log)), "needs manage");
+        assert!(attached.command_run_request(&log, SES_A, "ls").is_ok());
+
+        let bot = Device::service(&world, "svc-discord", log.clone());
+        let mut wire = world.tcp();
+        let attached = bot.connect(&mut wire).unwrap();
+        assert_eq!(
+            refusal(attached.commands_on_request(&log)),
+            "only the owner's devices"
+        );
+    }
+
+    /// An answer that answers nothing asked closes the channel: another
+    /// request's `re`, or another run than the one asked for.
+    #[test]
+    fn an_answer_that_answers_nothing_asked_is_refused() {
+        let answers: [Answers; 2] = [
+            |_, _, _| vec![Commands::new(Some(OTHER), true).to_json()],
+            |data, _, _| {
+                let run = run(OTHER, "ls", RunState::Stopped);
+                let answer = CommandChanged::new(data["id"].as_str(), SES_A, run);
+                vec![answer.unwrap().to_json()]
+            },
+        ];
+        for answers in answers {
+            let world = World::new(&L);
+            serve(&world, answers);
+            let mac = Device::native(&world, "dev-mac", world.log(&L));
+            let mut wire = world.tcp();
+            let mut attached = mac.connect(&mut wire).unwrap();
+            let (_, frame) = attached
+                .send_command_stop(SES_A, RUN, world.mono())
+                .unwrap();
+            wire.send(&frame);
+            let reply = wire.recv().expect("the answer");
+            assert_eq!(
+                attached.on_frame(&reply, world.mono()).err(),
+                Some(ConnectError::Malformed("unbound host.commands answer"))
+            );
+        }
+    }
+
+    /// The host's error ends the wait: the same id may go again.
+    #[test]
+    fn an_error_ends_the_wait() {
+        let world = World::new(&L);
+        serve(&world, |data, _, _| {
+            let error = atem_client::session::r9::SessionError {
+                re: data["id"].as_str().map(str::to_owned),
+                detail: Some("commands are off on this host".into()),
+                ..atem_client::session::r9::SessionError::new("forbidden")
+            };
+            vec![serde_json::from_slice(&error.to_bytes()).unwrap()]
+        });
+        let now = || world.mono();
+        let mac = Device::native(&world, "dev-mac", world.log(&L));
+        let mut wire = world.tcp();
+        let mut attached = mac.connect(&mut wire).unwrap();
+        let request = CommandsRequest::Open {
+            id: RUN.into(),
+            session_id: Some(SES_A.into()),
+        }
+        .to_json();
+        let frame = attached.send(&request, now()).unwrap();
+        assert_eq!(
+            refusal(attached.send(&request, now())),
+            "duplicate host.commands request id"
+        );
+        let events = exchange(&mut attached, &mut wire, &frame, now(), |e| {
+            error_code(e).is_some()
+        });
+        assert_eq!(error_code(&events).as_deref(), Some("forbidden"));
+        attached.send(&request, now()).unwrap();
+    }
+}
