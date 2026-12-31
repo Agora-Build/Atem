@@ -208,9 +208,12 @@ fn has_empty_glyph(c: char) -> bool {
     ) || c as u32 & 0xfffe == 0xfffe
 }
 
-/// A combining mark at the start of the text or after a blank: the shell
-/// begins a word with it, a person sees a space. A pause mark of the Quran
-/// (U+06D6 to U+06DC) may stand between two spaces, where its text has it.
+/// A combining mark with nothing to stand on: at the start of the text, or on
+/// an ASCII character that is no letter or digit. There it would split what the
+/// shell reads as one (`&&`, a `#` after a space), and a person may not see it.
+/// A pause mark of the Quran (U+06D6 to U+06DC) may stand between two spaces,
+/// where its text has it. The marks that only join two letters (U+1039, U+17D2,
+/// U+2D7F, U+1107F) show as nothing elsewhere: they stand on no ASCII character.
 fn has_stray_mark(chars: &[char]) -> bool {
     let is_mark = |c: char| {
         matches!(
@@ -220,13 +223,23 @@ fn has_stray_mark(chars: &[char]) -> bool {
                 | GeneralCategory::EnclosingMark
         )
     };
-    chars.iter().enumerate().any(|(i, c)| {
-        let before = i.checked_sub(1).map(|i| chars[i]);
+    // The last character that is no mark.
+    let mut base = None;
+    for (i, c) in chars.iter().enumerate() {
+        if !is_mark(*c) {
+            base = Some(*c);
+            continue;
+        }
+        let joins = matches!(c, '\u{1039}' | '\u{17d2}' | '\u{2d7f}' | '\u{1107f}');
         let pause = matches!(c, '\u{6d6}'..='\u{6dc}')
-            && before == Some(' ')
+            && chars[..i].ends_with(&[' '])
             && chars.get(i + 1) == Some(&' ');
-        is_mark(*c) && matches!(before, None | Some(' ' | '\t' | '\n')) && !pause
-    })
+        let stands = base.is_some_and(|b| !b.is_ascii() || b.is_ascii_alphanumeric() && !joins);
+        if !stands && !pause {
+            return true;
+        }
+    }
+    false
 }
 
 /// A line that ends with an odd number of backslashes and then blanks, and has

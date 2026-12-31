@@ -5951,7 +5951,7 @@ first of these that applies is its problem:
 | `empty` | has no byte |
 | `too_long` | is over 16 KiB of UTF-8 |
 | `control_character` | has a control character (general category Cc) but line feed and tab |
-| `hidden_character` | has a character that shows as nothing or changes how the others are read: any format character (Cf, so every direction mark, U+200B, U+FEFF and the tags), U+2028, U+2029, any other default-ignorable character, U+2800, or a variation selector, with the exceptions below. Also one whose glyph is empty (U+1D159, U+13441, U+13442, U+16FE4, U+FFFC and the noncharacters), and a combining mark (M) at the start or after a space, a tab or a line feed, but for a pause mark of the Quran (U+06D6 to U+06DC) between two spaces |
+| `hidden_character` | has a character that shows as nothing or changes how the others are read: any format character (Cf, so every direction mark, U+200B, U+FEFF and the tags), U+2028, U+2029, any other default-ignorable character, U+2800, or a variation selector, with the exceptions below. Also one whose glyph is empty (U+1D159, U+13441, U+13442, U+16FE4, U+FFFC and the noncharacters), and a combining mark (M) with nothing to stand on: at the start or on an ASCII character that is no letter or digit, but for a pause mark of the Quran (U+06D6 to U+06DC) between two spaces; and U+1039, U+17D2, U+2D7F and U+1107F, which only join two letters, on any ASCII character |
 | `other_space` | has a space separator (Zs) other than U+0020. An app can offer to put ordinary ones in their place |
 | `blank_after_backslash` | has spaces or tabs between an odd number of backslashes and a line feed: the owner reads the line as joined to the next, and the shell doesn't join them |
 

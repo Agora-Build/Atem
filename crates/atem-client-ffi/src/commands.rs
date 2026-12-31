@@ -46,8 +46,8 @@ unit_enum! {
         ControlCharacter,
         /// One that a person doesn't see, where no text needs it: a format
         /// character (a direction mark, U+200B, …), a line separator, a stray
-        /// variation selector, a combining mark on a space. The text wouldn't
-        /// read as it runs.
+        /// variation selector, a combining mark on a space or a sign. The text
+        /// wouldn't read as it runs.
         HiddenCharacter,
         /// A space other than the ordinary one (U+00A0, U+3000, …), which the
         /// shell doesn't take for a space. The app can offer to replace them.

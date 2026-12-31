@@ -6028,7 +6028,7 @@ final class ConformanceTests: XCTestCase {
                 try eq(detail, s(c["detail"]), s(c["name"]))
             }
             let texts = a(cmd["texts"]).map(o)
-            try eq(texts.count, 144)
+            try eq(texts.count, 164)
             for c in texts {
                 let problem = commandTextProblem(text: s(c["text"])).map { snake("\($0)") }
                 try eq(problem, c["problem"] as? String, s(c["name"]))
