@@ -131,15 +131,20 @@ fn words(text: &str) -> String {
 
 /// The lines of Claude Code's input box, while it is on the screen: from the
 /// `❯` (a `!` for a shell command) under a rule to the rule under them
-/// (2.1.357). A menu's `❯` stands under no rule.
+/// (2.1.357). These stand at the left edge, the last there: more lines of the
+/// text and what is below the box (hints, a status line) are indented. So is a box
+/// that an answer or a tool's output shows, and in a view of the conversation
+/// other lines stand at the edge too. A menu's `❯` stands under no rule.
 pub fn box_lines(text: &str) -> Option<Range<usize>> {
-    let lines: Vec<&str> = text.lines().map(str::trim).collect();
-    let rule = |line: &str| line.starts_with("────────");
-    let last = lines.iter().rposition(|line| rule(line))?;
-    let first = (1..last)
+    let lines: Vec<&str> = text.lines().collect();
+    let mut rules = (0..lines.len())
         .rev()
-        .find(|&i| rule(lines[i - 1]) && lines[i].starts_with(['❯', '!']))?;
-    Some(first..last)
+        .filter(|&i| lines[i].starts_with("────────"));
+    let (last, above) = (rules.next()?, rules.next()?);
+    let first = above + 1;
+    let mut others = lines[first..last].iter().skip(1).chain(&lines[last + 1..]);
+    let own = others.all(|line| line.trim().is_empty() || line.starts_with(' '));
+    (lines[first].starts_with(['❯', '!']) && own).then_some(first..last)
 }
 
 /// What the box holds: its first line, empty when nothing.
@@ -476,6 +481,48 @@ mod tests {
   ↓ to navigate · ↑ to switch tabs · esc to go back";
         for menu in [model, config, ""] {
             assert_eq!(input_box(menu), None, "{menu}");
+        }
+    }
+
+    /// Whoever works on Atem has captured screens on the screen: a box in one, in
+    /// a tool's output, an answer or a plan, isn't Claude Code's own.
+    #[test]
+    fn a_box_that_is_shown_is_no_input_box() {
+        let rule = "─".repeat(40);
+        let shown = |indent: &str| {
+            let lines = ["● Done.", &rule, "❯", &rule, "  ? for shortcuts"];
+            let lines = lines.map(|line| format!("{indent}{line}\n"));
+            lines.concat()
+        };
+        let output = format!("❯ show it\n● Bash(cat pane.txt)\n  ⎿\n{}", shown("     "));
+        let view = "  Showing detailed transcript · ctrl+o to toggle";
+        for screen in [
+            // The view of the conversation (Ctrl+O), its end and further up.
+            format!("{output}{rule}\n{view}"),
+            format!("{output}● Bash(npm test)\n{rule}\n{view}"),
+            format!("{rule}\n❯ show it\n● Done.\n{rule}\n{view}"),
+            // Dialogs in the box's place: under the output, and with a plan that
+            // quotes it.
+            format!("{output}{rule}\n  Bash command\n  npm test\n  ❯ 1. Yes\n  esc to cancel"),
+            format!(
+                "▔▔▔▔▔▔▔▔\n   Ready to code?\n{}  {rule}\n   ❯ 1. Yes",
+                shown("   ")
+            ),
+            // A box from before the screen was drawn anew.
+            format!("{}▔▔▔▔▔▔▔▔\n   Ready to code?\n   ❯ 1. Yes", shown("")),
+            output.clone(),
+        ] {
+            assert_eq!(input_box(&screen), None, "{screen}");
+        }
+        for (typed, below) in [
+            ("❯", "  ? for shortcuts"),
+            ("❯ one\n\n  ────────────\n  two", ""),
+            ("! ls", "  a status line\n  of two lines\n\n"),
+        ] {
+            let screen = format!("{output}{rule}\n{typed}\n{rule}\n{below}");
+            let first = typed.lines().next().unwrap();
+            let first = first.trim_start_matches(['❯', '!']).trim();
+            assert_eq!(input_box(&screen), Some(first), "{screen}");
         }
     }
 

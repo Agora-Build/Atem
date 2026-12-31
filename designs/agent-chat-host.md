@@ -764,7 +764,9 @@ the worker, in their order.
 command from the chat, and no approval or question holds prompts. No list of
 menus' words: only the box is recognized (`input_box` in `src/chat/claude` and
 `src/chat/codex`; captured 2026-12-30 with Claude Code 2.1.357 and codex-cli
-0.180.0). Codex marks a menu's choice as it marks its box: there a menu's footer
+0.180.0). Claude's stands at the left edge, with only indented lines below it: a
+box that a tool's output or the view of the conversation shows is none. Codex
+marks a menu's choice as it marks its box: there a menu's footer
 below it tells the two apart, and an unknown footer is taken for the box's. The
 worker then holds every prompt and `model` switch at the terminal
 (`PtyInput::hold_prompts`) and says so with `prompts_held`'s `menu` flag, which
