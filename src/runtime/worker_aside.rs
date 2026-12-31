@@ -40,7 +40,9 @@ const STAYS: Duration = Duration::from_millis(500);
 const DRAWN: Duration = Duration::from_millis(100);
 /// How long a key may take to change the box.
 const KEY: Duration = Duration::from_secs(1);
-/// An agent that drew nothing for this long after a key has nothing to draw.
+/// An agent that drew nothing for this long after a key, such as a Backspace in
+/// an empty box, has nothing to draw. One that hangs draws nothing either: after
+/// text the worker waits until it draws.
 const SILENT: Duration = Duration::from_secs(5);
 /// How long bringing the draft back may take.
 const BACK: Duration = Duration::from_secs(4);

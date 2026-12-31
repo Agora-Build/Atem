@@ -711,6 +711,9 @@ struct Worker {
     typed_at: Option<Instant>,
     /// When the agent drew last.
     drawn_at: Option<Instant>,
+    /// The last write with text for the agent's input, while the agent drew
+    /// nothing since: its box shows what was there before.
+    undrawn: Option<u64>,
     /// Mid-turn messages written to the agent (`paste` with `mid_turn`): seq →
     /// (text, when), until their write's outcome.
     mid_turn_pastes: std::collections::HashMap<u64, (String, i64)>,
@@ -1026,6 +1029,7 @@ pub async fn serve(spec: WorkerSpec, listener: UnixListener, options: WorkerOpti
         kept_text: Vec::new(),
         typed_at: None,
         drawn_at: None,
+        undrawn: None,
         mid_turn_pastes: Default::default(),
         offset: 0,
         dropped: 0,
@@ -1187,6 +1191,9 @@ impl Worker {
         {
             self.entered = None;
             self.typed_at = Some(Instant::now());
+        }
+        if let WorkerMsg::WriteResult { seq, ok: false, .. } = message {
+            self.not_typed(*seq);
         }
         if let Some(conn) = &self.conn {
             conn.send(message);
@@ -1405,6 +1412,7 @@ impl Worker {
                 let start = self.offset;
                 let text = self.share.process(&mut self.parser, &self.input, &bytes);
                 self.drawn_at = Some(Instant::now());
+                self.undrawn = None;
                 self.entered.take_if(|entered| *entered == Entered::Written);
                 self.log.append(&text);
                 type Check = fn(&str) -> bool;
@@ -1461,8 +1469,13 @@ impl Worker {
             }
             // The worker's own keys: nobody waits for their outcome.
             Some(PtyEvent::Fenced {
-                sequence: OWN_KEYS, ..
-            }) => {}
+                sequence: OWN_KEYS,
+                outcome,
+            }) => {
+                if !matches!(outcome, FencedOutcome::Written(_)) {
+                    self.not_typed(OWN_KEYS);
+                }
+            }
             Some(PtyEvent::Fenced { sequence, outcome }) => {
                 if self.entered == Some(Entered::Writes(sequence))
                     && matches!(outcome, FencedOutcome::Written(_))
@@ -1502,6 +1515,7 @@ impl Worker {
                             let count = self.input.count_input();
                             let keys = format!("/model {model}");
                             self.typed.on_input(keys.as_bytes(), count, false);
+                            self.types(OWN_KEYS, keys.as_bytes());
                         }
                         _ => {}
                     }
@@ -1719,7 +1733,7 @@ impl Worker {
                     .and_then(|bytes| self.admit(input_epoch).map(|_| bytes));
                 match result {
                     Ok(bytes) => {
-                        self.typed_at_the_terminal(&bytes);
+                        self.typed_at_the_terminal(seq, &bytes);
                         match self.input.write_fenced(bytes, input_epoch, seq, not_after) {
                             Ok(()) => self.input_sent(),
                             Err(error) => self.send(&failed(seq, error.to_string())),
@@ -1939,11 +1953,24 @@ impl Worker {
         }
     }
 
+    /// `keys` go to the agent's input, as the write `seq`.
+    fn types(&mut self, seq: u64, keys: &[u8]) {
+        self.typed_at = Some(Instant::now());
+        if !crate::pty_session::typed_text(keys).is_empty() {
+            self.undrawn = Some(seq);
+        }
+    }
+
+    /// The write `seq` didn't reach the agent.
+    fn not_typed(&mut self, seq: u64) {
+        self.undrawn.take_if(|write| *write == seq);
+    }
+
     /// Terminal input on its way to the agent, counted already: whether it
     /// leaves a draft. Before the session starts `ChatSession::on_input` tells
     /// too, and a dialog or a question on the screen takes its answer.
-    fn typed_at_the_terminal(&mut self, bytes: &[u8]) {
-        self.typed_at = Some(Instant::now());
+    fn typed_at_the_terminal(&mut self, seq: u64, bytes: &[u8]) {
+        self.types(seq, bytes);
         let state = self.chat.status().state;
         let input_count = self.input.input_count();
         let counts = crate::pty_session::may_leave_a_draft(bytes);
@@ -2106,7 +2133,7 @@ impl Worker {
             return;
         };
         let rests = worker_aside::rests(*since, self.typed_at, self.drawn_at, now);
-        if self.entered.is_some() || !rests {
+        if self.entered.is_some() || self.undrawn.is_some() || !rests {
             return;
         }
         if !self.kept_text.is_empty() {
@@ -2388,10 +2415,11 @@ impl Worker {
 
     /// `press`, for a controller with its input epoch and its lease's deadline.
     fn press_until(&mut self, keys: &[u8], fence: Option<(u64, u64)>) {
-        self.typed_at = Some(Instant::now());
+        self.types(OWN_KEYS, keys);
         let keys = keys.to_vec();
         let (epoch, not_after) = fence.map_or((OWN_EPOCH, None), |(e, at)| (e, Some(at)));
         if let Err(error) = self.input.write_fenced(keys, epoch, OWN_KEYS, not_after) {
+            self.not_typed(OWN_KEYS);
             eprintln!("atem worker: could not press a key: {error}");
         }
     }

@@ -1091,7 +1091,7 @@ fn a_box_seen_empty_holds_nothing() {
     );
     agent_signal(&t, libc::SIGSTOP);
     t.types(6, b"and then");
-    std::thread::sleep(Duration::from_millis(1500));
+    std::thread::sleep(Duration::from_millis(5500));
     assert!(!told_empty(&mut t));
     agent_signal(&t, libc::SIGCONT);
     t.screen_shows("❯ and then");

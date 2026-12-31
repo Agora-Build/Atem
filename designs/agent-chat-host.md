@@ -473,8 +473,9 @@ all hold; a chat message waits for 4 and 5 ("Messages that wait"):
    or Ctrl+U surely deleted whole is no draft any more, and a Ctrl+C right after
    typing, between turns, ends any. And whatever the keys say, an input box that
    is seen empty holds none: unchanged for 0.1 s, and drawn at least once since the
-   last key, which is 1 s ago or more (5 s when the agent drew nothing since: it may
-   hang). Esc, the keys that scroll or only change what is shown, and
+   last key, which is 1 s ago or more. A key that types no text may draw nothing,
+   and counts for 5 s then; after text it has to be drawn, since an agent that hangs
+   still shows the box from before. Esc, the keys that scroll or only change what is shown, and
    the mouse never count. But at an Esc or a Ctrl+C before the answer's first
    word Claude puts the prompt back into its input and records nothing: that is
    a draft, until it is sent or a Ctrl+C clears it. The app's own
