@@ -5750,6 +5750,80 @@ fn a_draft_that_comes_back_by_itself_makes_messages_wait() {
     user_message(&mut mac, &mut r, "The next");
 }
 
+/// A draft that somebody set aside in Claude Code and left holds nothing up while
+/// the box is empty. One that comes back after the first message makes the next
+/// one wait, and offers Send Anyway; one that stays aside lets all go.
+#[test]
+fn a_draft_set_aside_holds_no_message() {
+    let rig = message_rig(Some("tool"));
+    private(&rig.fake.join("box"), "");
+    private(&rig.fake.join("stash"), "");
+    let complete = || std::fs::write(rig.fake.join("complete"), "").unwrap();
+    let mut r = Router::new(&rig.astation);
+    let (mut mac, sid) = ready_session(&rig, &mut r);
+    let chat = mac.open_chat(&mut r, &sid, false);
+    let attached = watch_terminal(&mut mac, &mut r, &sid);
+    let sends = |mac: &mut Dev, r: &mut Router, texts: [&str; 2]| {
+        texts.map(|text| {
+            let rid = uuid();
+            send_prompt(mac, r, &sid, &rid, text, Some("queue"));
+            rid
+        })
+    };
+    type_keys(&mut mac, &mut r, &sid, &attached, 0, b"half a thought");
+    type_keys(&mut mac, &mut r, &sid, &attached, 1, b"\x13");
+    let [_, second] = sends(&mut mac, &mut r, ["First", "Second"]);
+    user_message(&mut mac, &mut r, "First");
+    offered(&mut mac, &mut r, 1);
+    assert!(!input(&rig).contains("Second"));
+    send_anyway(&mut mac, &mut r, &sid, &chat);
+    let done = anyway_answer(&mut mac, &mut r, &chat);
+    assert_eq!(done, answer("done", "back"));
+    waiting_gone(&mut mac, &mut r, &second, "given");
+    complete();
+    user_message(&mut mac, &mut r, "Second");
+    type_keys(&mut mac, &mut r, &sid, &attached, 2, b"\r");
+    user_message(&mut mac, &mut r, "half a thought");
+    complete();
+    mac.wait(&mut r, |v| v["op"] == "status" && v["state"] == "ready");
+
+    type_keys(&mut mac, &mut r, &sid, &attached, 3, b"!ls");
+    type_keys(&mut mac, &mut r, &sid, &attached, 4, b"\x13");
+    let [third, fourth] = sends(&mut mac, &mut r, ["Third", "Fourth"]);
+    user_message(&mut mac, &mut r, "Third");
+    receipt_in(&mut mac, &mut r, &fourth, "completed");
+    complete();
+    user_message(&mut mac, &mut r, "Fourth");
+    receipt_in(&mut mac, &mut r, &third, "completed");
+    complete();
+    // A command goes into the empty box as well. None is kept: until the box was
+    // seen, it is refused.
+    let mut command = || {
+        let rid = uuid();
+        send_prompt(&mut mac, &mut r, &sid, &rid, "/context", None);
+        let over = mac.wait(&mut r, |v| {
+            let over = v["state"] == "completed" || v["state"] == "rejected";
+            v["op"] == "receipt" && v["request_id"] == rid.as_str() && over
+        });
+        over["detail"].as_str().unwrap().to_string()
+    };
+    let deadline = Instant::now() + WAIT;
+    let mut said = command();
+    while said.contains("unsent input") && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(200));
+        said = command();
+    }
+    assert_eq!(said, "sent as a command");
+    // It is still there for its key.
+    type_keys(&mut mac, &mut r, &sid, &attached, 5, b"\x13");
+    type_keys(&mut mac, &mut r, &sid, &attached, 6, b"\r");
+    user_message(&mut mac, &mut r, "!ls");
+    let stashed: Vec<String> = (fake_events(&rig.fake).lines())
+        .filter_map(|l| l.strip_prefix("stashed ").map(str::to_string))
+        .collect();
+    assert_eq!(stashed, ["half a thought", "half a thought", "!ls"]);
+}
+
 /// Send Anyway with Codex's input box, also while it works: Ctrl+C only on a
 /// box with text (on an empty one it would quit), and Up brings the text back;
 /// one that doesn't come back leaves the box empty, so nothing waits for it, and

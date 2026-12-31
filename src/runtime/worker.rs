@@ -694,6 +694,11 @@ struct Worker {
     /// Claude Code holds a draft that was set aside, by a Send Anyway or by a
     /// Ctrl+S typed at the terminal: true until its screen says otherwise.
     stashed: bool,
+    /// `stashed`, as last told to the broker.
+    stash_told: bool,
+    /// A text that went in while a draft was set aside: the box says whether
+    /// that is back only after this.
+    entered: Option<Entered>,
     /// A Send Anyway asked for the next message, and the broker didn't answer
     /// yet.
     next_asked: bool,
@@ -747,6 +752,15 @@ struct Worker {
     cred: Option<WorkerCred>,
     /// The MCP servers its agent has, until it ends.
     mcp: Servers,
+}
+
+/// How far a text is that went in while a draft was set aside.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Entered {
+    /// This write is on its way.
+    Writes(u64),
+    /// It is written; the agent is to draw what that did.
+    Written,
 }
 
 /// Text typed during a Send Anyway that the agent's input couldn't take yet.
@@ -1005,6 +1019,8 @@ pub async fn serve(spec: WorkerSpec, listener: UnixListener, options: WorkerOpti
         aside: None,
         aside_offered: false,
         stashed: false,
+        stash_told: false,
+        entered: None,
         next_asked: false,
         seen: None,
         kept_text: Vec::new(),
@@ -1166,6 +1182,12 @@ impl Worker {
     }
 
     fn send(&mut self, message: &WorkerMsg) {
+        if let WorkerMsg::WriteResult { seq, ok: false, .. } = message
+            && self.entered == Some(Entered::Writes(*seq))
+        {
+            self.entered = None;
+            self.typed_at = Some(Instant::now());
+        }
         if let Some(conn) = &self.conn {
             conn.send(message);
         }
@@ -1383,6 +1405,7 @@ impl Worker {
                 let start = self.offset;
                 let text = self.share.process(&mut self.parser, &self.input, &bytes);
                 self.drawn_at = Some(Instant::now());
+                self.entered.take_if(|entered| *entered == Entered::Written);
                 self.log.append(&text);
                 type Check = fn(&str) -> bool;
                 type InputBox = fn(&str) -> Option<&str>;
@@ -1441,6 +1464,12 @@ impl Worker {
                 sequence: OWN_KEYS, ..
             }) => {}
             Some(PtyEvent::Fenced { sequence, outcome }) => {
+                if self.entered == Some(Entered::Writes(sequence))
+                    && matches!(outcome, FencedOutcome::Written(_))
+                {
+                    self.entered = Some(Entered::Written);
+                    self.typed_at = Some(Instant::now());
+                }
                 if let Some(aside) = &mut self.aside {
                     let ok = matches!(outcome, FencedOutcome::Written(_));
                     aside.written(sequence, ok, Instant::now());
@@ -1516,6 +1545,7 @@ impl Worker {
         self.events = None;
         self.commands.exited();
         self.aside = None;
+        self.entered = None;
         self.kept_text.clear();
         self.poll_chat();
         if let Some(mut approvals) = self.approvals.take() {
@@ -1745,6 +1775,7 @@ impl Worker {
                 self.close_menu();
             }
             BrokerMsg::SetAside { seq, messages } => self.set_aside(seq, messages),
+            BrokerMsg::BesideADraft { seq } => self.enters_beside_a_draft(seq),
             BrokerMsg::NoMessage { seq } => {
                 if let Some(aside) = self.aside.as_mut().filter(|a| a.seq == seq) {
                     aside.no_more();
@@ -1959,9 +1990,9 @@ impl Worker {
         } else {
             false
         };
-        if self.stashed {
-            // It comes back after the next Enter: there is text until the
-            // screen says that it isn't there any more (`box_rests`).
+        if self.stashed && counts {
+            // This key may have brought it back: there is text until the box
+            // is seen without (`box_rests`).
             self.typed.is_back(input_count);
         } else if emptied {
             self.typed = Typed::default();
@@ -2013,6 +2044,7 @@ impl Worker {
             all: all && why == Some(Held::Question),
             menu: self.chat.status().menu,
             aside: self.aside_offered,
+            draft_aside: self.stash_told,
         }
     }
 
@@ -2051,15 +2083,18 @@ impl Worker {
         self.tell_draft();
     }
 
-    /// Tells the broker of the draft in the box, if that is new.
+    /// Tells the broker of the draft in the box and of the one set aside, if that
+    /// is new.
     fn tell_draft(&mut self) {
         let offered = self.aside.is_none()
             && !self.stashed
             && self.kept_text.is_empty()
             && self.input_takes_keys()
             && (self.seen.as_ref()).is_some_and(|(seen, _)| seen.can_be_set_aside());
-        if offered != self.aside_offered {
-            self.aside_offered = offered;
+        // A Send Anyway looks after its own.
+        let stashed = self.stashed && self.aside.is_none();
+        if (offered, stashed) != (self.aside_offered, self.stash_told) {
+            (self.aside_offered, self.stash_told) = (offered, stashed);
             self.send(&self.prompts_held());
         }
     }
@@ -2071,7 +2106,7 @@ impl Worker {
             return;
         };
         let rests = worker_aside::rests(*since, self.typed_at, self.drawn_at, now);
-        if !rests {
+        if self.entered.is_some() || !rests {
             return;
         }
         if !self.kept_text.is_empty() {
@@ -2082,12 +2117,13 @@ impl Worker {
         }
         let input_count = self.input.input_count();
         let unsent = self.typed.is_there() || self.chat.has_unsent_input(input_count);
-        if unsent && !self.stashed && seen.input == Input::Empty {
+        if unsent && seen.input == Input::Empty {
             self.input_is_empty(input_count);
         }
     }
 
-    /// The box was seen empty: nothing typed is left in it.
+    /// The box was seen empty: nothing typed is left in it. A draft may still be
+    /// set aside, which the broker hears first.
     fn input_is_empty(&mut self, input_count: u64) {
         self.typed = Typed::default();
         self.chat.input_is_empty(input_count);
@@ -2096,6 +2132,14 @@ impl Worker {
             input_count,
             all: true,
         });
+    }
+
+    /// `BesideADraft`: from now on there may be text in the box, until that is
+    /// seen without.
+    fn enters_beside_a_draft(&mut self, seq: u64) {
+        let input_count = self.input.count_input();
+        self.typed.is_back(input_count);
+        self.entered = Some(Entered::Writes(seq));
     }
 
     /// The keys go into the agent's input: no dialog, question or menu takes

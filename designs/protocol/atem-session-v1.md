@@ -1744,7 +1744,7 @@ wait for the same thing.
 | `reason` | the agent |
 |---|---|
 | `task` | runs a task, whoever sent it (its turn may run, also after a restart). A turn that only takes something in, such as another agent's message, a reply or a result, is no task: the message joins it as any working turn. Also while a rollback task runs next, which goes before the messages |
-| `typing` | has text in its terminal's input that nobody has sent, which the message would join; also a draft set aside in Claude Code (Ctrl+S), which it puts back by itself |
+| `typing` | has text in its terminal's input that nobody has sent, which the message would join. A draft set aside in Claude Code (Ctrl+S) holds nothing up while the input is empty. Claude Code may put it back after the next message, so the one after that waits until the input is seen: with the draft, which is such text, or still empty |
 | `approval` | waits for an approval, a card or its own dialog |
 | `question` | asks something else on its screen, which an Enter would answer: Claude's `AskUserQuestion` or `ExitPlanMode` selector; Codex's `request_user_input` view, its "Implement this plan?" and "Approaching rate limits" prompts, its permissions and network-access requests and its prompt to send input to a terminal |
 | `menu` | has a menu open in its terminal ([../agent-chat-api.md](../agent-chat-api.md) §3.7). An `interrupt` closes it, and the message then goes by itself |

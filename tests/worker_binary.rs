@@ -1097,6 +1097,48 @@ fn a_box_seen_empty_holds_nothing() {
     t.screen_shows("❯ and then");
 }
 
+/// A draft set aside leaves an empty box, which takes a message. Claude Code
+/// brings the draft back after its Enter, so the input counts as unsent until
+/// the box was drawn since: with the draft, or empty.
+#[test]
+fn a_draft_set_aside_leaves_an_empty_box_to_a_message() {
+    let mut t = Approving::boxed("ses-dddddddd3333");
+    let aside = |m: &Value| m["op"] == "prompts_held" && m["draft_aside"] == true;
+    t.types(1, b"!ls");
+    t.types(2, b"\x13");
+    let said = t.broker.until(|m, _| m["op"] == "input_emptied");
+    assert!(said.iter().any(aside), "told before: {said:?}");
+    assert_eq!(said.last().unwrap()["input_count"], 2);
+    let message = |t: &mut Approving, seq: u64, text: &str| {
+        t.broker.send(json!({"op": "beside_a_draft", "seq": seq}));
+        t.paste_claude(seq, text);
+    };
+    // It stays aside: the next one may go.
+    message(&mut t, 3, "First");
+    let said = t.broker.until(|m, _| m["op"] == "input_emptied");
+    let at = said.iter().position(|m| m["op"] == "write_result");
+    assert_eq!(said[at.unwrap()]["ok"], true, "{said:?}");
+    assert_eq!(said.last().unwrap()["input_count"], 3);
+    // One that isn't written leaves nothing either.
+    message(&mut t, 4, "\u{1b}");
+    assert_eq!(emptied(&mut t)["input_count"], 4);
+    // An agent that hangs shows the empty box still, for as long as it takes.
+    t.types(5, b"\x13");
+    t.types(6, b"\x7f\x7f\x7f");
+    t.types(7, b"half a thought");
+    t.types(8, b"\x13");
+    assert_eq!(emptied(&mut t)["input_count"], 8);
+    agent_signal(&t, libc::SIGSTOP);
+    message(&mut t, 9, "Second");
+    assert_eq!(t.broker.result(9)["ok"], true);
+    std::thread::sleep(Duration::from_millis(5500));
+    assert!(!told_empty(&mut t));
+    agent_signal(&t, libc::SIGCONT);
+    // The draft is back: typed text, which can be set aside.
+    t.offered(true);
+    assert!(!told_empty(&mut t));
+}
+
 /// A message that waits in the worker, until it is known what a command just
 /// typed does, isn't joined to what somebody types at the terminal meanwhile.
 #[test]

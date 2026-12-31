@@ -381,6 +381,11 @@ impl WorkerHandle {
         })
     }
 
+    /// The write `seq`, sent next, goes in while a draft is set aside.
+    pub fn beside_a_draft(&self, seq: u64) -> Result<()> {
+        self.send(&BrokerMsg::BesideADraft { seq })
+    }
+
     /// Closes the open menu → `write_result`.
     pub fn close_menu(&self, seq: u64) -> Result<()> {
         self.send(&BrokerMsg::CloseMenu { seq })

@@ -231,6 +231,10 @@ pub struct BrokerSession {
     /// The text typed in the terminal can be set aside (`prompts_held`'s
     /// `aside`), and how a Send Anyway went on, by its number.
     pub can_set_aside: bool,
+    /// The agent holds a draft that was set aside (`prompts_held`'s
+    /// `draft_aside`): its input is empty, and may have text again after the next
+    /// Enter.
+    draft_aside: bool,
     aside_steps: Vec<(u64, AsideStep)>,
     /// The worker follows commands typed from the chat (an older one gets
     /// none).
@@ -347,6 +351,7 @@ impl BrokerSession {
             held: None,
             held_all: false,
             can_set_aside: false,
+            draft_aside: false,
             aside_steps: Vec::new(),
             commands: false,
             menu_closed_at: None,
@@ -489,6 +494,7 @@ impl BrokerSession {
         self.held = None;
         self.held_all = false;
         self.can_set_aside = false;
+        self.draft_aside = false;
         let exited = handle.info.exited.clone();
         self.worker = Some(handle);
         if !synced {
@@ -938,6 +944,10 @@ impl BrokerSession {
         let worker = self.worker.as_ref().expect("live");
         let seq = self.next_seq;
         let release = self.releases_approvals();
+        if self.draft_aside {
+            worker.beside_a_draft(seq)?;
+            self.input_count = self.input_count.saturating_add(1);
+        }
         worker.paste_until(seq, text, self.input_epoch, not_after, release, what)?;
         self.next_seq += 1;
         self.in_flight.insert(seq, (text.len(), WriteTag::Host));
@@ -978,6 +988,10 @@ impl BrokerSession {
         }
         let worker = self.worker.as_ref().expect("live");
         let seq = self.next_seq;
+        if self.draft_aside {
+            worker.beside_a_draft(seq)?;
+            self.input_count = self.input_count.saturating_add(1);
+        }
         worker.model_until(seq, model, self.input_epoch, not_after, command)?;
         self.next_seq += 1;
         self.in_flight.insert(seq, (model.len(), WriteTag::Host));
@@ -1394,9 +1408,11 @@ impl BrokerSession {
                 all,
                 menu,
                 aside,
+                draft_aside,
             } => {
                 self.held = why;
                 self.can_set_aside = aside;
+                self.draft_aside = draft_aside;
                 self.held_all = all && why == Some(super::worker_protocol::Held::Question);
                 if let Some(out) = self.chat.set_menu(menu) {
                     self.chat_out.push(out);

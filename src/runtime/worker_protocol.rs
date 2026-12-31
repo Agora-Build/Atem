@@ -413,6 +413,13 @@ pub enum BrokerMsg {
     NoMessage {
         seq: u64,
     },
+    /// The write `seq`, sent next, goes in while a draft is set aside
+    /// (`prompts_held`'s `draft_aside`), which Claude Code brings back after the
+    /// Enter: broker and worker count that as one terminal input, and
+    /// `input_emptied` follows if the box stays empty.
+    BesideADraft {
+        seq: u64,
+    },
     /// A `model` switch (designs/agent-auth.md §5): `/model <model>` typed
     /// as keys, then Enter (`PtyInput::keys_fenced`), under the same rules
     /// and held like a paste → `write_result`, after the record keeps
@@ -584,6 +591,7 @@ impl std::fmt::Debug for BrokerMsg {
                 write!(f, "SetAside(seq {seq}, {messages} messages)")
             }
             BrokerMsg::NoMessage { seq } => write!(f, "NoMessage(seq {seq})"),
+            BrokerMsg::BesideADraft { seq } => write!(f, "BesideADraft(seq {seq})"),
             BrokerMsg::SetInputEpoch { epoch } => write!(f, "SetInputEpoch({epoch})"),
             BrokerMsg::Resize { rows, cols } => write!(f, "Resize({rows}x{cols})"),
             BrokerMsg::Stop => f.write_str("Stop"),
@@ -836,6 +844,10 @@ pub enum WorkerMsg {
         /// losing anything. Written only when on.
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         aside: bool,
+        /// Claude Code holds a draft that was set aside: told before the
+        /// `input_emptied` of the empty box. Written only when on.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        draft_aside: bool,
     },
     /// The agent's permission prompt waits for a decision (its hook runs):
     /// what the card shows, redacted (`worker_approvals`). Sent only while a
@@ -1263,6 +1275,7 @@ mod tests {
                 not_after: Some(9),
                 command: None,
             },
+            BrokerMsg::BesideADraft { seq: 6 },
         ];
         for message in messages {
             let line = encode_broker(&message);
@@ -1327,18 +1340,21 @@ mod tests {
                 all: false,
                 menu: false,
                 aside: false,
+                draft_aside: false,
             },
             WorkerMsg::PromptsHeld {
                 why: Some(Held::Question),
                 all: true,
                 menu: false,
                 aside: false,
+                draft_aside: false,
             },
             WorkerMsg::PromptsHeld {
                 why: None,
                 all: false,
                 menu: false,
                 aside: false,
+                draft_aside: false,
             },
             WorkerMsg::output(b"x", 9),
             WorkerMsg::Screen {
