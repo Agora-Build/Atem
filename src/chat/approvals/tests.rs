@@ -775,6 +775,20 @@ fn the_card_of_an_mcp_call_shows_its_whole_input() {
     assert_eq!(names, r#"{"[redacted]":1,"[redacted]*2":2}"#);
     let long = s(json!({"query": "x", "text": "é".repeat(400)}));
     assert!(long.len() <= MAX_APPROVAL_SUMMARY_BYTES && long.ends_with('…'));
+    // What the apps take: they refuse the whole approval otherwise. JSON leaves
+    // U+007F to U+009F as they are.
+    let odd: String = (0..0xa0).filter_map(char::from_u32).collect();
+    for input in [
+        json!({ "query": odd }),
+        json!({ "query": odd, "text": odd }),
+        json!({ &odd: 1 }),
+        json!({ "query": odd.repeat(9) }),
+        json!({ "query": "x", "text": "é\u{85}".repeat(400) }),
+    ] {
+        let shown = s(input);
+        let valid = atem_client::session::wire::validate_approval_info("mcp__a__b", &shown, &[]);
+        assert_eq!(valid, Ok(()), "{shown:?}");
+    }
     // As much as Codex keeps of a call, all of it secrets, also as names.
     let much = json!({ "a": format!("{key} ").repeat(8000) });
     assert!(s(much).starts_with(r#"{"a":"[redacted] [redacted]"#));
