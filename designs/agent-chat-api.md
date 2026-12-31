@@ -535,8 +535,9 @@ line`).
   nothing recorded, during a task (`a task is running; send when it ends`), an
   approval (`an approval is waiting; answer it, then send`), a question on the
   screen (`the agent is asking a question in the terminal; answer it there, then
-  send`) and an open menu (below); and like a prompt with unsent text in the
-  terminal or a terminal viewer in control.
+  send`), an open menu (below) and while messages wait (`other messages wait`);
+  and like a prompt with unsent text in the terminal or a terminal viewer in
+  control.
 - **`/model NAME`** is the `model` submission of that name, or its refusal.
   `/model` alone opens the agent's menu.
 - **Its receipt** is `completed` with the detail `sent as a command` and no
