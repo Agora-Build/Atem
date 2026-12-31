@@ -42,8 +42,8 @@ pub struct ClaudeAdapter {
     /// (`chat::files`), Claude's to read without asking.
     files: Option<PathBuf>,
     /// Question tool calls (`QUESTION_TOOLS`) whose PreToolUse was read and
-    /// whose call hasn't ended (its PostToolUse, the turn's end or an
-    /// interrupt): their selector takes the terminal's Enter.
+    /// whose call hasn't ended (its PostToolUse, its card's end, the turn's
+    /// end or an interrupt): their selector takes the terminal's Enter.
     questions: std::collections::HashSet<String>,
     /// Turns that ended with nothing of the main agent's left to ask
     /// (`finished_session`): the session and when. Not yet taken.
@@ -73,6 +73,12 @@ impl ClaudeAdapter {
     /// chat prompt's Enter would pick an answer.
     pub fn question_open(&self) -> bool {
         !self.questions.is_empty()
+    }
+
+    /// No question or plan waits any more: the last one's card is over. A
+    /// refused call has no hook of its own that says so.
+    pub fn questions_over(&mut self) {
+        self.questions.clear();
     }
 
     /// The sessions whose main agent ended a turn, and when (unix ms), since
@@ -109,10 +115,11 @@ impl ClaudeAdapter {
 /// like for files, above "Esc to cancel" (2.1.302) or "esc to cancel"
 /// (2.1.358), so case is ignored. A chat prompt's Enter would answer it
 /// ("1. Yes"), so prompts are held. A backstop beside the worker's open
-/// approvals; it only ever adds a hold.
+/// approvals; it only ever adds a hold. A question ("Which one do you want to
+/// use?") is `question_on_screen`'s.
 pub fn dialog_on_screen(text: &str) -> bool {
-    let text = text.to_ascii_lowercase();
-    text.contains("esc to cancel") && text.contains("do you want to")
+    let lower = text.to_ascii_lowercase();
+    lower.contains("esc to cancel") && lower.contains("do you want to") && !question_on_screen(text)
 }
 
 /// The lines of Claude Code's input box, while it is on the screen: from the
@@ -170,14 +177,18 @@ fn finished_session(json: &serde_json::Value) -> Option<&str> {
 
 /// Claude Code's tools that ask the user in the terminal: their selector
 /// takes the next Enter as the answer.
-pub const QUESTION_TOOLS: [&str; 2] = ["AskUserQuestion", "ExitPlanMode"];
+pub const QUESTION_TOOLS: [&str; 2] = [super::approvals::ASK, super::approvals::PLAN];
 
-/// What Claude Code 2.1.302 draws for a question (its UI strings; Atem's
-/// reading, not a captured screen): `AskUserQuestion`'s options end with
-/// "N. Chat about this" above "Enter to select", its review asks "Ready to
-/// submit your answers?", and the plan-mode exit offers "No, keep
-/// planning". In lower case: case is ignored, as for the permission dialog.
-const QUESTION_ON_SCREEN: [&[&str]; 3] = [
+/// What Claude Code draws for a question or a plan, in lower case: case is
+/// ignored, as for the permission dialog. 2.1.358 (captured screens): the
+/// question's options end with "Type something else" above "↑/↓ to navigate ·
+/// … · esc to cancel", the plan's "Would you like to proceed?" with "Tell
+/// Claude what to change". 2.1.302 (its UI strings, not a captured screen):
+/// "N. Chat about this" above "Enter to select", the review's "Ready to submit
+/// your answers?", and the plan's "No, keep planning".
+const QUESTION_ON_SCREEN: [&[&str]; 5] = [
+    &["type something else", "to navigate", "esc to cancel"],
+    &["would you like to proceed?", "tell claude what to change"],
     &[". chat about this", "enter to select"],
     &["ready to submit your answers?"],
     &["no, keep planning"],
@@ -544,6 +555,25 @@ mod tests {
             )));
         }
         assert!(!question_on_screen("Chat about this? enter to select"));
+    }
+
+    /// 2.1.358's selectors, as they stood on the screen of real sessions: one
+    /// choice, several, more than one question, a plan. A question is no
+    /// permission's dialog, whatever it says.
+    #[test]
+    fn claudes_questions_on_screen_are_recognized() {
+        for screen in [
+            "  Ask · Drink\n  Which one do you want to use?\n  ❯ 1. Tea\n       Pick tea\n    2. Coffee\n       Pick coffee\n    3. Type something else\n  ↑/↓ to navigate · enter to select · esc to cancel",
+            "  Ask · Add-ins\n  What goes in it?\n  ❯ 1. [ ] Milk\n    2. [ ] Sugar\n    3. [ ] Type something else\n       Submit\n  ↑/↓ to navigate · space to toggle · esc to cancel",
+            "  Ask  Tea   Cup   Submit\n  Which tea?\n  ❯ 1. Green\n    2. Black\n    3. Type something else\n  ↑/↓ to navigate · ←/→ to switch · enter to select · esc to cancel",
+            "   Ready to code?\n   Here is Claude's plan:\n   1. Boil water\n   Would you like to proceed?\n   ❯ 1. Yes, and use auto mode\n     2. Yes, manually approve edits\n     3. Tell Claude what to change\n        shift+tab to approve with this feedback\n   ctrl+g to edit in Vim · ~/.claude/plans/tea.md · esc to cancel",
+        ] {
+            assert!(question_on_screen(screen), "{screen}");
+            assert!(!dialog_on_screen(screen), "{screen}");
+        }
+        assert!(!question_on_screen(
+            "● Would you like to proceed?\n───\n❯ \n───\n  ⏸ manual mode on · ? for shortcuts"
+        ));
     }
 
     #[test]

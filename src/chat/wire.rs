@@ -6,6 +6,7 @@ use serde_json::{Map, Value};
 use super::adapter::{Outcome, Part};
 use super::files::FileRef;
 use super::session::{ChatMessage, CoverageState, Hole, Origin, Out, Role, State, Status};
+use atem_client::session::questions::{Question, QuestionAnswer};
 
 // The inbound chat-v1 envelope and its parse live in the shared client
 // crate (the session-v1 decoder checks chat requests with them).
@@ -78,6 +79,12 @@ enum PartBody<'a> {
         /// final card.
         #[serde(skip_serializing_if = "Option::is_none")]
         reason: Option<crate::session_protocol::wire::ApprovalCloseReason>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        questions: Option<&'a [Question]>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        plan: Option<&'a str>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        answers: Option<&'a [QuestionAnswer]>,
     },
 }
 
@@ -200,6 +207,9 @@ fn part_body(p: &Part) -> PartBody<'_> {
             rule_id: c.rule_id.as_deref(),
             note: c.note.as_deref(),
             reason: c.reason,
+            questions: c.questions.as_deref(),
+            plan: c.plan.as_deref(),
+            answers: c.answers.as_deref(),
         },
     }
 }
@@ -761,6 +771,9 @@ mod tests {
             rule_id: None,
             note: None,
             reason: Some(crate::session_protocol::wire::ApprovalCloseReason::AnsweredRemote),
+            questions: None,
+            plan: None,
+            answers: None,
         })];
         let e = body(&event("c1", "claude", "g", 3, &Out::Message(m)));
         assert_eq!(
@@ -771,6 +784,24 @@ mod tests {
                    "always_rules": [{"rule_id": "r0-1", "label": "Allow Bash(npm test:*)",
                                      "scope": "this project"}]})
         );
+    }
+
+    #[test]
+    fn a_question_and_its_answers_are_in_the_card() {
+        use crate::chat::adapter::ApprovalCard;
+        let shown = json!({"id": "approval", "kind": "approval", "approval_id": "a1",
+            "tool": "AskUserQuestion", "summary": "Tea or coffee?", "always_rules": [],
+            "state": "answered", "reason": "answered_remote",
+            "questions": [{"header": "", "question": "Tea or coffee?", "multi_select": false,
+                "options": [{"label": "Tea", "description": "hot"}]}],
+            "answers": [{"options": [], "text": "Water"}]});
+        let card: ApprovalCard = serde_json::from_value(shown.clone()).unwrap();
+        let mut m = msg();
+        let texts = "a1AskUserQuestionTea or coffee?Tea or coffee?TeahotWater";
+        assert_eq!(card.bytes(), texts.len());
+        m.parts = vec![Part::Approval(card)];
+        let e = body(&event("c1", "claude", "g", 3, &Out::Message(m)));
+        assert_eq!(e["parts"][0], shown);
     }
 
     #[test]
@@ -814,6 +845,9 @@ mod tests {
             rule_id: Some("s-1".into()),
             note: None,
             reason: None,
+            questions: None,
+            plan: None,
+            answers: None,
         })];
         let e = body(&event("c1", "codex", "g", 3, &Out::Message(m)));
         assert_eq!(

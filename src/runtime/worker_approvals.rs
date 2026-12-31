@@ -24,20 +24,27 @@
 //!   the file couldn't be written, or our decision was withdrawn.
 //!
 //! The terminal answered: the person there says so (the prefix `a`), a new
-//! prompt came (Codex), or the main agent that asked finished its turn
-//! (Claude, which shows its dialog while the hook waits: that agent can't
-//! finish while a call of its own waits; a subagent may still ask then, so
-//! its requests stay) → `answered_terminal`; the turn was interrupted
-//! (Codex) → `interrupted`. A tool result ends none: no request names its
-//! call. The hook ended without a decision (killed, or at its timeout) →
+//! prompt came (Codex), or Claude, which shows its dialog while the hook
+//! waits, went on: its input box is back in the dialog's place for `BOX_BACK`
+//! (`on_screen`), a question or a plan was answered (its own `PostToolUse`), or
+//! the main agent that asked finished its turn (it can't while a call of its
+//! own waits; a subagent may still ask then, so its requests stay) →
+//! `answered_terminal`; the turn was interrupted (Codex) → `interrupted`. No
+//! other tool's result ends one: no request names its call. The hook ended
+//! without a decision (killed, as Claude Code does at Esc, or at its timeout) →
 //! `interrupted` / `timed_out`; the agent exited → `process_ended`.
 //!
+//! With several dialogs waiting, the screen doesn't say which one was answered:
+//! all of them close once none is up. So an approval may close late, never
+//! while its dialog waits.
+//!
 //! "No decision" (an empty decision: the agent asks as usual) goes to every
-//! waiting hook when the broker releases it, says which approvals it knows
-//! (adoption), asks for `release_approvals` (any input to Codex), or goes
-//! away; a reported one then closes `released`. A request arriving with no
-//! broker connected is released at once, as is one that isn't this
-//! session's: for Codex (whose hook command is the same for every session)
+//! waiting hook when the broker releases it or asks for `release_approvals`
+//! (any input to Codex); a reported one then closes `released`. So do Codex's
+//! when the broker goes away, and a request of its that arrives with none
+//! connected. Claude's wait on: the next broker hears of each again (`again`),
+//! under the same approval id. A request that isn't this session's is released
+//! at once, too: for Codex (whose hook command is the same for every session)
 //! the hook's parent must be the session's agent — directly or through one
 //! shell, when its Codex session becomes the pinned one (so `/new` inside
 //! Codex keeps working) — or a non-shell child of the agent (a wrapper),
@@ -68,11 +75,13 @@
 //! hook hasn't taken is withdrawn. Every change is reported as `Rules`.
 
 use crate::chat::adapter::ToolResultKind;
-use crate::chat::approvals::{self, Agent, Ancestry, HookAgent, Request, SessionRule};
+use crate::chat::approvals::{self, Agent, Ancestry, Asker, HookAgent, Request, SessionRule};
+use crate::chat::claude::QUESTION_TOOLS;
 use crate::chat::codex::adapter::CodexDialog;
 use crate::runtime::worker_protocol::{ApplyOutcome, HeldRule, RuleGrant};
 use crate::session_protocol::host::ApprovalInfo;
 use crate::session_protocol::wire::{ApprovalCloseReason, ApprovalDecision, MAX_SESSION_RULES};
+use atem_client::session::questions::QuestionAnswer;
 use serde_json::Value;
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -80,6 +89,10 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 /// Leftovers (`tmp.*`, `withdrawn-*`) older than this are removed.
 const LEFTOVER: Duration = Duration::from_secs(60);
+/// How long Claude Code's input box is back on the screen before a dialog that
+/// was in its place counts as answered. Between two dialogs, and while the
+/// screen is drawn, it may show for less.
+pub const BOX_BACK: Duration = Duration::from_secs(2);
 /// A hook whose pid can't be checked counts as gone this long after its
 /// timeout.
 const GRACE: Duration = Duration::from_secs(30);
@@ -96,6 +109,8 @@ pub const MAX_FILE: u64 = 256 * 1024;
 pub enum Event {
     Request {
         request_id: String,
+        /// How long ago the agent asked.
+        waited_ms: u64,
         info: ApprovalInfo,
     },
     Closed {
@@ -141,6 +156,8 @@ pub enum Evidence {
         tool_name: String,
         input: Value,
         at_ms: i64,
+        /// The agent that ran it.
+        by: Option<Asker>,
     },
     /// Codex: a new prompt, or the turn `interrupted` by the user. Claude:
     /// the main agent of `session` finished its turn; it answers only that
@@ -192,7 +209,28 @@ struct Waiting {
     /// A result like its call's came while it waited: the person at the
     /// terminal was told how to say it was answered (once).
     hinted: bool,
+    /// Claude: a dialog was on the screen since it came, its own or one ahead
+    /// of it.
+    shown: bool,
     state: State,
+}
+
+impl Waiting {
+    /// How long ago the agent asked, by the clock, as its hook counts: a
+    /// machine that sleeps goes on counting.
+    fn age(&self) -> Duration {
+        let ms = u64::try_from(now_ms() - self.opened_ms).unwrap_or(0);
+        self.opened.elapsed().max(Duration::from_millis(ms))
+    }
+
+    /// The report of it to a broker, `id` its hook's.
+    fn told(&self, id: &str) -> Option<Event> {
+        Some(Event::Request {
+            request_id: id.to_string(),
+            waited_ms: self.age().as_millis() as u64,
+            info: self.request.as_ref()?.info.clone(),
+        })
+    }
 }
 
 pub struct Approvals {
@@ -217,6 +255,9 @@ pub struct Approvals {
     rules: Vec<Kept>,
     /// A result like a waiting request's call came (`take_answer_hint`).
     answer_hint: bool,
+    /// Claude: since when its input box is on the screen, with no dialog.
+    box_since: Option<Instant>,
+    box_back: Duration,
     /// Tests: the requests read so far ([`Approvals::read`]).
     #[cfg(test)]
     read: usize,
@@ -295,6 +336,8 @@ impl Approvals {
             released: Vec::new(),
             rules: Vec::new(),
             answer_hint: false,
+            box_since: None,
+            box_back: BOX_BACK,
             #[cfg(test)]
             read: 0,
         }
@@ -425,6 +468,12 @@ impl Approvals {
         self
     }
 
+    #[cfg(test)]
+    pub fn with_box_back(mut self, box_back: Duration) -> Self {
+        self.box_back = box_back;
+        self
+    }
+
     /// How close to the hook's timeout counts as "at the timeout": 5 s
     /// (less for a short test timeout). No decision is handed over later,
     /// and a hook that ends then timed out.
@@ -551,11 +600,15 @@ impl Approvals {
     /// The person at the terminal says the approvals waiting were answered
     /// there, in the agent's own dialog (the prefix `a`): each hook gets "no
     /// decision" (our decision not taken yet is withdrawn) and a reported
-    /// one closes `answered_terminal`. An explicit human assertion: apart
-    /// from it, only the turn ends a wait on the strength of the terminal
-    /// (`Evidence::TurnEnded`), never a tool's result.
+    /// one closes `answered_terminal`.
     pub fn answered_here(&mut self) -> Vec<Event> {
-        let ids: Vec<String> = self.waiting.keys().cloned().collect();
+        self.answered(|_| true)
+    }
+
+    /// The requests that `which` picks were answered in the agent's own dialog.
+    fn answered(&mut self, which: impl Fn(&Waiting) -> bool) -> Vec<Event> {
+        let waiting = self.waiting.iter().filter(|(_, w)| which(w));
+        let ids: Vec<String> = waiting.map(|(id, _)| id.clone()).collect();
         let mut out = Vec::new();
         for id in ids {
             let Some(w) = self.waiting.get(&id) else {
@@ -579,6 +632,34 @@ impl Approvals {
             }
         }
         out
+    }
+
+    /// The requests that still wait, as a new broker hears of them (Claude).
+    pub fn again(&self) -> Vec<Event> {
+        let waiting = self.waiting.iter();
+        waiting
+            .filter(|(_, w)| w.reported && w.state == State::Open)
+            .filter_map(|(id, w)| w.told(id))
+            .collect()
+    }
+
+    /// What Claude Code's screen shows now, asked for at every pass: a dialog
+    /// (`dialog`: a permission's, a question's or a plan's), its input box, or
+    /// neither. A dialog stands in the box's place, so with the box back every
+    /// request whose dialog was up has its answer from the terminal; ours, not
+    /// taken yet, is withdrawn.
+    pub fn on_screen(&mut self, dialog: bool, input_box: bool) -> Vec<Event> {
+        if dialog {
+            self.waiting.values_mut().for_each(|w| w.shown = true);
+        }
+        if dialog || !input_box {
+            self.box_since = None;
+            return Vec::new();
+        }
+        if self.box_since.get_or_insert_with(Instant::now).elapsed() < self.box_back {
+            return Vec::new();
+        }
+        self.answered(|w| w.shown)
     }
 
     /// The broker's `release_approval` (the host closed it): "no decision".
@@ -612,19 +693,6 @@ impl Approvals {
         })
     }
 
-    /// A broker (after adoption) knows only `known`: the rest are released.
-    pub fn keep_only(&mut self, known: &[String]) {
-        let ids: Vec<String> = self
-            .waiting
-            .keys()
-            .filter(|id| !known.contains(id))
-            .cloned()
-            .collect();
-        for id in ids {
-            self.release_one(&id);
-        }
-    }
-
     /// The broker's decision for `id`. `Some(Applied{not_delivered})` when
     /// it can't be handed over; the outcome otherwise follows from `poll`.
     /// A session rule `rule_id` chooses is kept only with `granted_under`.
@@ -635,6 +703,7 @@ impl Approvals {
         rule_id: Option<&str>,
         granted_under: Option<&RuleGrant>,
         message: Option<&str>,
+        answers: Option<&[QuestionAnswer]>,
     ) -> Option<Event> {
         let refused = Some(Event::Applied {
             request_id: id.to_string(),
@@ -645,16 +714,13 @@ impl Approvals {
         };
         // Too close to the hook's timeout: it may give up before it takes
         // the decision, which would then be reported as applied.
-        if w.state != State::Open
-            || !w.reported
-            || w.opened.elapsed() + self.slack() >= self.timeout
-        {
+        if w.state != State::Open || !w.reported || w.age() + self.slack() >= self.timeout {
             return refused;
         }
         let Some(output) = w
             .request
             .as_ref()
-            .and_then(|r| approvals::decision_output(r, decision, rule_id, message))
+            .and_then(|r| approvals::decision_output(r, decision, rule_id, message, answers))
         else {
             return refused;
         };
@@ -751,8 +817,8 @@ impl Approvals {
         }
     }
 
-    /// Reads the directory — new requests (reported when `connected`, else
-    /// released at once), decisions the hooks took, Claude's tool-ran notes
+    /// Reads the directory — new requests (Codex's are released at once while
+    /// no broker is `connected`), decisions the hooks took, Claude's tool-ran notes
     /// — applies `evidence` (from the chat adapter), and finds hooks that
     /// ended.
     pub fn poll(&mut self, connected: bool, evidence: Vec<Evidence>) -> Vec<Event> {
@@ -820,6 +886,7 @@ impl Approvals {
                     tool_name: tool_name.to_string(),
                     input: ran.get("tool_input").cloned().unwrap_or(Value::Null),
                     at_ms,
+                    by: approvals::asker(&ran),
                 });
             }
         }
@@ -873,12 +940,13 @@ impl Approvals {
                     summary: r.info.summary.clone(),
                 })
             });
-        if let Some(r) = request.as_mut()
-            && self.rules.len() >= MAX_SESSION_RULES
-        {
-            r.withdraw_session_rule();
+        if let Some(r) = request.as_mut() {
+            r.info.approval_id = Some(uuid::Uuid::new_v4().to_string());
+            if self.rules.len() >= MAX_SESSION_RULES {
+                r.withdraw_session_rule();
+            }
         }
-        let info = request.as_ref().map(|r| r.info.clone());
+        let asked = request.is_some();
         self.waiting.insert(
             id.to_string(),
             Waiting {
@@ -891,6 +959,7 @@ impl Approvals {
                 pending_rule: None,
                 auto_rule: None,
                 hinted: false,
+                shown: false,
                 state: State::Open,
             },
         );
@@ -906,19 +975,13 @@ impl Approvals {
             self.set(id, State::Released);
             return Some(event);
         }
-        match info {
-            Some(info) if connected && ours => {
-                self.waiting.get_mut(id).unwrap().reported = true;
-                Some(Event::Request {
-                    request_id: id.to_string(),
-                    info,
-                })
-            }
-            _ => {
-                self.release_one(id);
-                None
-            }
+        if !asked || !ours || (self.agent == Agent::Codex && !connected) {
+            self.release_one(id);
+            return None;
         }
+        let w = self.waiting.get_mut(id)?;
+        w.reported = true;
+        w.told(id)
     }
 
     /// A Codex request is this session's: its hook was started by the
@@ -961,9 +1024,10 @@ impl Approvals {
 
     /// The request whose decision a tool result can judge: the only one
     /// with the same tool and input whose hook took Atem's decision
-    /// (`Claimed`), opened by the result's time. A result never ends a wait
-    /// (open, or our decision not taken yet): the agents' PermissionRequest
-    /// names no call, so no result can be proven to be the asking call's.
+    /// (`Claimed`), opened by the result's time. Such a result never ends a
+    /// wait (open, or our decision not taken yet): the agents'
+    /// PermissionRequest names no call, so none can be proven to be the asking
+    /// call's.
     fn target(&self, tool_name: &str, input: &Value, at_ms: i64) -> Option<String> {
         let candidates: Vec<&String> = self
             .waiting
@@ -1010,6 +1074,25 @@ impl Approvals {
                     self.resolve(&id, &ev, out);
                 }
             }
+            // The question or plan itself was answered; asked twice the same
+            // way, the first.
+            Evidence::Ran {
+                tool_name,
+                input,
+                at_ms,
+                by,
+            } if QUESTION_TOOLS.contains(&tool_name.as_str()) => {
+                let asked = self.waiting.iter().filter(|(_, w)| {
+                    let request = w.request.as_ref();
+                    w.state != State::Released
+                        && w.opened_ms <= *at_ms
+                        && request.is_some_and(|r| r.answered_by(tool_name, input, by.as_ref()))
+                });
+                let first = asked.min_by_key(|(_, w)| w.opened_ms);
+                if let Some(id) = first.map(|(id, _)| id.clone()) {
+                    self.resolve(&id, &ev, out);
+                }
+            }
             Evidence::Tool {
                 tool_name,
                 input,
@@ -1020,6 +1103,7 @@ impl Approvals {
                 tool_name,
                 input,
                 at_ms,
+                ..
             } => {
                 if let Some(id) = self.target(tool_name, input, *at_ms) {
                     self.resolve(&id, &ev, out);
@@ -1098,7 +1182,7 @@ impl Approvals {
         let ids: Vec<String> = self.waiting.keys().cloned().collect();
         for id in ids {
             let w = &self.waiting[&id];
-            let age = w.opened.elapsed();
+            let age = w.age();
             let alive = age < self.timeout + GRACE
                 && match w.pid {
                     Some((pid, start)) => hook_alive(pid, start),

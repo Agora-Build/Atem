@@ -9,9 +9,10 @@ use super::fake_runtime::{FakeRuntime, connect_welcomed};
 use super::host::*;
 use super::journal::{MemJournal, Record};
 use super::wire::{
-    self, AlwaysRule, ApprovalCloseReason, ApprovalDecision, ErrorCode, Op, Permission,
-    ReceiptKind, ReceiptState, Target,
+    self, AlwaysRule, ApprovalAnswer, ApprovalCloseReason, ApprovalDecision, ErrorCode, Op,
+    Permission, ReceiptKind, ReceiptState, Target,
 };
+use atem_client::session::questions::Question;
 use serde_json::{Value, json};
 
 const S1: &str = "ses-aaaaaaaaaaaa";
@@ -132,6 +133,7 @@ fn info(rules: Vec<AlwaysRule>) -> ApprovalInfo {
         tool: "Bash".into(),
         summary: "npm test".into(),
         always_rules: rules,
+        ..Default::default()
     }
 }
 
@@ -189,7 +191,7 @@ fn approval_payloads_decode_strictly() {
         json!({"approval_id": AID, "decision": "allow_always", "rule_id": "r-1"}),
         json!({"approval_id": AID, "decision": "deny"}),
         json!({"approval_id": AID, "decision": "deny", "message": "not now\nuse the staging db"}),
-        json!({"approval_id": AID, "decision": "deny", "message": "é".repeat(256)}),
+        json!({"approval_id": AID, "decision": "deny", "message": "é".repeat(1024)}),
     ] {
         assert!(decodes(&submit_payload(ok.clone())), "{ok}");
     }
@@ -257,7 +259,7 @@ fn approval_payloads_decode_strictly() {
         json!({"approval_id": AID, "decision": "allow_always", "rule_id": null}),
         // message only with deny, bounded, no control characters but newline
         json!({"approval_id": AID, "decision": "allow_once", "message": "x"}),
-        json!({"approval_id": AID, "decision": "deny", "message": "a".repeat(513)}),
+        json!({"approval_id": AID, "decision": "deny", "message": "a".repeat(2049)}),
         json!({"approval_id": AID, "decision": "deny", "message": "a\u{1b}[2J"}),
         json!({"approval_id": AID, "decision": "deny", "message": null}),
         // unknown fields are refused inside a payload
@@ -387,6 +389,63 @@ fn an_approval_opens_whoever_holds_the_lease() {
         open(&mut rt, vec![]);
     }
     assert!(refused(&mut rt, S1, P1, info(vec![])));
+}
+
+fn question(text: &str) -> Question {
+    serde_json::from_value(
+        json!({"header": "", "question": text, "multi_select": false,
+        "options": [{"label": "Tea", "description": ""}]}),
+    )
+    .unwrap()
+}
+
+/// The worker keeps a prompt over a restart of the runtime: it opens again as
+/// the same approval, with the time it was asked first.
+#[test]
+fn an_approval_the_worker_kept_opens_with_its_id() {
+    let mut rt = setup();
+    list_and_hold(&mut rt, "c1");
+    let kept = || ApprovalInfo {
+        approval_id: Some(AID.into()),
+        questions: Some(vec![question("Tea?")]),
+        ..info(Vec::new())
+    };
+    let now = rt.now();
+    let (id, fx) = rt
+        .host
+        .open_approval_at(S1, P1, kept(), now, 1_760_000_000_000);
+    rt.apply(fx);
+    assert_eq!(id.as_deref(), Ok(AID));
+    let request = got(&mut rt, "c1").pop().unwrap();
+    assert_eq!(request["approval_id"], AID);
+    assert_eq!(request["created_at"], 1_760_000_000_000u64);
+    assert_eq!(request["questions"][0]["question"], "Tea?");
+    assert!(refused(&mut rt, S1, P1, kept()), "open already");
+}
+
+/// What Claude Code asks is within the contract's bounds, or no card opens.
+#[test]
+fn a_question_or_plan_out_of_bounds_opens_nothing() {
+    let mut rt = setup();
+    let asking = |questions: Option<Vec<Question>>, plan: Option<&str>| ApprovalInfo {
+        questions,
+        plan: plan.map(str::to_string),
+        ..info(Vec::new())
+    };
+    for bad in [
+        asking(Some(Vec::new()), None),
+        asking(Some(vec![question("")]), None),
+        asking(Some(vec![question("Tea?"); 5]), None),
+        asking(None, Some("")),
+        asking(Some(vec![question("Tea?")]), Some("Make tea.")),
+        ApprovalInfo {
+            always_rules: vec![rule("r-1")],
+            ..asking(None, Some("Make tea."))
+        },
+    ] {
+        assert!(refused(&mut rt, S1, P1, bad.clone()), "{bad:?}");
+    }
+    assert!(!refused(&mut rt, S1, P1, asking(None, Some("Make tea."))));
 }
 
 #[test]
@@ -575,10 +634,13 @@ fn a_remote_answer_is_handed_to_the_agent_and_completes_on_its_report() {
         [Effect::Approval {
             request_id: rid(1),
             session_id: S1.into(),
-            approval_id: id.clone(),
-            decision: ApprovalDecision::AllowAlways,
-            rule_id: Some("r-2".into()),
-            message: None,
+            answer: ApprovalAnswer {
+                approval_id: id.clone(),
+                decision: ApprovalDecision::AllowAlways,
+                rule_id: Some("r-2".into()),
+                message: None,
+                answers: None,
+            },
         }]
     );
     // A second answer (another request id) is stale: the approval closed.
@@ -1188,7 +1250,6 @@ fn a_handed_off_answer_the_agent_never_confirms_ends_at_the_deadline() {
         json!({"approval_id": id, "decision": "allow_once"}),
     );
     rt.send("c1", &m);
-    const { assert!(APPROVAL_HANDOFF_MS > 600_000) };
     rt.set_now(1000 + APPROVAL_HANDOFF_MS - 1);
     assert_eq!(
         rt.host.receipt(&rid(1)).unwrap().state,

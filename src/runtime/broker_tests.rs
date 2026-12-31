@@ -235,6 +235,9 @@ fn card(
         rule_id: None,
         note: None,
         reason: None,
+        questions: None,
+        plan: None,
+        answers: None,
     }
 }
 
@@ -260,8 +263,8 @@ async fn settle(session: &mut BrokerSession) {
 }
 
 /// The worker's whole retained history (500 messages / 8 MiB) reaches a new
-/// broker in lines under the bound, approval cards included; one still
-/// pending is closed (the new broker released its approval).
+/// broker in lines under the bound, approval cards included; a pending one is
+/// closed unless its approval still waits.
 #[tokio::test]
 async fn the_chat_snapshot_carries_the_whole_history_and_the_cards() {
     use crate::chat::adapter::{ApprovalCardState, LogItem};
@@ -277,7 +280,7 @@ async fn the_chat_snapshot_carries_the_whole_history_and_the_cards() {
         1,
         0,
     );
-    for i in 0..MAX_HISTORY_MESSAGES - 2 {
+    for i in 0..MAX_HISTORY_MESSAGES - 3 {
         chat.on_log(
             LogItem::UserMessage {
                 id: format!("u{i}"),
@@ -290,10 +293,12 @@ async fn the_chat_snapshot_carries_the_whole_history_and_the_cards() {
         );
     }
     chat.approval_card(card("a-done", ApprovalCardState::Denied), 6);
-    chat.approval_card(card("a-open", ApprovalCardState::Pending), 7);
+    chat.approval_card(card("a-ended", ApprovalCardState::Pending), 7);
+    chat.approval_card(card("a-open", ApprovalCardState::Pending), 8);
     let retained = chat.history(None, MAX_HISTORY_MESSAGES, MAX_HISTORY_BYTES);
     assert_eq!(retained.len(), MAX_HISTORY_MESSAGES);
-    let lines = super::super::worker::snapshot_messages(&chat, 0, true, None, Vec::new());
+    let waiting = vec!["a-open".to_string()];
+    let lines = super::super::worker::snapshot_messages(&chat, 0, true, None, Vec::new(), waiting);
     assert!(lines.len() > 1, "more than one line's worth");
     for line in &lines {
         assert!(
@@ -326,9 +331,14 @@ async fn the_chat_snapshot_carries_the_whole_history_and_the_cards() {
         state("approval-a-done"),
         Some((ApprovalCardState::Denied, None))
     );
+    // One still waits in its worker; the other ended while no broker ran.
     assert_eq!(
         state("approval-a-open"),
-        Some((ApprovalCardState::Closed, Some(CARD_RELEASED.to_string())))
+        Some((ApprovalCardState::Pending, None))
+    );
+    assert_eq!(
+        state("approval-a-ended"),
+        Some((ApprovalCardState::Closed, Some(CARD_ENDED.to_string())))
     );
     session.stop().unwrap();
 }
@@ -550,6 +560,7 @@ async fn an_oversized_snapshot_cut_makes_the_cut_turn_partial() {
             chat_v1: true,
             reason: None,
             unavailable: Vec::new(),
+            waiting: Vec::new(),
         },
         &mut pumped,
     );
@@ -611,6 +622,7 @@ async fn a_replaced_history_asks_for_its_task_marks_again() {
             chat_v1: true,
             reason: None,
             unavailable: Vec::new(),
+            waiting: Vec::new(),
         },
         &mut pumped,
     );
@@ -651,6 +663,7 @@ async fn the_workers_chat_snapshot_marks_the_chat_synced() {
             chat_v1: true,
             reason: None,
             unavailable: Vec::new(),
+            waiting: Vec::new(),
         },
         &mut pumped,
     );
@@ -717,6 +730,7 @@ async fn an_adopted_workers_owed_stop_goes_with_its_chat_snapshot() {
             chat_v1: true,
             reason: None,
             unavailable: Vec::new(),
+            waiting: Vec::new(),
         },
         &mut pumped,
     );

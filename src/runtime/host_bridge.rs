@@ -69,6 +69,7 @@ use super::worker_approvals::Event as ApprovalEvent;
 use super::worker_protocol::{Activity as WorkerActivity, ApplyOutcome, HeldRule, RuleGrant};
 use crate::app::App;
 use crate::chat::adapter::{ApprovalCard, ApprovalCardState};
+use crate::chat::approvals::shown_answers;
 use crate::chat::history::{self, Conversations, HistoryCall, HistoryKey, Opening, is_card};
 use crate::chat::session::{Out, State as ChatState, Submitted as ChatSubmitted};
 use crate::chat::wire::{self as chat_wire, ChatEnvelope, CloseReason, Inbound};
@@ -91,8 +92,8 @@ use crate::session_protocol::r9::{
     route::{RouteContact, RouteIdentity, RouteState},
 };
 use crate::session_protocol::wire::{
-    self, Activity, ApprovalCloseReason, ApprovalDecision, ApprovalRequest, Envelope,
-    FamilyMessage, Permission, ReceiptKind, ReceiptState, SessionState,
+    self, Activity, ApprovalAnswer, ApprovalCloseReason, ApprovalDecision, ApprovalRequest,
+    Envelope, FamilyMessage, Permission, ReceiptKind, ReceiptState, SessionState,
 };
 use crate::terminal_share::{FrameStream, Message as TerminalMessage};
 use crate::websocket_client::{AstationClient, AstationMessage};
@@ -2300,9 +2301,6 @@ impl HostBridge {
             } else if floor > hello {
                 let _ = session.raise_input_epoch_to(floor);
             }
-            // Approvals live in a broker's memory: this one knows none of
-            // what the worker held for the previous one, so it releases them.
-            let _ = session.known_approvals(Vec::new());
         }
         self.restore.insert(sid);
     }
@@ -3359,19 +3357,8 @@ impl HostBridge {
                 Effect::Approval {
                     request_id,
                     session_id,
-                    approval_id,
-                    decision,
-                    rule_id,
-                    message,
-                } => self.hand_off(
-                    &request_id,
-                    &session_id,
-                    &approval_id,
-                    decision,
-                    rule_id,
-                    message,
-                    cx,
-                ),
+                    answer,
+                } => self.hand_off(&request_id, &session_id, answer, cx),
                 Effect::ApprovalReleased {
                     session_id,
                     approval_id,
@@ -4561,9 +4548,11 @@ impl HostBridge {
     fn worker_approvals(&mut self, sid: &str, events: Vec<ApprovalEvent>, cx: &mut Cx) {
         for event in events {
             match event {
-                ApprovalEvent::Request { request_id, info } => {
-                    self.open_approval(sid, request_id, info, cx)
-                }
+                ApprovalEvent::Request {
+                    request_id,
+                    waited_ms,
+                    info,
+                } => self.open_approval(sid, request_id, waited_ms, info, cx),
                 ApprovalEvent::Closed { request_id, reason } => {
                     let Some(id) = self.approval_of(sid, &request_id) else {
                         continue;
@@ -4683,6 +4672,9 @@ impl HostBridge {
             rule_id: Some(rule_id),
             note: None,
             reason: None,
+            questions: None,
+            plan: None,
+            answers: None,
         };
         let Some(session) = session_of(cx, sid) else {
             return;
@@ -4797,11 +4789,14 @@ impl HostBridge {
     }
 
     /// A worker's waiting hook: opened in the host, or "no decision" at once
-    /// (an unregistered or ended session, a refusal).
+    /// (an unregistered or ended session, a refusal). The agent asked
+    /// `waited_ms` ago: the same approval for a worker's hook that waited
+    /// through a restart of the runtime.
     fn open_approval(
         &mut self,
         sid: &str,
         worker_id: String,
+        waited_ms: u64,
         info: crate::session_protocol::host::ApprovalInfo,
         cx: &mut Cx,
     ) {
@@ -4812,7 +4807,7 @@ impl HostBridge {
                 let now = self.clock.now();
                 // §R9.9: created_at (the card's and the hints') on the host
                 // clock, which moves while the machine sleeps.
-                let wall = host_now().wall_ms;
+                let wall = host_now().wall_ms.saturating_sub(waited_ms);
                 let (opened, effects) =
                     self.host
                         .open_approval_at(sid, &process_gen, info, now, wall);
@@ -4841,28 +4836,16 @@ impl HostBridge {
     }
 
     /// The host handed an answer over: to the worker's waiting hook.
-    #[allow(clippy::too_many_arguments)]
-    fn hand_off(
-        &mut self,
-        request_id: &str,
-        sid: &str,
-        approval_id: &str,
-        decision: ApprovalDecision,
-        rule_id: Option<String>,
-        message: Option<String>,
-        cx: &mut Cx,
-    ) {
+    fn hand_off(&mut self, request_id: &str, sid: &str, answer: ApprovalAnswer, cx: &mut Cx) {
+        let approval_id = &answer.approval_id.clone();
+        let decision = answer.decision;
         // The approval closed `answered_remote` in the host's same step.
         self.card_reason(approval_id, ApprovalCloseReason::AnsweredRemote);
+        let shown = answer.answers.as_deref().map(shown_answers);
         let worker_id = self.approvals.get(approval_id).map(|a| a.worker_id.clone());
         let sent = match (worker_id, session_of(cx, sid)) {
             (Some(worker_id), Some(session)) => session
-                .approval_decision(
-                    &worker_id,
-                    decision,
-                    rule_id.map(|r| (r, self.rule_grant())),
-                    message,
-                )
+                .approval_decision(&worker_id, answer, self.rule_grant())
                 .is_ok(),
             _ => false,
         };
@@ -4877,6 +4860,9 @@ impl HostBridge {
         }
         if let Some(open) = self.approvals.get_mut(approval_id) {
             open.receipt = Some(request_id.to_string());
+            if let Some(card) = open.card.as_mut() {
+                card.answers = shown;
+            }
         }
         let state = match decision {
             ApprovalDecision::AllowOnce => ApprovalCardState::Allowed,
@@ -4912,6 +4898,9 @@ impl HostBridge {
                 rule_id: None,
                 note: None,
                 reason: None,
+                questions: request.questions.clone(),
+                plan: request.plan.clone(),
+                answers: None,
             };
             self.card(
                 &request.approval_id,
@@ -4923,8 +4912,9 @@ impl HostBridge {
         if self.list_pinned() {
             // r9 (§R9.9): never the tool or summary in clear to the relay,
             // only hints sealed per control device, signed with the host
-            // channel key (`r9::push`).
-            let wait_ms = timeout * 1000;
+            // channel key (`r9::push`). A hint ends before the card of an
+            // agent that waits longer than a hint may last.
+            let wait_ms = (timeout * 1000).min(atem_client::push::MAX_HINT_LIFETIME_MS);
             self.r9_call(|r9, parts| r9.approval_opened(&request, wait_ms, parts));
         }
     }
@@ -4981,6 +4971,9 @@ impl HostBridge {
             return;
         }
         card.state = state;
+        if state != ApprovalCardState::Answered {
+            card.answers = None;
+        }
         let Some(sid) = self.approvals.get(approval_id).map(|a| a.sid.clone()) else {
             return;
         };
@@ -4992,12 +4985,6 @@ impl HostBridge {
         };
         let out = session.approval_card(card, wall_ms() as i64);
         self.broadcast_to(&sid, &out, None, true, cx);
-    }
-
-    /// The approvals this bridge holds open (tests).
-    #[cfg(test)]
-    pub(super) fn open_approvals(&self) -> Vec<String> {
-        self.approvals.keys().cloned().collect()
     }
 
     // ── Frames ──

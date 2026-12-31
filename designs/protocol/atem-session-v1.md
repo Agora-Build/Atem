@@ -717,38 +717,56 @@ lease (appendix §G).
 | `accepted` | admitted and durable (§6) |
 | `executing` | durable, then the approval closes for every attachment with `control` (`approval_closed{answered_remote}`, push resolved) and the decision is handed to the agent's waiting prompt |
 | `completed` | the agent reported it applied the decision |
-| `rejected` | the approval closed before the hand-off (e.g. an `accepted` answer after a restart: approvals don't survive one), or the decision could not be handed over |
+| `rejected` | the approval closed before the hand-off, the runtime restarted before it, or the decision could not be handed over |
 | `outcome_unknown` | the terminal's answer and the remote answer crossed (`detail:"the terminal answered too; which answer won is unknown"`), the agent ended (`"agent exited"`), or it never confirmed (`"the agent did not confirm the decision"`) |
 
+- **How long it waits.** Claude's request 24 h: its dialog stands in the
+  terminal beside the card all that time. Codex's 300 s: it shows its dialog
+  only afterwards. An answer in the last seconds is `rejected`.
 - **Closing without the remote answer** (`approval_closed`, the card goes
   away, push resolved): `answered_terminal` (answered in the agent's own
-  prompt first; the agents name no call in their permission request, so a
-  tool result never ends a wait: Atem learns it when the local user presses
-  the prefix, then `a`, from a dismissal, or when Claude's main agent, whose
-  call it was, finishes its turn), `interrupted` (Esc in Codex, or the hook was
-  killed), `timed_out`
-  (the hook's limit), `released` (Atem gave the prompt back to the agent:
+  prompt first, below), `interrupted` (Esc, or the hook was killed),
+  `timed_out` (the wait above), `released` (Atem gave the prompt back to the agent:
   input reached a Codex session, which hides its prompt while the hook
   waits, so any input — local, or the lease holder's — first answers the
   hook "no decision"; that input is consumed, never written, since the user
   never saw the dialog it brings back: a remote `input` is answered
   `written` with an error, a prompt or interrupt is `rejected`, and input
   after it is consumed too while the released hooks still run, at most
-  500 ms; or the runtime restarted), `process_ended` (the process
+  500 ms; or the runtime of a Codex session ended; or the host got another
+  identity), `process_ended` (the process
   exited, was replaced, or the session closed or was removed).
   `answered_remote` is the host's own reason; the runtime reports the
   others.
+- **Answered in the terminal.** The agents name no call in their permission
+  request, so a permission's tool result ends no wait. Atem learns of the
+  answer:
+  - from the local user: the prefix, then `a`;
+  - in Codex from a dismissal ([agent-chat-host.md](../agent-chat-host.md),
+    "Status");
+  - from Claude's screen: a dialog stands in the place of its input box. Once a
+    dialog was up and the input box has been back for 2 s, every request that
+    waited while it was up is over, whatever ended it: a yes, a no, a no with
+    words, Ctrl+C, `/clear`, a turn stopped from an app;
+  - from the result of a question or a plan, which closes its card at once;
+  - when Claude's main agent, whose call it was, finishes its turn.
+
+  When several dialogs of Claude follow one another (its subagents' ones), the
+  card of one answered in the terminal closes when none is up any more. So a
+  card may close late. It never closes while its dialog waits.
 - **A takeover keeps the approval**: it moves the lease, and the approval stays
   pending.
 - **Hand-off deadline.** A handed-off answer the agent hasn't confirmed
-  within 630 s (above Claude Code's 600 s hook timeout) becomes
+  within 630 s becomes
   `outcome_unknown` ("the agent did not confirm the decision"), which frees
   its in-flight slot. A decision that could not be handed over (`rejected`)
   also releases the waiting prompt ("no decision").
-- **Broker restart.** Approvals live in the broker's memory only. After a
-  restart the broker tells each adopted worker which approvals it knows
-  (none), so the worker answers "no decision" to every waiting hook, and an
-  `accepted` answer is `rejected` (the approval closed before the hand-off).
+- **Restart of the runtime.** Claude's dialog doesn't depend on the runtime, so
+  its request waits on in the session's worker. The new runtime opens it again
+  as the same approval, with its `approval_id`, `created_at` and card. A card
+  whose request ended meanwhile is `closed`. A Codex request gets "no decision"
+  when the runtime ends, and Codex shows its dialog. An `accepted` answer that
+  wasn't handed over is `rejected`; the card can be answered again.
 - A later answer to a closed approval is `stale_target` and is never applied;
   a duplicate of the answer that was handed over returns its receipt.
 - Local input to Claude needs no release (its dialog stays visible; first
@@ -4272,9 +4290,11 @@ Open envelope (signed by `host_channel_key`):
   dominates it: once a resolved is accepted, an open for that approval
   is ignored, whatever order they arrive in.
 - `created_at` is the approval's creation on Atem's clock and
-  `expires_at` = `created_at` + the hook's wait (Claude 600 s, Codex
-  300 s); both immutable: retries and reconnects resend the same signed
-  bytes.
+  `expires_at` = `created_at` + the approval's wait (§6a), at most the
+  900 000 ms a hint may last; both immutable: retries and reconnects resend the
+  same signed bytes. An approval that waits longer lives on without push: one
+  closed after `expires_at + 300 000` gets no resolved hint, so a notification
+  may linger, and a tap on it gets `stale_target`.
 - **Identity** of a hint or seen: `(account_id, genesis_hash, host_id,
   host_trust_gen, session_id, process_gen, approval_id)`, plus `state`
   and `recipient.device_id` for a hint and `device_id` for a seen. Every
@@ -4586,8 +4606,11 @@ accepted, idempotent, pending, ignored or refused. Atem keeps every
 unacknowledged hint and seen of a live approval in memory and resends the same
 bytes every 10 s and at each link reconnect until acknowledged, the approval
 closes and its resolved hint is acknowledged, or the approval's `expires_at +
-300 000` passes. A broker restart ends the approvals (§G) and with them the
-resends; the relay's own guard (below) bounds what it still sends.
+300 000` passes. A broker restart ends the resends. Claude's approvals wait on
+over it (§6a): the new broker signs new open hints for them, with the
+`created_at` they were asked at, and the relay takes one only where it holds
+none of that identity and within its skew bound. The relay's own guard (below)
+bounds what it still sends of the others.
 
 Every relay message on Atem's link, in either direction, is at most
 262 144 bytes (256 KiB) as sent: Atem splits the hints due together over

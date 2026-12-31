@@ -160,6 +160,7 @@ fn a_held_host_signs_no_push_hint() {
         tool: "Bash".into(),
         summary: "ls".into(),
         always_rules: Vec::new(),
+        ..Default::default()
     };
     let (opened, fx) =
         rig.rt

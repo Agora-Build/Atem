@@ -171,20 +171,7 @@ fn part_bytes(part: &Part) -> usize {
         + match part {
             Part::Text { markdown, .. } => PART_OVERHEAD + markdown.len(),
             Part::Tool { name, summary, .. } => PART_OVERHEAD + name.len() + summary.len(),
-            Part::Approval(card) => {
-                let rules: usize = card
-                    .always_rules
-                    .iter()
-                    .map(|r| r.rule_id.len() + r.label.len() + r.scope.len())
-                    .sum();
-                CARD_OVERHEAD
-                    + card.approval_id.len()
-                    + card.tool.len()
-                    + card.summary.len()
-                    + rules
-                    + card.rule_id.as_ref().map_or(0, String::len)
-                    + card.note.as_ref().map_or(0, String::len)
-            }
+            Part::Approval(card) => CARD_OVERHEAD + card.bytes(),
         }
 }
 
@@ -1303,9 +1290,10 @@ impl ChatSession {
         true
     }
 
-    /// Every card still `pending` becomes `closed` with `note` (a broker
-    /// restart released its approval): the changed messages.
-    pub fn close_pending_cards(&mut self, note: &str) -> Vec<ChatMessage> {
+    /// Every card still `pending`, but those of the approvals `waiting`,
+    /// becomes `closed` with `note` (it ended while no broker ran): the changed
+    /// messages.
+    pub fn close_pending_cards(&mut self, waiting: &[String], note: &str) -> Vec<ChatMessage> {
         let mut changed = Vec::new();
         for m in self.history.iter_mut() {
             let old = m.bytes();
@@ -1313,6 +1301,7 @@ impl ChatSession {
             for part in m.parts.iter_mut() {
                 if let Part::Approval(card) = part
                     && card.state == crate::chat::adapter::ApprovalCardState::Pending
+                    && !waiting.contains(&card.approval_id)
                 {
                     card.state = crate::chat::adapter::ApprovalCardState::Closed;
                     card.note = Some(note.to_string());
@@ -2995,6 +2984,9 @@ mod tests {
             rule_id: None,
             note: None,
             reason: None,
+            questions: None,
+            plan: None,
+            answers: None,
         };
         let Out::Message(first) = s.approval_card(card(ApprovalCardState::Pending), 5) else {
             panic!()
@@ -3016,6 +3008,28 @@ mod tests {
             cards[0].parts,
             vec![Part::Approval(card(ApprovalCardState::Denied))]
         );
+        // What ended while no runtime ran is closed; what still waits isn't.
+        for id in ["a2", "a3"] {
+            let approval_id = id.into();
+            let pending = card(ApprovalCardState::Pending);
+            s.approval_card(
+                ApprovalCard {
+                    approval_id,
+                    ..pending
+                },
+                9,
+            );
+        }
+        let changed = s.close_pending_cards(&["a3".into()], "gone");
+        let [message] = &changed[..] else {
+            panic!("{changed:?}")
+        };
+        assert_eq!(message.message_id, "approval-a2");
+        let Part::Approval(closed) = &message.parts[0] else {
+            panic!()
+        };
+        assert_eq!(closed.state, ApprovalCardState::Closed);
+        assert_eq!(closed.note.as_deref(), Some("gone"));
     }
 
     #[test]
@@ -5488,6 +5502,9 @@ mod tests {
             rule_id: None,
             note: None,
             reason: None,
+            questions: None,
+            plan: None,
+            answers: None,
         };
         s.approval_card(card(ApprovalCardState::Pending), 5);
         moved(&s, "a card");

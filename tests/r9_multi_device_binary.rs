@@ -7,7 +7,9 @@
 //! (the genesis member, labelled `direct`), a phone
 //! (native, through the relay), a bot (a service with `prompt` and `view`
 //! only) and a browser (a phone-issued `view` grant). Also a device's
-//! commands of the agent's own and the menu one opens.
+//! commands of the agent's own and the menu one opens, and Claude's questions
+//! and plans: answered from an app and in the terminal, and over a restart of
+//! the runtime.
 #![cfg(target_os = "linux")]
 
 mod support;
@@ -109,6 +111,13 @@ impl Rig {
         });
     }
 
+    /// Ends the runtime. Its workers go on.
+    fn stop(&mut self) {
+        let mut child = self.runtime.take().unwrap();
+        child.kill().unwrap();
+        child.wait().unwrap();
+    }
+
     fn runtime_log(&self) -> String {
         std::fs::read_to_string(self.sandbox.dir.path().join("runtime.log")).unwrap_or_default()
     }
@@ -171,11 +180,39 @@ fn agent_input(fake: &Path, text: &str) {
 
 /// The fake agent's next tool call `n` needing permission.
 fn ask(fake: &Path, n: u32) {
-    let request = json!({"tool_name": "Bash",
-        "tool_input": {"command": "npm test", "description": "run the tests"}});
+    let input = json!({"command": "npm test", "description": "run the tests"});
+    ask_for(fake, n, "Bash", input);
+}
+
+/// The fake agent's next call `n`, of `tool`.
+fn ask_for(fake: &Path, n: u32, tool: &str, input: Value) {
+    let request = json!({"tool_name": tool, "tool_input": input});
     let tmp = fake.join(format!("tmp-ask-{n}"));
     std::fs::write(&tmp, request.to_string()).unwrap();
     std::fs::rename(&tmp, fake.join(format!("ask-{n}.json"))).unwrap();
+}
+
+/// Claude's question `n`: one drink, and what goes in it.
+fn ask_tea(fake: &Path, n: u32) {
+    let options = |labels: &[&str]| -> Vec<Value> {
+        let option = |l: &&str| json!({"label": l, "description": format!("Pick {l}")});
+        labels.iter().map(option).collect()
+    };
+    let questions = json!([
+        {"header": "Drink", "question": "Tea or coffee?", "multiSelect": false,
+         "options": options(&["Tea", "Coffee"])},
+        {"header": "Add-ins", "question": "What goes in it?", "multiSelect": true,
+         "options": options(&["Milk", "Sugar", "Lemon"])}]);
+    ask_for(fake, n, "AskUserQuestion", json!({"questions": questions}));
+}
+
+/// The decision that the fake agent's hook `n` printed.
+fn decided(fake: &Path, n: u32) -> Value {
+    let path = fake.join(format!("answer-{n}.json"));
+    let read = || std::fs::read(&path).ok().filter(|b| !b.is_empty());
+    within("the hook's answer", || read().is_some());
+    let printed: Value = serde_json::from_slice(&read().unwrap()).unwrap();
+    printed["hookSpecificOutput"]["decision"].clone()
 }
 
 fn mac() -> Identity {
@@ -330,6 +367,42 @@ impl Dev {
         self.wait(router, |v| v["op"] == "lease" || v["op"] == "error")
     }
 
+    /// Answers the approval `ap` with `answer`: the submission's request id.
+    fn answer(&mut self, router: &mut Router, sid: &str, ap: &str, mut answer: Value) -> String {
+        answer["approval_id"] = json!(ap);
+        let request_id = uuid();
+        self.send(
+            router,
+            json!({"type": "session", "data": {"v": 1, "op": "submit", "id": uuid(),
+                "binding": self.read(sid), "kind": "approval", "request_id": request_id,
+                "payload": answer}}),
+        );
+        request_id
+    }
+
+    /// The approval of the agent's next request.
+    fn asked(&mut self, router: &mut Router) -> Value {
+        self.wait(router, |v| v["op"] == "approval_request")
+    }
+
+    /// The chat's card of the approval `ap`, once its state is `state`.
+    fn card(&mut self, router: &mut Router, ap: &str, state: &str) -> Value {
+        let card = self.wait(router, |v| {
+            v["op"] == "message"
+                && v["parts"][0]["approval_id"] == ap
+                && v["parts"][0]["state"] == state
+        });
+        card["parts"][0].clone()
+    }
+
+    /// Why the approval `ap` closed.
+    fn closed(&mut self, router: &mut Router, ap: &str) -> String {
+        let closed = self.wait(router, |v| {
+            v["op"] == "approval_closed" && v["approval_id"] == ap
+        });
+        closed["reason"].as_str().unwrap().to_string()
+    }
+
     /// Subscribes to `sid`'s terminal: the stream id.
     fn subscribe(&mut self, router: &mut Router, sid: &str, pg: &str) -> Value {
         self.send(
@@ -364,7 +437,7 @@ impl Dev {
     }
 
     /// Opens a chat-v1 conversation on `sid` and waits until its agent is
-    /// ready (the fake's SessionStart was seen).
+    /// ready (the fake's SessionStart was seen), or works on a question.
     fn open_chat(&mut self, router: &mut Router, sid: &str) -> String {
         let deadline = Instant::now() + WAIT;
         loop {
@@ -380,7 +453,8 @@ impl Dev {
                     && v["conversationId"] == c.as_str()
                     && (v["op"] == "opened" || v["op"] == "error")
             });
-            if reply["op"] == "opened" && reply["status"]["state"] == "ready" {
+            let state = reply["status"]["state"].as_str();
+            if reply["op"] == "opened" && matches!(state, Some("ready" | "working")) {
                 return conversation;
             }
             assert!(
@@ -657,6 +731,247 @@ fn a_phones_commands_run_and_their_menu_is_closed_while_the_turn_goes_on() {
             ("/context all", true)
         ]
     );
+}
+
+/// A rig whose fake agent draws its input box, with the service `svc-picks`,
+/// which may answer approvals and send no prompt.
+fn asking_rig() -> (Rig, String, PathBuf) {
+    let rig = Rig::with(|log| {
+        let until = r9log::host_now().wall_ms + 3_600_000;
+        log.add_service("svc-picks", &[HOST], None, &["approval", "view"], until);
+    });
+    let control = rig.sandbox.dir.path().join("fake");
+    std::fs::create_dir_all(&control).unwrap();
+    for name in ["box", "queue"] {
+        std::fs::write(control.join(name), "").unwrap();
+    }
+    let (sid, fake) = rig.agent();
+    (rig, sid, fake)
+}
+
+/// A device on `sid`, with a chat.
+fn on(router: &mut Router, log: &TestLog, name: &str, who: &Identity, sid: &str) -> Dev {
+    next_init();
+    let mut d = Dev::connect(router, name, "relay", log, who);
+    d.list(router, sid);
+    d.open_chat(router, sid);
+    d
+}
+
+/// Claude's question (session-v1 §6a "Questions and plans"): every device that
+/// may answer has it, in the chat too; a message waits for it; the first answer
+/// wins and reaches Claude in its own words; own words need `prompt`.
+#[test]
+fn a_question_is_answered_from_an_app() {
+    let (rig, sid, fake) = asking_rig();
+    let mut router = Router::new(&rig.astation);
+    let log = &rig.log;
+    let picks = Identity::service("svc-picks", auth("svc-picks"));
+    let mut m = on(&mut router, log, "mac", &mac(), &sid);
+    let mut p = on(&mut router, log, "phone", &phone(), &sid);
+    let mut s = on(&mut router, log, "picks", &picks, &sid);
+    let prompt = |d: &mut Dev, router: &mut Router, text: &str| {
+        let request_id = uuid();
+        d.send(
+            router,
+            json!({"type": "session", "data": {"v": 1, "op": "submit", "id": uuid(),
+                "binding": d.read(&sid), "kind": "prompt", "request_id": request_id,
+                "acquire": true, "deliver": "queue", "payload": {"text": text}}}),
+        );
+        request_id
+    };
+    prompt(&mut p, &mut router, "go");
+    p.wait(&mut router, |v| v["op"] == "message" && v["role"] == "user");
+
+    ask_tea(&fake, 1);
+    let request = m.asked(&mut router);
+    let ap = request["approval_id"].as_str().unwrap().to_string();
+    assert_eq!(request["tool"], "AskUserQuestion");
+    assert_eq!(request["summary"], "Tea or coffee?");
+    assert_eq!(request["always_rules"], json!([]));
+    let questions = &request["questions"];
+    assert_eq!(questions[0]["header"], "Drink");
+    assert_eq!(questions[0]["options"][1]["label"], "Coffee");
+    assert_eq!(questions[1]["multi_select"], true);
+    for d in [&mut p, &mut s] {
+        assert_eq!(d.asked(&mut router)["questions"], *questions);
+        assert_eq!(d.card(&mut router, &ap, "pending")["questions"], *questions);
+    }
+
+    // It takes no chat message as its answer.
+    let waits = prompt(&mut p, &mut router, "Hurry");
+    let why = json!({"n": 1, "reason": "question"});
+    p.wait(&mut router, |v| v["op"] == "status" && v["waiting"] == why);
+
+    let answers = |text: &str| {
+        json!({"decision": "answer",
+            "answers": [{"options": [1]}, {"options": [0, 2], "text": text}]})
+    };
+    s.answer(&mut router, &sid, &ap, answers("and honey"));
+    let refused = s.wait(&mut router, |v| v["op"] == "error");
+    assert_eq!(refused["code"], "invalid_request", "{refused}");
+    assert_eq!(refused["detail"], "own words need the prompt permission");
+    m.answer(&mut router, &sid, &ap, json!({"decision": "allow_once"}));
+    let refused = m.wait(&mut router, |v| v["op"] == "error");
+    assert_eq!(refused["code"], "invalid_request", "{refused}");
+
+    // Two at once: one of them.
+    let given = p.answer(&mut router, &sid, &ap, answers("and honey"));
+    m.answer(&mut router, &sid, &ap, answers("and salt"));
+    let late = m.wait(&mut router, |v| v["op"] == "error");
+    assert_eq!(late["code"], "stale_target", "{late}");
+    let told = decided(&fake, 1);
+    assert_eq!(told["behavior"], "allow");
+    assert_eq!(
+        told["updatedInput"]["answers"],
+        json!({"Tea or coffee?": "Coffee", "What goes in it?": "Milk, Lemon, and honey"})
+    );
+    p.wait(&mut router, |v| {
+        v["op"] == "receipt" && v["request_id"] == given.as_str() && v["state"] == "completed"
+    });
+    let shown = json!([{"options": [1]}, {"options": [0, 2], "text": "and honey"}]);
+    for d in [&mut m, &mut p, &mut s] {
+        assert_eq!(d.closed(&mut router, &ap), "answered_remote");
+        let card = d.card(&mut router, &ap, "answered");
+        assert_eq!(card["answers"], shown, "{card}");
+    }
+    // Then the message goes, and Claude works on.
+    p.wait(&mut router, |v| {
+        v["op"] == "receipt" && v["request_id"] == waits.as_str() && v["state"] == "completed"
+    });
+    agent_input(&fake, "Hurry");
+    let events = std::fs::read_to_string(fake.join("events")).unwrap();
+    assert!(!events.contains("into the question"), "{events}");
+
+    // One without own words, from the service; and one nobody wants to answer.
+    ask_tea(&fake, 2);
+    let ap = s.asked(&mut router)["approval_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let plain = json!({"decision": "answer", "answers": [{"options": [0]}, {"options": [1]}]});
+    s.answer(&mut router, &sid, &ap, plain);
+    let told = decided(&fake, 2);
+    assert_eq!(
+        told["updatedInput"]["answers"],
+        json!({"Tea or coffee?": "Tea", "What goes in it?": "Sugar"})
+    );
+    ask_tea(&fake, 3);
+    let ap = s.asked(&mut router)["approval_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    s.answer(&mut router, &sid, &ap, json!({"decision": "deny"}));
+    assert_eq!(decided(&fake, 3)["behavior"], "deny");
+    s.card(&mut router, &ap, "denied");
+}
+
+/// Claude's plan: refused with what to change, then the next one gets a yes,
+/// with the plan as Claude wrote it.
+#[test]
+fn a_plan_is_changed_and_then_approved_from_an_app() {
+    let (rig, sid, fake) = asking_rig();
+    let mut router = Router::new(&rig.astation);
+    let mut p = on(&mut router, &rig.log, "phone", &phone(), &sid);
+    let plan = |file: &str| json!({"plan": format!("# Make {file}\n\n1. Write it."), "planFilePath": "/tmp/plan.md"});
+    ask_for(&fake, 1, "ExitPlanMode", plan("tea.txt"));
+    let request = p.asked(&mut router);
+    let ap = request["approval_id"].as_str().unwrap();
+    assert_eq!(request["plan"], plan("tea.txt")["plan"]);
+    assert_eq!(request["summary"], "# Make tea.txt");
+    let wish = json!({"decision": "deny", "message": "Name it water.txt"});
+    p.answer(&mut router, &sid, ap, wish);
+    agent_event(&fake, "answer 1 deny Name it water.txt");
+    p.card(&mut router, ap, "denied");
+
+    ask_for(&fake, 2, "ExitPlanMode", plan("water.txt"));
+    let request = p.asked(&mut router);
+    let ap = request["approval_id"].as_str().unwrap();
+    p.answer(&mut router, &sid, ap, json!({"decision": "allow_once"}));
+    let yes = json!({"behavior": "allow", "updatedInput": plan("water.txt")});
+    assert_eq!(decided(&fake, 2), yes);
+    assert_eq!(p.card(&mut router, ap, "allowed")["plan"], request["plan"]);
+    let events = std::fs::read_to_string(fake.join("events")).unwrap();
+    assert!(!events.contains("bare"), "{events}");
+}
+
+/// However a dialog of Claude's ends in the terminal, its card goes within
+/// seconds, and an answer after it is late.
+#[test]
+fn a_card_closes_with_its_dialog_in_the_terminal() {
+    let (rig, sid, fake) = asking_rig();
+    let mut router = Router::new(&rig.astation);
+    let mut p = on(&mut router, &rig.log, "phone", &phone(), &sid);
+    let ends = [
+        ("AskUserQuestion", "terminal-yes", "answered_terminal"),
+        ("ExitPlanMode", "terminal-yes", "answered_terminal"),
+        ("ExitPlanMode", "terminal-no", "answered_terminal"),
+        ("AskUserQuestion", "terminal-esc", "interrupted"),
+        ("Bash", "terminal-no", "answered_terminal"),
+        ("Bash", "terminal-esc", "interrupted"),
+    ];
+    for (i, (tool, end, reason)) in ends.into_iter().enumerate() {
+        let n = i as u32 + 1;
+        match tool {
+            "AskUserQuestion" => ask_tea(&fake, n),
+            "ExitPlanMode" => ask_for(&fake, n, tool, json!({"plan": "Make tea."})),
+            _ => ask(&fake, n),
+        }
+        let request = p.asked(&mut router);
+        let ap = request["approval_id"].as_str().unwrap();
+        // The dialog is on the screen for longer than the worker's pass.
+        std::thread::sleep(Duration::from_millis(500));
+        let ended = Instant::now();
+        std::fs::write(fake.join(format!("{end}-{n}")), "").unwrap();
+        assert_eq!(p.closed(&mut router, ap), reason, "{tool} {end}");
+        assert!(ended.elapsed() < Duration::from_secs(8), "{tool} {end}");
+        p.answer(&mut router, &sid, ap, json!({"decision": "deny"}));
+        let late = p.wait(&mut router, |v| v["op"] == "error");
+        assert_eq!(late["code"], "stale_target", "{late}");
+    }
+}
+
+/// Claude waits a day for an answer, whatever the runtime does: after a restart
+/// it is the same approval with the same card, and an answer reaches Claude. One
+/// that ended meanwhile is closed, and the chat still has the answers given.
+#[test]
+fn a_question_outlives_a_restart_of_the_runtime() {
+    let (mut rig, sid, fake) = asking_rig();
+    let ask = |router: &mut Router, p: &mut Dev, n: u32| {
+        ask_tea(&fake, n);
+        p.asked(router)
+    };
+    let id = |request: &Value| request["approval_id"].as_str().unwrap().to_string();
+    let answer = json!({"decision": "answer", "answers": [{"options": [0]}, {"options": [1]}]});
+    let mut router = Router::new(&rig.astation);
+    let mut p = on(&mut router, &rig.log, "phone", &phone(), &sid);
+    let first = id(&ask(&mut router, &mut p, 1));
+    p.answer(&mut router, &sid, &first, answer.clone());
+    decided(&fake, 1);
+    p.card(&mut router, &first, "answered");
+    let second = ask(&mut router, &mut p, 2);
+    let third = id(&ask(&mut router, &mut p, 3));
+
+    drop(router);
+    rig.stop();
+    std::fs::write(fake.join("kill-3"), "").unwrap();
+    agent_event(&fake, "answer 3 none");
+    rig.start();
+    let mut router = Router::new(&rig.astation);
+    let mut p = on(&mut router, &rig.log, "phone", &phone(), &sid);
+    let again = p.asked(&mut router);
+    assert_eq!(again["approval_id"], second["approval_id"]);
+    assert_eq!(again["questions"], second["questions"]);
+    let at = |request: &Value| request["created_at"].as_u64().unwrap();
+    assert!(at(&again).abs_diff(at(&second)) < 1_000, "{again} {second}");
+    let card = p.card(&mut router, &first, "answered");
+    assert_eq!(card["answers"], answer["answers"]);
+    p.card(&mut router, &third, "closed");
+    let second = id(&second);
+    p.card(&mut router, &second, "pending");
+    p.answer(&mut router, &sid, &second, answer.clone());
+    assert_eq!(decided(&fake, 2)["behavior"], "allow");
+    p.card(&mut router, &second, "answered");
 }
 
 /// R9.10 takeover: the phone's plain acquire is `lease_held`; a confirmed
@@ -1522,9 +1837,7 @@ fn a_phones_file_survives_a_cut_and_goes_with_its_prompt() {
     // own record.
     for removed in [false, true] {
         drop(router);
-        let mut child = rig.runtime.take().unwrap();
-        child.kill().unwrap();
-        child.wait().unwrap();
+        rig.stop();
         if removed {
             std::fs::remove_dir_all(place.parent().unwrap()).unwrap();
         }

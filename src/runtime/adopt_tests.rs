@@ -750,6 +750,7 @@ async fn approval_request(handle: &mut WorkerHandle, seq: u64) -> String {
             tool,
             summary,
             always_rules,
+            ..
         } => {
             assert_eq!(tool, "Bash");
             assert_eq!(
@@ -767,14 +768,21 @@ async fn approval_request(handle: &mut WorkerHandle, seq: u64) -> String {
 async fn a_codex_hook_waits_for_the_brokers_decision() {
     let (running, mut handle) = start_approving().await;
     let id = approval_request(&mut handle, 1).await;
-    handle
-        .approval_decision(
-            &id,
-            crate::session_protocol::wire::ApprovalDecision::Deny,
-            None,
-            Some("not on prod".into()),
-        )
-        .unwrap();
+    let answer = |decision, message: Option<&str>| crate::session_protocol::wire::ApprovalAnswer {
+        approval_id: String::new(),
+        decision,
+        rule_id: None,
+        message: message.map(str::to_string),
+        answers: None,
+    };
+    let grant = super::super::worker_protocol::RuleGrant {
+        account_id: "acct".into(),
+        atem_device_id: "dev".into(),
+        host_trust_gen: 1,
+    };
+    use crate::session_protocol::wire::ApprovalDecision;
+    let deny = answer(ApprovalDecision::Deny, Some("not on prod"));
+    handle.approval_decision(&id, deny, grant.clone()).unwrap();
     let mut applied = false;
     let mut printed = false;
     let mut all = String::new();
@@ -796,14 +804,8 @@ async fn a_codex_hook_waits_for_the_brokers_decision() {
     })
     .await;
     // A late answer to the same request is refused.
-    handle
-        .approval_decision(
-            &id,
-            crate::session_protocol::wire::ApprovalDecision::AllowOnce,
-            None,
-            None,
-        )
-        .unwrap();
+    let allow = answer(ApprovalDecision::AllowOnce, None);
+    handle.approval_decision(&id, allow, grant).unwrap();
     until(&mut handle, |m| {
         matches!(
             m,
@@ -818,16 +820,10 @@ async fn a_codex_hook_waits_for_the_brokers_decision() {
 }
 
 #[tokio::test]
-async fn input_to_codex_and_adoption_give_no_decision() {
+async fn input_to_codex_gives_no_decision() {
     let (running, mut handle) = start_approving().await;
     let id = approval_request(&mut handle, 1).await;
     handle.write_until(9, b"x", 0, None, true).unwrap();
-    let seen = until(&mut handle, has_output("hook-done")).await;
-    assert!(!output_text(&seen).contains("behavior"));
-    // The next one: a broker that knows only other approvals (adoption).
-    let id2 = approval_request(&mut handle, 2).await;
-    assert_ne!(id, id2);
-    handle.known_approvals(vec!["other".into()]).unwrap();
     let seen = until(&mut handle, has_output("hook-done")).await;
     assert!(!output_text(&seen).contains("behavior"));
     // No decision was handed over. Closing the reported request `released`
@@ -837,7 +833,7 @@ async fn input_to_codex_and_adoption_give_no_decision() {
         seen.iter().all(|m| match m {
             WorkerMsg::ApprovalApplied { .. } => false,
             WorkerMsg::ApprovalClosed { request_id, reason } =>
-                (*request_id == id || *request_id == id2)
+                *request_id == id
                     && *reason == crate::session_protocol::wire::ApprovalCloseReason::Released,
             _ => true,
         }),

@@ -857,13 +857,15 @@ fn fence_error(reason: FenceReason) -> SessionError {
     }
 }
 
-/// The detail of a `deny` whose text its principal may not send: the text
-/// needs `prompt` (session-v1 §G, "`message` needs `prompt`").
+/// The details of an approval's answer whose text its principal may not send:
+/// the text needs `prompt` (session-v1 §G, "Own words need `prompt`").
 const DETAIL_DENY_TEXT: &str = "deny text needs the prompt permission";
+const DETAIL_OWN_WORDS: &str = "own words need the prompt permission";
 
-/// The `message` of a `deny` approval answer in a session-v1 `submit` of
-/// kind `approval` or a chat-v1 `submit` with `approval`, as received.
-fn deny_text_of<'a>(family: &str, data: &'a Value) -> Option<&'a Value> {
+/// Why an approval's answer needs `prompt`, in a session-v1 `submit` of kind
+/// `approval` or a chat-v1 `submit` with `approval`, as received: the `message`
+/// of a `deny`, or a `text` in the `answers` to a question.
+fn own_words(family: &str, data: &Value) -> Option<&'static str> {
     let answer = match family {
         "session"
             if data.get("op").and_then(Value::as_str) == Some("submit")
@@ -876,10 +878,17 @@ fn deny_text_of<'a>(family: &str, data: &'a Value) -> Option<&'a Value> {
         }
         _ => return None,
     };
-    if answer.get("decision").and_then(Value::as_str) != Some("deny") {
-        return None;
+    let given = |of: &Value, field: &str| of.get(field).is_some_and(|v| !v.is_null());
+    match answer.get("decision")?.as_str()? {
+        "deny" => given(answer, "message").then_some(DETAIL_DENY_TEXT),
+        "answer" => {
+            let mut answers = answer.get("answers")?.as_array()?.iter();
+            answers
+                .any(|a| given(a, "text"))
+                .then_some(DETAIL_OWN_WORDS)
+        }
+        _ => None,
     }
-    answer.get("message").filter(|m| !m.is_null())
 }
 
 /// The family error of a terminal-v1 or chat-v1 request (their r8 shapes).
@@ -2554,11 +2563,14 @@ impl R9Host {
             return Vec::new();
         }
         // Owner decision 2026-11-08 (#129): a deny's text reaches the agent
-        // as the denial reason, so only a principal that also holds
-        // `prompt` may attach one. Refused, not dropped, after the op
-        // scope check; nothing is recorded and the approval stays pending.
-        if deny_text_of(&family, &data).is_some() && !authority.allows(Need::Op(Op::Prompt)) {
-            refuse(self, code::INVALID_REQUEST, Some(DETAIL_DENY_TEXT));
+        // as the denial reason, and own words in an answer as the person's, so
+        // only a principal that also holds `prompt` may attach them. Refused,
+        // not dropped, after the op scope check; nothing is recorded and the
+        // approval stays pending.
+        if let Some(why) = own_words(&family, &data)
+            && !authority.allows(Need::Op(Op::Prompt))
+        {
+            refuse(self, code::INVALID_REQUEST, Some(why));
             return Vec::new();
         }
         if family == "session" {
@@ -3407,7 +3419,7 @@ impl R9Host {
     /// An approval opened (`Effect::PushApproval`): its open hints, sealed
     /// per recipient. `created_at` is the `approval_request`'s (one clock
     /// for the card and the hint), `expires_at` = `created_at` + `wait_ms`
-    /// (the hook's wait: Claude 600 s, Codex 300 s).
+    /// (the hook's wait, at most what a hint may last).
     pub fn approval_opened<J: Journal>(
         &mut self,
         request: &r8::ApprovalRequest,

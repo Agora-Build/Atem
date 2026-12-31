@@ -158,7 +158,7 @@ pub fn event_command(dir: &Path, event: &str) -> String {
 
 /// Write `dir/settings.json` (0600) registering the hook for every event,
 /// and with `approvals` the approval hook (`chat::approvals`, installed in
-/// `dir`): the `PermissionRequest` hook (600 s) and, on `PostToolUse`, its
+/// `dir`): the `PermissionRequest` hook (a day) and, on `PostToolUse`, its
 /// note that a tool ran (a prompt answered in the terminal). Without
 /// (`[claude] approvals_hook = false`) Claude's prompts stay in its terminal.
 /// The files a device sends beside a prompt (`files`, the session's folder of
@@ -322,7 +322,7 @@ mod tests {
         );
         let perm = &v["hooks"]["PermissionRequest"][0];
         assert_eq!(perm["matcher"], "");
-        assert_eq!(perm["hooks"][0]["timeout"], 600);
+        assert_eq!(perm["hooks"][0]["timeout"], 86_400);
         assert_eq!(
             perm["hooks"][0]["command"],
             crate::chat::approvals::claude_command(&dir).as_str()

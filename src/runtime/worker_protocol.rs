@@ -13,6 +13,7 @@ use crate::runtime::protocol::LaunchEnv;
 use crate::session_protocol::wire::{
     AlwaysRule, ApprovalCloseReason, ApprovalDecision, MAX_APPROVAL_MESSAGE_BYTES,
 };
+use atem_client::session::questions::{MAX_QUESTIONS, Question, QuestionAnswer};
 use base64::{Engine, engine::general_purpose::STANDARD};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
@@ -461,6 +462,9 @@ pub enum BrokerMsg {
         granted_under: Option<RuleGrant>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         message: Option<String>,
+        /// With `answer`: the answers to its questions.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        answers: Option<Vec<QuestionAnswer>>,
     },
     /// "No decision" for one waiting hook (the host closed its approval):
     /// the agent asks as usual. Nothing is reported back.
@@ -471,11 +475,6 @@ pub enum BrokerMsg {
     /// was answered there: every waiting hook gets "no decision" and closes
     /// `answered_terminal`; Codex's dialog waits end.
     ApprovalsAnswered,
-    /// After adoption: the approvals this broker knows; every other waiting
-    /// hook gets "no decision".
-    KnownApprovals {
-        request_ids: Vec<String>,
-    },
     /// Revokes the Atem session rule `rule_id` (r7.2) →
     /// `approval_rule_revoked`, then `approval_rules` when it was active.
     RevokeApprovalRule {
@@ -609,9 +608,6 @@ impl std::fmt::Debug for BrokerMsg {
             ),
             BrokerMsg::ReleaseApproval { request_id } => write!(f, "ReleaseApproval({request_id})"),
             BrokerMsg::ApprovalsAnswered => f.write_str("ApprovalsAnswered"),
-            BrokerMsg::KnownApprovals { request_ids } => {
-                write!(f, "KnownApprovals({} ids)", request_ids.len())
-            }
             BrokerMsg::RevokeApprovalRule { rule_id } => write!(f, "RevokeApprovalRule({rule_id})"),
             BrokerMsg::RevokeAllApprovalRules => f.write_str("RevokeAllApprovalRules"),
             BrokerMsg::RequestApprovalRules => f.write_str("RequestApprovalRules"),
@@ -759,6 +755,10 @@ pub enum WorkerMsg {
         reason: Option<String>,
         #[serde(default)]
         unavailable: Vec<String>,
+        /// The approvals (`approval_id`) that still wait, told again right
+        /// after it: every other card of the history still pending has ended.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        waiting: Vec<String>,
     },
     /// Older history ahead of a `chat_snapshot` or `chat_history`, at most
     /// `worker_chat::SNAPSHOT_CHUNK_BYTES` of messages per line.
@@ -850,14 +850,26 @@ pub enum WorkerMsg {
         draft_aside: bool,
     },
     /// The agent's permission prompt waits for a decision (its hook runs):
-    /// what the card shows, redacted (`worker_approvals`). Sent only while a
-    /// broker is connected; `always_rules` are the agent's own suggestions
-    /// (Claude) or the Atem session rule the card offers (Codex).
+    /// what the card shows, redacted (`worker_approvals`); `always_rules` are
+    /// the agent's own suggestions (Claude) or the Atem session rule the card
+    /// offers (Codex). Claude's still waiting are told to every new broker
+    /// again, after the `chat_snapshot`.
     ApprovalRequest {
         request_id: String,
+        /// The approval's id for as long as it waits, whichever broker hears
+        /// of it. A worker that doesn't send one asks each broker once.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        approval_id: Option<String>,
+        /// How long ago the agent asked.
+        #[serde(default)]
+        waited_ms: u64,
         tool: String,
         summary: String,
         always_rules: Vec<AlwaysRule>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        questions: Option<Vec<Question>>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        plan: Option<String>,
     },
     /// The prompt ended without the broker's decision being taken:
     /// `answered_terminal`, `interrupted`, `timed_out` or `process_ended`.
@@ -1031,8 +1043,13 @@ pub fn decode_broker(line: &str) -> Result<BrokerMsg, String> {
                 "an approval message holds at most {MAX_APPROVAL_MESSAGE_BYTES} bytes"
             ));
         }
-        BrokerMsg::KnownApprovals { request_ids } if request_ids.len() > 1024 => {
-            return Err("too many approvals".into());
+        BrokerMsg::ApprovalDecision {
+            answers: Some(answers),
+            ..
+        } if answers.len() > MAX_QUESTIONS
+            || answers.iter().any(|a| a.problem_anywhere().is_some()) =>
+        {
+            return Err("answers out of their form".into());
         }
         BrokerMsg::Model { model, .. }
             if !atem_client::session::agent_options::is_model_name(model) =>
@@ -1250,6 +1267,7 @@ mod tests {
                     host_trust_gen: 3,
                 }),
                 message: None,
+                answers: None,
             },
             BrokerMsg::ConfirmApprovalRules {
                 rule_ids: vec!["r0-ab".into()],
@@ -1260,13 +1278,22 @@ mod tests {
                 rule_id: None,
                 granted_under: None,
                 message: Some("no".into()),
+                answers: None,
             },
             BrokerMsg::ReleaseApproval {
                 request_id: "a1".into(),
             },
             BrokerMsg::ApprovalsAnswered,
-            BrokerMsg::KnownApprovals {
-                request_ids: vec!["a1".into()],
+            BrokerMsg::ApprovalDecision {
+                request_id: "a1".into(),
+                decision: ApprovalDecision::Answer,
+                rule_id: None,
+                granted_under: None,
+                message: None,
+                answers: Some(vec![QuestionAnswer {
+                    options: vec![0],
+                    text: None,
+                }]),
             },
             BrokerMsg::Model {
                 seq: 5,
@@ -1417,6 +1444,8 @@ mod tests {
             WorkerMsg::Error { text: "e".into() },
             WorkerMsg::ApprovalRequest {
                 request_id: "a1".into(),
+                approval_id: Some("11111111-1111-4111-8111-111111111111".into()),
+                waited_ms: 5,
                 tool: "Bash".into(),
                 summary: "ls".into(),
                 always_rules: vec![AlwaysRule {
@@ -1424,6 +1453,8 @@ mod tests {
                     label: "Allow Bash(ls:*)".into(),
                     scope: "this session only".into(),
                 }],
+                questions: None,
+                plan: None,
             },
             WorkerMsg::ApprovalClosed {
                 request_id: "a1".into(),
@@ -1505,9 +1536,26 @@ mod tests {
             rule_id: None,
             granted_under: None,
             message: Some("m".repeat(n)),
+            answers: None,
         };
         assert!(decode_broker(&encode_broker(&deny(MAX_APPROVAL_MESSAGE_BYTES))).is_ok());
         assert!(decode_broker(&encode_broker(&deny(MAX_APPROVAL_MESSAGE_BYTES + 1))).is_err());
+        let answer = |answers: Vec<QuestionAnswer>| BrokerMsg::ApprovalDecision {
+            request_id: "a".into(),
+            decision: ApprovalDecision::Answer,
+            rule_id: None,
+            granted_under: None,
+            message: None,
+            answers: Some(answers),
+        };
+        let words = |text: &str| QuestionAnswer {
+            options: Vec::new(),
+            text: Some(text.into()),
+        };
+        let taken = |m: &BrokerMsg| decode_broker(&encode_broker(m)).is_ok();
+        assert!(taken(&answer(vec![words("green\ttea"); MAX_QUESTIONS])));
+        assert!(!taken(&answer(vec![words("tea"); MAX_QUESTIONS + 1])));
+        assert!(!taken(&answer(vec![words("\u{1b}[A")])));
     }
 
     #[test]
@@ -1538,6 +1586,10 @@ mod tests {
             rule_id: None,
             granted_under: None,
             message: Some("hunter2".into()),
+            answers: Some(vec![QuestionAnswer {
+                options: Vec::new(),
+                text: Some("hunter3".into()),
+            }]),
         };
         let text = format!(
             "{start:?} {paste:?} {:?} {deny:?}",

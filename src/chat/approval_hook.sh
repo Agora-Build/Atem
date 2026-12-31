@@ -12,11 +12,13 @@
 #       (stamped with the claim time; once read it becomes claimed-<id>, the
 #       time kept); Atem withdraws one by renaming it too, so exactly one of
 #       them gets it, and never touches a claimed one while the hook runs.
-#       Prints it and exits 0. Gives up silently (exit 0, no output: no
-#       decision) at the timeout (counted in polls), when Atem withdraws the
-#       request, when the agent that started it is gone (its parent pid no
-#       longer exists), or on HUP, INT or TERM. Its request files stay for
-#       Atem, which removes them once it is gone.
+#       Prints it and exits 0. Looks for it ten times a second for the first
+#       ten minutes, every two seconds after. Gives up silently (exit 0, no
+#       output: no decision) at the timeout (by the clock), when Atem
+#       withdraws the request, when the agent that started it is gone (its
+#       parent pid no longer exists), or on HUP, INT or TERM (within two
+#       seconds). Its request files stay for Atem, which removes them once it
+#       is gone.
 #   sh approval-hook.sh post
 #       Claude PostToolUse: tells Atem a tool ran while a request waits
 #       (post-<id>.json), so a prompt answered in the terminal closes.
@@ -239,11 +241,20 @@ case $s in '' | *[!0-9]*) s=0 ;; esac
 }
 t=
 
-# Polls every 100 ms: about 10 forks (sleep, and mv/cat once decided) a
-# second for as long as it waits, at most the timeout. The parent check
-# (`kill -0`) is a builtin: no fork.
+# `n` counts tenths of a second: each poll's own, set forward to the clock's
+# once a second when that is ahead (the polls take time themselves, and a
+# machine that sleeps runs none). Forks: about 10 a second at first (sleep, and
+# mv/cat once decided), one a second later. The parent check (`kill -0`) is a
+# builtin: no fork.
+seconds() {
+    s=$(date +%s 2>/dev/null)
+    case $s in '' | *[!0-9]*) s=0 ;; esac
+}
+seconds
+began=$s
 n=0
 max=$((limit * 10))
+often=6000
 while [ "$n" -lt "$max" ]; do
     if [ -f "$dec" ] && [ ! -h "$dec" ] && mv "$dec" "$a/taken-$id.json" 2>/dev/null; then
         touch "$a/taken-$id.json" 2>/dev/null
@@ -255,9 +266,16 @@ while [ "$n" -lt "$max" ]; do
     fi
     [ -f "$req" ] || exit 0
     kill -0 "$parent" 2>/dev/null || exit 0
-    if sleep 0.1 2>/dev/null; then n=$((n + 1)); else
+    if [ "$n" -ge "$often" ]; then
+        sleep 2
+        n=$((n + 20))
+    elif sleep 0.1 2>/dev/null; then n=$((n + 1)); else
         sleep 1
         n=$((n + 10))
+    fi
+    if [ $((n % 10)) -eq 0 ]; then
+        seconds
+        [ "$began" -gt 0 ] && [ $(((s - began) * 10)) -gt $((n + 10)) ] && n=$(((s - began) * 10))
     fi
 done
 exit 0

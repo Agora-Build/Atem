@@ -401,7 +401,7 @@ fn approval(
 /// §R9.9: an approval opens and one `push_hint` reaches the relay over
 /// Atem's link, with an open hint sealed per native member with control:
 /// the phone's atem-client verifies its own (host channel key, account,
-/// genesis, host, trust generation, `created_at`/`expires_at` 600 s apart)
+/// genesis, host, trust generation, `created_at`/`expires_at` 15 min apart)
 /// and opens tool and summary with its `enc_key`; the Mac, another control
 /// device, opens its own part and not the phone's. The bot (no `approval`
 /// op) gets none, and nothing is in clear on the wire.
@@ -444,7 +444,7 @@ fn an_approval_reaches_the_relay_sealed_for_the_phone_and_the_mac() {
         );
         // One clock: the card's `created_at` is the hint's.
         assert_eq!(json!(h.created_at()), request["created_at"]);
-        assert_eq!(h.expires_at() - h.created_at(), 600_000);
+        assert_eq!(h.expires_at() - h.created_at(), 900_000);
     }
     let keys = &rig.log.keys;
     let phone_plain = hs[1].open(keys, &enc("dev-phone"), "dev-phone").unwrap();
@@ -629,10 +629,10 @@ fn a_late_approval_within_15_s_of_expiry_is_suppressed() {
     let mut router = Router::new(&rig.astation);
     let (_m, mut p, ap, first, _) = approval(&rig, &mut router, &sid, &fake);
     let hs = rig.hints(&first);
-    // 585 s after its creation: at the guard (600 s − 15 s), past the
+    // 885 s after its creation: at the guard (900 s − 15 s), past the
     // 10 s resend.
     let created = hs[0].created_at();
-    let to = created + 585_000;
+    let to = created + 885_000;
     rig.clock
         .as_ref()
         .unwrap()
@@ -752,7 +752,7 @@ fn a_device_removed_mid_approval_gets_no_more_hints() {
 /// doesn't (`ATEM_TEST_HOST_CLOCK`), as after a laptop's lid was closed.
 /// An approval opened then still gets its sealed hints, stamped with the
 /// wall clock: `created_at` is the card's and now (never the session
-/// host's own suspend-blind wall), `expires_at` 600 s later.
+/// host's own suspend-blind wall), `expires_at` 15 min later.
 #[test]
 #[cfg_attr(not(debug_assertions), ignore = "debug-only test hooks")]
 fn after_a_suspend_an_approval_still_gets_its_hints() {
@@ -773,7 +773,7 @@ fn after_a_suspend_an_approval_still_gets_its_hints() {
             "{before} <= {} <= {after}",
             h.created_at()
         );
-        assert_eq!(h.expires_at() - h.created_at(), 600_000);
+        assert_eq!(h.expires_at() - h.created_at(), 900_000);
     }
     assert!(
         !rig.runtime_log().contains("no hint"),

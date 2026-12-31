@@ -3063,59 +3063,6 @@ async fn approval_codex(dir: &Path, fake: &Path) -> crate::runtime::broker::Brok
     crate::runtime::broker::BrokerSession::launched(handle, &request, created_at_ms)
 }
 
-#[tokio::test]
-async fn adoption_tells_the_worker_which_approvals_the_broker_knows() {
-    use crate::runtime::worker_approvals::Event;
-    let _sweep = HookSweep;
-    let dir = short_dir();
-    let fake = dir.path().join("fake");
-    let mut session = approval_codex(dir.path(), &fake).await;
-    agent_event(&fake, "started").await;
-    ask(
-        &fake,
-        1,
-        json!({"tool_name": "shell", "tool_input": {"command": "ls"}}),
-    );
-    // The worker reports it to this connection (as it did to a broker that
-    // went away without answering).
-    let worker_id = tokio::time::timeout(WAIT, async {
-        loop {
-            session.pump();
-            if let Some(Event::Request { request_id, .. }) = session.take_approvals().pop() {
-                return request_id;
-            }
-            tokio::time::sleep(Duration::from_millis(50)).await;
-        }
-    })
-    .await
-    .expect("no approval request");
-    let mut bridge =
-        super::HostBridge::open(&dir.path().join("journal"), None, Clock::default()).unwrap();
-    bridge.check_adoption(&mut session);
-    agent_event(&fake, "answer 1 none ").await;
-    // The worker closes it `released`.
-    let closed = tokio::time::timeout(WAIT, async {
-        loop {
-            session.pump();
-            if let Some(event) = session.take_approvals().pop() {
-                return event;
-            }
-            tokio::time::sleep(Duration::from_millis(50)).await;
-        }
-    })
-    .await
-    .expect("no close");
-    assert_eq!(
-        closed,
-        Event::Closed {
-            request_id: worker_id,
-            reason: crate::session_protocol::wire::ApprovalCloseReason::Released
-        }
-    );
-    assert!(bridge.open_approvals().is_empty());
-    let _ = session.stop();
-}
-
 /// Claude with its tool hooks (PreToolUse with `tool_use_id`, as Claude
 /// Code sends them): a request denied remotely, then the same command
 /// asked again and answered in Claude's own dialog. The tool's result
@@ -4162,7 +4109,10 @@ async fn keep_a_rule(
         loop {
             session.pump();
             for event in session.take_approvals() {
-                if let Event::Request { request_id, info } = event {
+                if let Event::Request {
+                    request_id, info, ..
+                } = event
+                {
                     return (request_id, info.always_rules[0].rule_id.clone());
                 }
             }
@@ -4174,16 +4124,18 @@ async fn keep_a_rule(
     session
         .approval_decision(
             &worker_id,
-            crate::session_protocol::wire::ApprovalDecision::AllowAlways,
-            Some((
-                rule_id.clone(),
-                crate::runtime::worker_protocol::RuleGrant {
-                    account_id: "account-a".into(),
-                    atem_device_id: "device-a".into(),
-                    host_trust_gen: 1,
-                },
-            )),
-            None,
+            crate::session_protocol::wire::ApprovalAnswer {
+                approval_id: String::new(),
+                decision: crate::session_protocol::wire::ApprovalDecision::AllowAlways,
+                rule_id: Some(rule_id.clone()),
+                message: None,
+                answers: None,
+            },
+            crate::runtime::worker_protocol::RuleGrant {
+                account_id: "account-a".into(),
+                atem_device_id: "device-a".into(),
+                host_trust_gen: 1,
+            },
         )
         .unwrap();
     agent_event(fake, &format!("answer {n} allow ")).await;
@@ -4334,6 +4286,9 @@ fn turn_replies_follow_the_retained_history() {
         rule_id: None,
         note: None,
         reason: None,
+        questions: None,
+        plan: None,
+        answers: None,
     })];
     let history = vec![
         message("t6-u", Role::User, "t6"),

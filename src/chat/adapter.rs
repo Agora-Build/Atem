@@ -1,3 +1,4 @@
+use atem_client::session::questions::{Question, QuestionAnswer};
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 
@@ -47,6 +48,47 @@ pub struct ApprovalCard {
     /// pending and on `auto_allowed` (no approval was opened).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reason: Option<crate::session_protocol::wire::ApprovalCloseReason>,
+    /// What Claude Code asks, as in the approval's request.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub questions: Option<Vec<Question>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub plan: Option<String>,
+    /// Beside `Answered`: what was chosen.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub answers: Option<Vec<QuestionAnswer>>,
+}
+
+impl ApprovalCard {
+    /// Its bytes in a message: every text and id.
+    pub fn bytes(&self) -> usize {
+        let rules: usize = self
+            .always_rules
+            .iter()
+            .map(|r| r.rule_id.len() + r.label.len() + r.scope.len())
+            .sum();
+        let optional = |text: &Option<String>| text.as_ref().map_or(0, String::len);
+        let questions: usize = self
+            .questions
+            .iter()
+            .flatten()
+            .map(|q| {
+                let options = q.options.iter();
+                let options: usize = options.map(|o| o.label.len() + o.description.len()).sum();
+                q.header.len() + q.question.len() + options
+            })
+            .sum();
+        let answers = self.answers.iter().flatten();
+        let answers: usize = answers.map(|a| optional(&a.text)).sum();
+        self.approval_id.len()
+            + self.tool.len()
+            + self.summary.len()
+            + rules
+            + optional(&self.rule_id)
+            + optional(&self.note)
+            + optional(&self.plan)
+            + questions
+            + answers
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

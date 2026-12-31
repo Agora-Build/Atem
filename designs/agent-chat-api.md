@@ -667,7 +667,7 @@ A `kind:"approval"` submission, from chat with `approval` in place of `text`:
 
 `answered_remote`, `answered_terminal`, `interrupted`, `timed_out`,
 `released` (Atem gave the prompt back: for Codex any input first releases the
-hook, and that input is consumed; or the runtime restarted), `process_ended`.
+hook, and that input is consumed; or its runtime restarted), `process_ended`.
 Lease changes never close an approval; a takeover keeps it pending, and an
 answer from the previous holder is still admitted (the epoch is ignored).
 The final card carries the reason as `reason`.
@@ -676,10 +676,9 @@ The final card carries the reason as `reason`.
 
 The host sends the relay (not you) sealed `push_hint`/`push_seen` messages
 (appendix "r9", §R9.9); relays and apps use them for push notifications. A
-hint's `expires_at` is when the agent gives up
-(Claude 600 s, Codex 300 s). Best effort: approvals pending across a broker
-restart are released without a resolved hint, so a notification may linger and
-a tap returns `stale_target`.
+hint ends when the agent gives up, and after 15 minutes at the latest: Claude
+waits on for 24 hours, and the approval stays in the app. Best effort: a
+notification may linger, and a tap on it then returns `stale_target`.
 
 ### 5.5 Differences and work in progress
 
@@ -749,7 +748,7 @@ the principal holds `prompt`; show a plan as Markdown.
 | Approval `waiting` | from Notification and open approvals | only from approvals this session has open (no native event) |
 | A message written during a turn (sent with `deliver: "queue"`, or typed in the terminal) | queued: during a tool, a message **in the running turn** (answered in the same reply); during text, **a turn of its own** once the turn ends (for a sent one the status stays `working` across that end; those queued together may come back as one entry, shown as one message each) | steered **into the running turn** (answered in the same reply) |
 | What makes a message wait while the agent works (reason `question`: an Enter would answer it) | `AskUserQuestion`/`ExitPlanMode` (hooks and screen) | `request_user_input`, "Implement this plan?", the rate-limit model switch, the permissions and network-access requests, sending input to a terminal (screen only, 0.173's UI strings) |
-| `expires_at` | 600 s | 300 s |
+| An approval waits, its card pending | 24 h, also over a restart of the runtime | 300 s |
 
 A message written during a turn shows as the user's, `origin: "remote"` with
 the submit's `requestId` (`"local"` when typed in the terminal), where
@@ -896,8 +895,9 @@ Ops: the channel's `hello` (`revision: 9`), `list`, chat `open`/`submit` or sess
   session-v1 §6a.
 - No semantic turn-completion signal beyond the agent's own turn end; no
   reasoning; no Discord adapter in Atem (the bridge above is yours).
-- Approvals do not survive a broker restart. Their cards stay in history; one
-  still pending becomes `closed` with the note "Atem's runtime restarted;
-  answer in the terminal". Atem session rules survive, inactive until the new
+- A restart of the runtime: Claude's approvals wait on, with the same
+  `approval_id` and card; Codex's end (session-v1 §6a). A card whose request
+  ended meanwhile becomes `closed` with the note "Atem's runtime restarted; look
+  in the terminal". Atem session rules survive, inactive until the new
   host confirms them (section 5.5). Chat history (500 messages / 8 MiB)
   survives a broker restart whole.
