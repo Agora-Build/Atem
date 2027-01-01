@@ -16,9 +16,6 @@ use tokio::net::unix::{OwnedReadHalf, OwnedWriteHalf};
 /// How long a client waits for a runtime it started. launchd leaves 10 s
 /// between two starts of a job, so a start soon after another takes that long.
 pub const START_WAIT: Duration = Duration::from_secs(15);
-/// How long after a runtime is gone the client that restarts it may take to
-/// write that down.
-const RECORD_WAIT: Duration = Duration::from_secs(1);
 
 /// The runtime's `welcome`.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -255,29 +252,25 @@ impl RuntimeClient {
         locator: &Locator,
         wait: Duration,
     ) -> Result<Option<(Self, bool)>> {
-        use tokio::time::Instant;
-        let since = Instant::now();
-        let (mut next, mut left) = (false, None);
+        let deadline = tokio::time::Instant::now() + wait;
+        let mut next = false;
         loop {
             match Self::connect_as(locator, true).await {
                 Ok(client) => return Ok(Some((client, next))),
                 Err(Failure::Other(error)) => return Err(error),
                 Err(Failure::Restarting) => next = true,
                 Err(Failure::Absent) => {
-                    // Its client writes this down once the old one is gone,
-                    // then starts the next one.
-                    let wrote = last_replacement(&locator.replaced);
-                    next |= wrote.is_some_and(|(at_ms, _)| {
-                        now_ms().saturating_sub(at_ms) < START_WAIT.as_millis() as u64
-                    });
-                    if crate::daemon::lock_is_held(&locator.lock) == Some(true) {
-                        left = Some(Instant::now());
-                    } else if !next && left.is_none_or(|at| at.elapsed() > RECORD_WAIT) {
+                    // That client wrote it down before the old one was gone.
+                    let held = crate::daemon::lock_is_held(&locator.lock) == Some(true);
+                    next |= last_replacement(&locator.replaced)
+                        .and_then(|(at_ms, _)| now_ms().checked_sub(at_ms))
+                        .is_some_and(|age| age < START_WAIT.as_millis() as u64);
+                    if !held && !next {
                         return Ok(None);
                     }
                 }
             }
-            if since.elapsed() >= wait {
+            if tokio::time::Instant::now() >= deadline {
                 return Ok(None);
             }
             tokio::time::sleep(Duration::from_millis(50)).await;
@@ -682,10 +675,12 @@ async fn may_replace(
     Ok(())
 }
 
-/// Asks `client`'s runtime to exit for a restart, then waits for it to go.
+/// Asks `client`'s runtime to exit for a restart as build `own`, writes that down
+/// (`runtime.replaced`), then waits for it to go.
 async fn stop_for_restart(
     mut client: RuntimeClient,
     locator: &Locator,
+    own: &str,
 ) -> Result<Result<(), Kept>> {
     client.send(&ClientMsg::Restart).await?;
     let reply = tokio::time::timeout(Duration::from_secs(5), async {
@@ -710,6 +705,7 @@ async fn stop_for_restart(
         Err(text) if text == crate::runtime::server::RESTARTING_NOW => {}
         Err(text) => bail!("the atem runtime refused to restart: {text}"),
     }
+    record_replacement(&locator.replaced, &client.welcome.build, own);
     let old = client.welcome.pid;
     drop(client);
     let deadline = tokio::time::Instant::now() + GONE_WAIT;
@@ -799,14 +795,13 @@ pub(crate) async fn replace_other_build(
         note(kept_message(&kept, &theirs, own));
         return Ok(client);
     }
-    match stop_for_restart(client, locator).await? {
+    match stop_for_restart(client, locator, own).await? {
         Ok(()) => {}
         Err(kept) => {
             note(kept_message(&kept, &theirs, own));
             return RuntimeClient::connect_or_start_with(locator, start, wait).await;
         }
     }
-    record_replacement(&locator.replaced, &theirs, own);
     let client = RuntimeClient::connect_or_start_with(locator, start, wait).await?;
     note(format!(
         "Atem's runtime updated to {} (was {theirs}); sessions kept.",
@@ -838,10 +833,9 @@ pub(crate) async fn restart_runtime(
         if let Err(kept) = may_replace(&mut client, locator, false).await {
             bail!(kept_message(&kept, &theirs, own));
         }
-        if let Err(kept) = stop_for_restart(client, locator).await? {
+        if let Err(kept) = stop_for_restart(client, locator, own).await? {
             bail!(kept_message(&kept, &theirs, own));
         }
-        record_replacement(&locator.replaced, &theirs, own);
         client = RuntimeClient::connect_or_start_with(locator, start, wait).await?;
         was = format!(" (was {theirs})");
     }

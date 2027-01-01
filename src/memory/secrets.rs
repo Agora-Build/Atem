@@ -205,10 +205,14 @@ impl LineRedactor {
             return true;
         }
         let was = self.key;
+        // The blank line after its fields, which may have a number, a `+` or a `>`
+        // in front.
+        if line.trim().is_empty() || was == Key::Begun && !line.chars().any(char::is_alphabetic) {
+            return false;
+        }
         self.key = match was {
             Key::Outside => Key::Outside,
             _ if line.contains("-----END") => Key::Outside,
-            _ if line.trim().is_empty() => was,
             _ if base64_runs(line).any(|run| run.len() >= 40) => Key::Body,
             Key::Begun if KEY_FIELDS.iter().any(|field| line.contains(field)) => Key::Begun,
             Key::Body if may_end_a_key(line) => Key::Last,
@@ -223,10 +227,10 @@ impl LineRedactor {
         let mut out = String::with_capacity(text.len());
         for line in text.split_inclusive('\n') {
             let body = line.strip_suffix('\n').unwrap_or(line);
-            if !self.of_a_key(body) {
-                out.push_str(&redact_line(body));
-            } else if !body.trim().is_empty() {
+            if self.of_a_key(body) {
                 out.push_str("[redacted]");
+            } else {
+                out.push_str(&redact_line(body));
             }
             out.push_str(&line[body.len()..]);
         }
@@ -468,7 +472,7 @@ mod tests {
         // Its fields and its blank line.
         let fields = "-----\r\nProc-Type: 4,ENCRYPTED\r\nDEK-Info: AES-128-CBC,00FF\r\n\r\n/Ab";
         let text = key("RSA PRIVATE KEY", 1).replacen("-----\n/Ab", fields, 1);
-        assert_eq!(redact_secrets(&format!("{text}\nok")), format!("{}\n\n{}\nok", hidden(3), hidden(3)));
+        assert_eq!(redact_secrets(&format!("{text}\nok")), format!("{}\n\r\n{}\nok", hidden(3), hidden(3)));
         let pgp = key("PGP PRIVATE KEY BLOCK", 2).replacen("-----\n", "-----\nCharset: utf-8\n\n", 1);
         let pgp = pgp.replace("\n-----END", "\n=aBcD\n-----END");
         assert_eq!(redact_secrets(&format!("{pgp}\nok")), format!("{}\n\n{}\nok", hidden(2), hidden(5)));
@@ -476,6 +480,11 @@ mod tests {
         for (before, after) in [("   12\t", ""), ("+", ""), ("> ", ""), ("  \"", "\\n\" +")] {
             let text = key("PRIVATE KEY", 2).lines().map(|l| format!("{before}{l}{after}\n")).collect::<String>();
             assert_eq!(redact_secrets(&text), hidden(5) + "\n", "{before}{after}");
+        }
+        for before in ["", "4:", "+", "> ", "  4\t"] {
+            let text = format!("-----BEGIN RSA PRIVATE KEY-----\nDEK-Info: AES-128-CBC,00FF\n\n{}\n/Q==", "/Ab+".repeat(16));
+            let text = text.lines().map(|l| format!("{before}{l}\n")).collect::<String>();
+            assert_eq!(redact_secrets(&text), format!("{}\n{before}\n{}\n", hidden(2), hidden(2)));
         }
         // Its line breaks written out: one line.
         let text = key("PRIVATE KEY", 2).replace('\n', "\\n");

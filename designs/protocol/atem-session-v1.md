@@ -204,15 +204,15 @@ Descriptor:
     spaces and trimmed; at most 160 Unicode scalar values, with no ellipsis
     (the client adds its own). **The newest message with text gives it**: a
     message with a `text` part that leaves something once this section's rules
-    apply (a prompt's framing lines left out, the credential redactor,
-    Markdown's markers removed, the cut). A user message of files without such a
+    apply (a prompt's framing lines and what Claude Code adds in tags of its own
+    left out, the credential redactor, Markdown's markers removed, the cut). A user message of files without such a
     text counts too: their names give it, joined by `, `. "With text" below
     includes it. These move neither `message_id`, `at` nor `preview`, for any
     viewer:
     - a message of tool use only, or with any other parts but no text;
     - an approval card, pending or final;
-    - a message whose text leaves nothing (empty, or Atem's truncation
-      marker alone).
+    - a message whose text leaves nothing (empty, only what Claude Code adds,
+      such as the news of a background task, or Atem's truncation marker alone).
 
     On a phone each tool step would otherwise mark a working chat unread,
     while the session's `activity` already shows the agent working. A

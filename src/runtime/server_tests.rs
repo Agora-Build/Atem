@@ -1027,7 +1027,7 @@ fn restart_beside_another(looks: &'static str) {
         });
         let old = (looks == "as it is told to end")
             .then(|| tokio::net::UnixListener::bind(&socket).unwrap());
-        if held.is_none() {
+        if looks != "as it is told to end" {
             record_replacement(&replaced, "old", "new");
         }
         let (_stop, stopped) = tokio::sync::oneshot::channel::<()>();
@@ -1041,13 +1041,10 @@ fn restart_beside_another(looks: &'static str) {
                 let reply = super::protocol::encode_runtime(&reply);
                 stream.write_all(reply.as_bytes()).await.unwrap();
                 std::fs::remove_file(&socket).unwrap();
-            }
-            tokio::time::sleep(Duration::from_millis(200)).await;
-            if held.is_some() {
-                drop(held);
-                tokio::time::sleep(Duration::from_millis(100)).await;
                 record_replacement(&replaced, "old", "new");
             }
+            tokio::time::sleep(Duration::from_millis(200)).await;
+            drop(held);
             // As after a start soon after another, which launchd holds back.
             tokio::time::sleep(Duration::from_millis(1500)).await;
             serve(
