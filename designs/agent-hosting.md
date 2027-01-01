@@ -973,9 +973,10 @@ side.
   before the runtime was killed isn't found that way and goes on.
 - **The output** is cleaned as it comes: no escape sequences, no control
   character but line feed and tab. Values of credentials are replaced as in the
-  chat, line by line. An unfinished line is shown after a quarter of a second
-  without output, up to its last word when that may be the start of such a
-  value. A title or another string sequence without an end hides the rest of its
+  chat, line by line, and a private key from its first line to its last. An
+  unfinished line is shown after a quarter of a second without output, up to its
+  last word when that may be the start of such a value, and not at all while it
+  may be a private key's. A title or another string sequence without an end hides the rest of its
   line and no more.
 - **The switch** is `pairing/commands.json`: the pairing in which it was turned
   on. Without the file, with one that doesn't read, and in any other pairing
@@ -986,8 +987,8 @@ side.
   run. The runtime's log says which device turned it on or off.
 - **Atem's own commands.** Those that ask the runtime who is calling
   (`atem message`, `atem cred get`, `run`, `request` and `unlock`) are refused
-  inside a command, which is told to use a terminal: it is neither one of the
-  host's agents nor a terminal.
+  inside a command while its shell runs, and say to use a terminal: it is
+  neither one of the host's agents nor a terminal.
 - **The devices.** A request is judged at the committed device list as it
   comes, and a statement's age by a clock that counts the machine's sleep
   (`host_clock::os::boot_ns`). A device whose roles change loses its channel, and

@@ -231,8 +231,9 @@ impl CommandRuns {
 
     /// Whether `pid` is the shell of a command that may still run.
     pub fn is_shell(&self, pid: u32) -> bool {
-        let mut shells = self.live.iter().filter_map(|(run, _)| run.shell.get());
-        shells.any(|shell| shell.pid == pid)
+        self.live.iter().any(|(run, thread)| {
+            !thread.is_finished() && run.shell.get().is_some_and(|shell| shell.pid == pid)
+        })
     }
 
     /// Stops a run, whoever started it; nothing for one that ended. `None`:

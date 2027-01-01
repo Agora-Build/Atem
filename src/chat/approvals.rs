@@ -387,6 +387,7 @@ pub fn summary(tool: &str, input: &Value) -> String {
             .or_else(|| s("path"))
             .map(str::to_string),
     };
+    let text = text.filter(|text| !text.trim().is_empty());
     redacted(
         &text.unwrap_or_else(|| tool.to_string()),
         MAX_APPROVAL_SUMMARY_BYTES,

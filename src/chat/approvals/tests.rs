@@ -735,7 +735,7 @@ fn the_summary_is_short_and_redacted() {
         summary("WebSearch", &j(r#"{"query":"rust pem"}"#)),
         "rust pem"
     );
-    assert_eq!(summary("WebFetch", &j("{}")), "WebFetch");
+    assert_eq!(summary("WebFetch", &j(r#"{"url":""}"#)), "WebFetch");
     assert_eq!(
         summary(
             "apply_patch",

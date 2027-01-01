@@ -16,6 +16,9 @@ use tokio::net::unix::{OwnedReadHalf, OwnedWriteHalf};
 /// How long a client waits for a runtime it started. launchd leaves 10 s
 /// between two starts of a job, so a start soon after another takes that long.
 pub const START_WAIT: Duration = Duration::from_secs(15);
+/// How long after a runtime is gone the client that restarts it may take to
+/// write that down.
+const RECORD_WAIT: Duration = Duration::from_secs(1);
 
 /// The runtime's `welcome`.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -252,21 +255,29 @@ impl RuntimeClient {
         locator: &Locator,
         wait: Duration,
     ) -> Result<Option<(Self, bool)>> {
-        let deadline = tokio::time::Instant::now() + wait;
-        let mut next = false;
+        use tokio::time::Instant;
+        let since = Instant::now();
+        let (mut next, mut left) = (false, None);
         loop {
             match Self::connect_as(locator, true).await {
                 Ok(client) => return Ok(Some((client, next))),
                 Err(Failure::Other(error)) => return Err(error),
                 Err(Failure::Restarting) => next = true,
-                // It may be on its way out, or the next one not listen yet.
                 Err(Failure::Absent) => {
-                    if !next && crate::daemon::lock_is_held(&locator.lock) != Some(true) {
+                    // Its client writes this down once the old one is gone,
+                    // then starts the next one.
+                    let wrote = last_replacement(&locator.replaced);
+                    next |= wrote.is_some_and(|(at_ms, _)| {
+                        now_ms().saturating_sub(at_ms) < START_WAIT.as_millis() as u64
+                    });
+                    if crate::daemon::lock_is_held(&locator.lock) == Some(true) {
+                        left = Some(Instant::now());
+                    } else if !next && left.is_none_or(|at| at.elapsed() > RECORD_WAIT) {
                         return Ok(None);
                     }
                 }
             }
-            if tokio::time::Instant::now() >= deadline {
+            if since.elapsed() >= wait {
                 return Ok(None);
             }
             tokio::time::sleep(Duration::from_millis(50)).await;
@@ -634,7 +645,7 @@ fn now_ms() -> u64 {
         .map_or(0, |d| d.as_millis() as u64)
 }
 
-fn record_replacement(path: &Path, from: &str, to: &str) {
+pub(crate) fn record_replacement(path: &Path, from: &str, to: &str) {
     let value = serde_json::json!({"at_ms": now_ms(), "from": from, "to": to});
     let _ = crate::daemon::write_private(path, value.to_string().as_bytes());
 }

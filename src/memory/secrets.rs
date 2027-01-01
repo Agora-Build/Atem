@@ -31,17 +31,19 @@ pub fn opens_private_key(line: &str) -> bool {
     line.contains("-----BEGIN") && line.contains("PRIVATE KEY")
 }
 
-/// What may stand between a private key's first line and its base64.
-const KEY_FIELDS: [&str; 4] = ["Proc-Type:", "DEK-Info:", "Version:", "Comment:"];
+/// The fields that may stand between a private key's first line and its base64.
+const KEY_FIELDS: [&str; 7] = ["Proc-Type:", "DEK-Info:", "Version:", "Comment:", "Charset:", "Hash:", "MessageID:"];
 
-/// Whether `text`, after a private key's first line, may be a part of the key:
-/// a long run of base64, or no two words. Its last line can be short.
-fn may_be_of_a_key(text: &str) -> bool {
-    let runs = || text.split(|c: char| !(c.is_ascii_alphanumeric() || "+/=".contains(c)));
+/// The runs of base64 characters in `line`.
+fn base64_runs(line: &str) -> impl Iterator<Item = &str> {
+    line.split(|c: char| !(c.is_ascii_alphanumeric() || "+/=".contains(c)))
+}
+
+/// Whether `line` may be the last one of a private key's base64, which can be
+/// short: no two words stand there.
+fn may_end_a_key(line: &str) -> bool {
     let word = |run: &&str| run.len() > 1 && run.chars().all(|c| c.is_ascii_alphabetic());
-    runs().any(|run| run.len() >= 40)
-        || KEY_FIELDS.iter().any(|field| text.contains(field))
-        || runs().filter(word).count() < 2 && !text.chars().any(|c| !c.is_ascii() && c.is_alphabetic())
+    base64_runs(line).filter(word).count() < 2 && !line.chars().any(|c| !c.is_ascii() && c.is_alphabetic())
 }
 
 /// Shannon entropy in bits per character.
@@ -168,34 +170,53 @@ pub fn redact_secrets(text: &str) -> String {
     LineRedactor::default().redact(text)
 }
 
+/// Where a text is in a private key.
+#[derive(Clone, Copy, Default, PartialEq)]
+enum Key {
+    #[default]
+    Outside,
+    /// After its first line: its fields, or its base64.
+    Begun,
+    /// After a whole line of its base64.
+    Body,
+    /// After a short one, the last.
+    Last,
+}
+
 /// [`redact_secrets`] for a text that comes in parts, each of whole lines.
 #[derive(Default)]
 pub struct LineRedactor {
-    /// The last line was of a private key whose end hasn't come.
-    in_key: bool,
+    key: Key,
 }
 
 impl LineRedactor {
+    /// Whether the next line may still be a private key's.
     pub fn in_key(&self) -> bool {
-        self.in_key
+        self.key != Key::Outside
     }
 
     /// Whether `line` is of a private key: from the line that opens it to the one
-    /// that ends it, or, in a text that was cut, to the first that is none of it.
+    /// that ends it, or, in a text that was cut or only speaks of one, to the
+    /// first that is none of it.
     fn of_a_key(&mut self, line: &str) -> bool {
-        let ends = line.contains("-----END");
         if opens_private_key(line) {
             let (_, rest) = line.split_once("-----BEGIN").unwrap_or_default();
-            let (_, rest) = rest.split_once("PRIVATE KEY").unwrap_or_default();
-            // One with its line breaks written as `\n` is all in this line, but
-            // for a program's text with one line of the key in each of its own.
-            let one_line = rest.split_once("\\n").is_some_and(|(_, more)| more.contains(|c: char| c.is_ascii_alphanumeric()));
-            self.in_key = !ends && !one_line && may_be_of_a_key(rest);
+            self.key = if rest.contains("-----END") { Key::Outside } else { Key::Begun };
             return true;
         }
-        let of_it = self.in_key && (ends || may_be_of_a_key(line));
-        self.in_key = of_it && !ends;
-        of_it
+        let was = self.key;
+        self.key = match was {
+            Key::Outside => Key::Outside,
+            _ if line.contains("-----END") => Key::Outside,
+            _ if line.trim().is_empty() => was,
+            _ if base64_runs(line).any(|run| run.len() >= 40) => Key::Body,
+            Key::Begun if KEY_FIELDS.iter().any(|field| line.contains(field)) => Key::Begun,
+            Key::Body if may_end_a_key(line) => Key::Last,
+            // PGP's checksum.
+            Key::Last if line.trim_start().starts_with('=') => Key::Last,
+            _ => Key::Outside,
+        };
+        self.in_key() || was != Key::Outside && line.contains("-----END")
     }
 
     pub fn redact(&mut self, text: &str) -> String {
@@ -428,44 +449,61 @@ mod tests {
         );
     }
 
-    /// A key of `lines` lines and a short last one, which may hold anything base64 may.
+    /// A key of `lines` whole lines and a short last one, all of which begin with a
+    /// character that no other rule looks at.
     fn key(kind: &str, lines: usize) -> String {
         let body = "/Ab+".repeat(16) + "\n";
-        format!("-----BEGIN {kind}-----\n{}/QIDAQAB\nAbCd\n-----END {kind}-----", body.repeat(lines))
+        format!("-----BEGIN {kind}-----\n{}/QIDAQAB\n-----END {kind}-----", body.repeat(lines))
+    }
+
+    fn hidden(lines: usize) -> String {
+        vec!["[redacted]"; lines].join("\n")
     }
 
     #[test]
     fn redact_secrets_blanks_a_whole_private_key() {
-        for kind in ["RSA PRIVATE KEY", "PRIVATE KEY", "PGP PRIVATE KEY BLOCK"] {
-            let hidden = vec!["[redacted]"; 7].join("\n");
-            assert_eq!(redact_secrets(&format!("a key\n{}\nand more", key(kind, 3))), format!("a key\n{hidden}\nand more"));
+        for kind in ["RSA PRIVATE KEY", "PRIVATE KEY", "OPENSSH PRIVATE KEY"] {
+            assert_eq!(redact_secrets(&format!("a key\n{}\nYes", key(kind, 3))), format!("a key\n{}\nYes", hidden(6)));
         }
-        // Its fields, its blank line, and what a listing, a diff or a program puts beside it.
-        let text = "-----BEGIN RSA PRIVATE KEY-----\r\nProc-Type: 4,ENCRYPTED\r\nDEK-Info: AES-128-CBC,00FF\r\n\r\nQyNT==\r\n-----END RSA PRIVATE KEY-----\r\nok";
-        assert_eq!(redact_secrets(text), "[redacted]\n[redacted]\n[redacted]\n\n[redacted]\n[redacted]\nok");
-        for (before, after) in [("   12\t", ""), ("+", ""), ("> ", ""), ("id_rsa-", ""), ("  \"", "\\n\" +")] {
+        // Its fields and its blank line.
+        let fields = "-----\r\nProc-Type: 4,ENCRYPTED\r\nDEK-Info: AES-128-CBC,00FF\r\n\r\n/Ab";
+        let text = key("RSA PRIVATE KEY", 1).replacen("-----\n/Ab", fields, 1);
+        assert_eq!(redact_secrets(&format!("{text}\nok")), format!("{}\n\n{}\nok", hidden(3), hidden(3)));
+        let pgp = key("PGP PRIVATE KEY BLOCK", 2).replacen("-----\n", "-----\nCharset: utf-8\n\n", 1);
+        let pgp = pgp.replace("\n-----END", "\n=aBcD\n-----END");
+        assert_eq!(redact_secrets(&format!("{pgp}\nok")), format!("{}\n\n{}\nok", hidden(2), hidden(5)));
+        // What a listing, a diff or a program puts beside it.
+        for (before, after) in [("   12\t", ""), ("+", ""), ("> ", ""), ("  \"", "\\n\" +")] {
             let text = key("PRIVATE KEY", 2).lines().map(|l| format!("{before}{l}{after}\n")).collect::<String>();
-            assert!(!redact_secrets(&text).contains("/Ab+"), "{before}{after}");
+            assert_eq!(redact_secrets(&text), hidden(5) + "\n", "{before}{after}");
         }
         // Its line breaks written out: one line.
         let text = key("PRIVATE KEY", 2).replace('\n', "\\n");
         assert_eq!(redact_secrets(&format!("{{\"key\": \"{text}\"}}\nok")), "[redacted]\nok");
-        let cut = text.split_once("-----END").unwrap().0;
-        assert_eq!(redact_secrets(&format!("{cut}\nok")), "[redacted]\nok");
+        // Right behind another end, whose line break is missing.
+        let text = format!("-----END CERTIFICATE-----{}\nok", key("PRIVATE KEY", 2));
+        assert_eq!(redact_secrets(&text), hidden(5) + "\nok");
     }
 
-    /// One whose end was cut off takes no text after it, nor does a line that only
-    /// speaks of one.
+    /// One whose end was cut off takes no text after it.
     #[test]
-    fn a_private_key_without_an_end_ends_at_the_first_line_of_words() {
+    fn a_private_key_without_an_end_ends_with_its_base64() {
         let key = key("PRIVATE KEY", 2);
         let cut = key.split_once("\n-----END").unwrap().0;
-        assert_eq!(redact_secrets(cut), vec!["[redacted]"; 5].join("\n"));
-        for after in ["The rest of it", "$ cat other", "私钥"] {
-            assert_eq!(redact_secrets(&format!("{cut}\n{after}\nAbCd")), format!("{}\n{after}\nAbCd", vec!["[redacted]"; 5].join("\n")));
+        for after in ["", "\nYes", "\nThe rest of it", "\n$ cat other", "\n私钥"] {
+            assert_eq!(redact_secrets(&format!("{cut}{after}")), hidden(4) + after);
         }
-        let text = "It starts with `-----BEGIN PRIVATE KEY-----` and a line break.\nYes";
-        assert_eq!(redact_secrets(text), "[redacted]\nYes");
+        let cut = cut.rsplit_once('\n').unwrap().0;
+        assert_eq!(redact_secrets(&format!("{cut}\nThe rest\nYes")), hidden(3) + "\nThe rest\nYes");
+    }
+
+    /// A line that only speaks of a key hides nothing but itself.
+    #[test]
+    fn a_line_that_names_a_private_keys_first_one_hides_no_other() {
+        let after = "\n\n```rust\nif x {\n    y();\n}\n```\n\n1. `src`\n2. Done.";
+        for line in ["It looks for `-----BEGIN PRIVATE KEY-----`:", "-----BEGIN PRIVATE KEY-----"] {
+            assert_eq!(redact_secrets(&format!("{line}{after}")), format!("[redacted]{after}"));
+        }
     }
 
     /// Given in parts, the lines after the first are still the key's.

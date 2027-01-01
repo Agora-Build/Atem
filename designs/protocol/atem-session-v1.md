@@ -666,7 +666,8 @@ lease (appendix §G).
   changes — expiry, release, takeover, local input, a trust change — never
   close one.
 - **What it shows.** `tool` and a short redacted `summary` (the command's
-  first line or the file path) — never full inputs such as file contents. Only
+  first line, the file path, a web page's address or what is searched for) —
+  never full inputs such as file contents. Only
   of a call to an MCP server (`mcp__…`) it is the whole input, on one line and
   cut at the bound: nothing else says what goes out.
   `always_rules` are the agent's own suggested rules, exactly as the agent

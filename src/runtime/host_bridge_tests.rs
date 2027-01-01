@@ -3012,7 +3012,7 @@ fn input_to_codex_releases_its_waiting_hooks_first() {
         let at = peer.wait_from(from, |v| is_terminal(v, "written")).await;
         assert_eq!(peer.seen[at]["data"]["sequence"], 1);
         assert_eq!(peer.seen[at]["data"]["error"], Value::Null);
-        agent_input(&fake, b"MS").await;
+        agent_input(&fake, b"\x1b[I\x1b[OMS").await;
         // Only the keys typed at Codex's own dialog reached it.
         let input = std::fs::read(fake.join("input")).unwrap_or_default();
         assert_eq!(input, b"MS", "{input:?}");
