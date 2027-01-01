@@ -320,14 +320,14 @@ fn server_info(s: &ServerEntry, now: u64, dir: &std::path::Path) -> String {
     if let Some(app_id) = &s.app_id {
         line("App ID:", app_id.clone());
     }
-    if !s.local_url.is_empty() {
-        line("Local:", s.local_url.clone());
-    }
     if !s.network_url.is_empty() {
         line("LAN:", s.network_url.clone());
     }
     for link in &s.links {
         line(&format!("{}:", link.label), link.url.clone());
+    }
+    if !s.local_url.is_empty() {
+        line("Local:", format!("{}  {}", s.local_url, crate::web_server::tunnels::ONLY_HERE));
     }
     match page_url(s) {
         None => line("Page:", format!("none (a ConvoAI background agent: `atem serv attach {}`)", s.id)),
@@ -1626,10 +1626,10 @@ mod tests {
              Port:        8443\n\
              Status:      running\n\
              Started:     1970-01-12 13:46 UTC (2 h ago)\n\
-             Local:       https://localhost:1/?t=abc\n\
              LAN:         https://lan:1/?t=abc\n\
              Cloudflared: https://x.trycloudflare.com/?t=abc\n\
              Custom:      https://dev.box:1/?t=abc\n\
+             Local:       https://localhost:1/?t=abc  (only on this machine)\n\
              Access:      access code in every URL (`?t=…`); open them as printed\n\
              Log:         /srv/files-1.log\n"
         );

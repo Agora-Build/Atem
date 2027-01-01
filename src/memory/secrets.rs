@@ -46,6 +46,27 @@ fn may_end_a_key(line: &str) -> bool {
     base64_runs(line).filter(word).count() < 2 && !line.chars().any(|c| !c.is_ascii() && c.is_alphabetic())
 }
 
+/// The longest word of a name ([`is_name`]).
+const LONGEST_WORD: usize = 16;
+
+/// Whether `tok` reads as a name, of a file for example: between its `-`, `_`, `.`,
+/// `/` and `+` stand only words, numbers, words with a short number, and pieces of at
+/// most three characters. A random value has longer mixed pieces.
+fn is_name(tok: &str) -> bool {
+    tok.split(['-', '_', '.', '/', '+']).all(|piece| {
+        let word = piece.trim_end_matches(|c: char| c.is_ascii_digit());
+        let number = piece.len() - word.len();
+        let one_case = word.chars().skip(1).all(|c| c.is_ascii_lowercase())
+            || number == 0 && word.chars().all(|c| c.is_ascii_uppercase());
+        piece.len() <= 3
+            || word.is_empty()
+            || word.starts_with(|c: char| c.is_ascii_alphabetic())
+                && one_case
+                && word.len() <= LONGEST_WORD
+                && number <= 4
+    })
+}
+
 /// Shannon entropy in bits per character.
 fn entropy(s: &str) -> f64 {
     let n = s.chars().count() as f64;
@@ -86,13 +107,14 @@ fn classify(tok: &str) -> Option<&'static str> {
     }
     // Hex digests (≤4.0 bits/char), UUIDs, and mem_ ids stay below 4.3.
     // Skip path/URL-like tokens to avoid false positives on paths with digits
-    // (their segments are checked one by one in `find_secrets`).
+    // (their segments are checked one by one in `find_secrets`), and names.
     // Note: requires both digits and letters; purely alphabetic tokens are not checked.
     if len >= 32
         && tok.chars().any(|c| c.is_ascii_digit())
         && tok.chars().any(|c| c.is_ascii_alphabetic())
         && entropy(tok) > 4.3
         && !is_path_like(tok)
+        && !is_name(tok)
     {
         return Some("high-entropy token");
     }
@@ -349,6 +371,33 @@ mod tests {
         assert!(find_secrets("a1b2c3d4e5f60718293a4b5c6d7e8f90a1b2c3d4e5f60718293a4b5c6d7e8f90").is_empty());
         assert!(find_secrets("mem_0f8fad5bd9cb469fa16570867728950e").is_empty());
         assert!(find_secrets("/home/guohai/Dev/Agora.Build/Atem/designs/atem-memory.md").is_empty());
+    }
+
+    /// Long names with digits are no values; a value in the same form still is one.
+    #[test]
+    fn names_of_words_and_numbers_pass() {
+        for name in [
+            "atem-v0.20.0-test.19-linux-x86_64.tar.gz",
+            "boost-graph_1.67.0_x64-windows-static.list",
+            "_contextvars.cpython-312-x86_64-linux-gnu.so",
+            "Agora_Native_SDK_for_Mac_v4.6.0_FULL.zip",
+            "plans/v0.20/macos-aarch64-backup_19.zip",
+        ] {
+            assert!(name.len() >= 32 && entropy(name) > 4.3, "{name} passes anyway");
+            let text = format!("tar xzf {name}");
+            assert_eq!(redact_secrets(&text), text);
+        }
+        for value in [
+            // A mixed piece of four, a word in two cases, a word and a number too long.
+            "atem-v0.20.0-test.19-linux-x8b6_64.tar.gz",
+            "atem-v0.20.0-test.19-linUx-x86_64.tar.gz",
+            "abcdefghijklmnopq-v0.20.0-test.19-linux.gz",
+            "atem-v0.20.0-test.19-linux98765-x86_64.tar.gz",
+            "ATEM12-v0.20.0-test.19-linux-x86_64.tar.gz",
+            "Q4mTLy5h9qtD46vr-dMgotPH9WrZ_DsLxThPD9vtlf",
+        ] {
+            assert_eq!(redact_secrets(value), "[redacted]", "{value}");
+        }
     }
 
     #[test]

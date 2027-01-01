@@ -297,7 +297,7 @@ impl Server {
     fn page(&self) -> Page {
         let mut local = None;
         within("the server's address", || {
-            local = link(&self.text(), "Local:");
+            local = local_page(&self.text());
             local.is_some()
         });
         Page::open(&local.unwrap())
@@ -317,6 +317,12 @@ fn link(output: &str, label: &str) -> Option<String> {
         .lines()
         .find_map(|line| line.trim().strip_prefix(label))
         .map(|value| value.trim().to_string())
+}
+
+/// The page of this machine's own, without the mark after it.
+fn local_page(output: &str) -> Option<String> {
+    let value = link(output, "Local:")?;
+    value.split_whitespace().next().map(str::to_string)
 }
 
 /// A browser with the server's access cookie.
@@ -792,7 +798,7 @@ while IFS= read -r line; do :; done",
     let signed = token.lines().find(|l| l.starts_with("007"));
     check_signed(signed.unwrap_or_else(|| panic!("{token}")), DEV);
     let server = read("server");
-    let page = Page::open(&link(&server, "Local:").unwrap_or_else(|| panic!("{server}")));
+    let page = Page::open(&local_page(&server).unwrap_or_else(|| panic!("{server}")));
     let (status, body) = page.token();
     assert_eq!((status, &body["app_id"]), (200, &json!(DEV.0)), "{body}");
     let beside = ran(host.command(&RTM, &host.checkout()));

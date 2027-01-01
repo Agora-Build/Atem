@@ -139,10 +139,16 @@ impl Drop for Running {
 }
 
 fn link<'a>(output: &'a str, label: &str) -> &'a str {
-    output
+    let value = output
         .lines()
         .find_map(|line| line.trim().strip_prefix(label).map(str::trim))
-        .unwrap_or_else(|| panic!("missing {label}: {output}"))
+        .unwrap_or_else(|| panic!("missing {label}: {output}"));
+    // This machine's own link says so.
+    if label == "Local:" {
+        let link = value.strip_suffix("  (only on this machine)");
+        return link.unwrap_or_else(|| panic!("no mark: {output}"));
+    }
+    value
 }
 
 /// The command for agents, on the line after the link `label`.
@@ -157,7 +163,7 @@ fn for_agents<'a>(output: &'a str, label: &str) -> &'a str {
 
 /// After each link, the command that reads its page.
 fn check_commands(output: &str, target: &str) {
-    for label in ["Local:", "LAN:", "Cloudflared:", "Ngrok:", "Custom:"] {
+    for label in ["LAN:", "Cloudflared:", "Ngrok:", "Custom:", "Local:"] {
         if label == "Custom:" && !output.contains(label) {
             continue;
         }
@@ -176,12 +182,15 @@ fn check_links(output: &str, target: &str) {
     let lines: Vec<_> = output.lines().filter(is_link).collect();
     let first = lines
         .iter()
-        .position(|line| line.trim_start().starts_with("Local:"))
+        .position(|line| line.trim_start().starts_with("LAN:"))
         .unwrap();
-    for (offset, label) in ["Local:", "LAN:", "Cloudflared:", "Ngrok:"]
-        .iter()
-        .enumerate()
-    {
+    let mut labels = vec!["LAN:", "Cloudflared:", "Ngrok:"];
+    if output.contains("Custom:") {
+        labels.push("Custom:");
+    }
+    // The one that opens on no other device comes last.
+    labels.push("Local:");
+    for (offset, label) in labels.iter().enumerate() {
         let line = lines[first + offset];
         assert!(line.trim_start().starts_with(label), "{output}");
         let value = line.split_once(':').unwrap().1.trim();
@@ -192,12 +201,6 @@ fn check_links(output: &str, target: &str) {
         .filter(|line| line.trim_start().starts_with("DIR:"))
     {
         assert_eq!(dir.find(dir.split_once(':').unwrap().1.trim()), Some(16));
-    }
-    if let Some(custom) = lines
-        .get(first + 4)
-        .filter(|line| line.trim_start().starts_with("Custom:"))
-    {
-        assert_eq!(custom.find("https://"), Some(16), "{custom}");
     }
     assert!(!output.contains("Network:"));
     let local = reqwest::Url::parse(link(output, "Local:")).unwrap();
@@ -220,8 +223,8 @@ fn foreground_links_preserve_path_and_code_and_ctrl_c_reaps_tunnels() {
         .arg(fixture.file())
         .arg("--no-browser");
     let mut server = fixture.start(&mut command);
-    within("both public links", || {
-        fixture.read("output").contains("Cloudflared:") && fixture.read("output").contains("Ngrok:")
+    within("its links", || {
+        fixture.read("output").contains("Press Ctrl+C")
     });
     let output = fixture.read("output");
     check_links(&output, "/spec%20with%20spaces.md");

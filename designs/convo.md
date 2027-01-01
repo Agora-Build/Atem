@@ -161,8 +161,9 @@ atem serv convo [--channel NAME] [--rtc-user-id ID] [--agent-user-id ID] [--conf
 The server binds `0.0.0.0` with a self-signed certificate for loopback, the LAN address (as an
 `sslip.io` name) and `extra_hostnames` from `config.toml`, so a phone on the LAN can open it. It
 starts a Cloudflared quick tunnel and an Ngrok tunnel when their executables are on `PATH`
-(`src/web_server/tunnels.rs`), prints Local, LAN, Cloudflared, Ngrok and Custom URLs (a missing tool
-is left out, a failed tunnel shows `(unavailable)`), each with this start's access code (`?t=…`),
+(`src/web_server/tunnels.rs`), prints LAN, Cloudflared, Ngrok and Custom URLs (a missing tool
+is left out, a failed tunnel shows `(unavailable)`) and last the Local one, marked `(only on this
+machine)`, each with this start's access code (`?t=…`),
 and opens the browser. Every route below needs the code (see Access and masking). It does not register in `serv list`.
 
 | Route | Purpose |

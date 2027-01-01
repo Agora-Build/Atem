@@ -150,7 +150,7 @@ skip() {
 # without the code; every later request (page or API) needs the cookie;
 # anything else is a plain 404.
 
-# printed_code <log> <port> <pid>: the code in the "Local:" URL the server
+# printed_code <log> <port> <pid>: the code in the first URL the server
 # (process <pid>) printed to <log>; empty when there is none. `serv rtc` and
 # `serv convo` print their URLs only after their tunnels started (each may
 # take 15 s, tunnels.rs START_TIMEOUT), so this waits up to 30 s, and stops
