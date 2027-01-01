@@ -444,7 +444,7 @@ pub enum ServCommands {
     /// raw bytes. Useful for browsing AI-generated docs on a remote
     /// machine.
     #[command(after_help = "EXAMPLES:
-  # Foreground — print Local/Network/Custom URLs, open browser
+  # Foreground — print LAN/Custom/Local URLs, open browser
   atem serv files /home/me/docs
 
   # Single file — serves the parent dir, URL points at the file

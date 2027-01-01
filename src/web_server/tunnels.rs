@@ -104,6 +104,10 @@ struct Link {
     url: String,
 }
 
+/// Beside a URL of this machine's own (`localhost`), which comes last: the others
+/// open on other devices too.
+pub const ONLY_HERE: &str = "(only on this machine)";
+
 pub fn field(label: &str, value: impl std::fmt::Display) {
     println!("  {:<13} {value}", format!("{label}:"));
 }
@@ -126,8 +130,8 @@ pub struct StartupReport {
 }
 
 impl StartupReport {
-    /// Each link and, where agents read the pages, the command that reads
-    /// this one: with the pin, but for a tunnel's own certificate.
+    /// Each link, this machine's own last, and, where agents read the pages, the
+    /// command that reads this one: with the pin, but for a tunnel's own certificate.
     pub fn print_urls(
         &self,
         access: &AccessCode,
@@ -143,7 +147,6 @@ impl StartupReport {
                 field("For agents", agent_command(url, key));
             }
         };
-        print("Local", local, pin);
         print("LAN", lan, pin);
         for provider in [Provider::Cloudflared, Provider::Ngrok] {
             if let Some(link) = self.links.iter().find(|link| link.provider == provider) {
@@ -160,9 +163,13 @@ impl StartupReport {
         for url in custom {
             print("Custom", url, pin);
         }
+        field("Local", format_args!("{local}  {ONLY_HERE}"));
+        if pin.is_some() {
+            field("For agents", agent_command(local, pin));
+        }
     }
 
-    /// The URLs `print_urls` prints after Local and LAN (public tunnels,
+    /// The URLs `print_urls` prints between LAN and Local (public tunnels,
     /// each with the access code, then the custom hostnames), for the
     /// server registry (`atem serv list <id>`).
     pub fn links(
