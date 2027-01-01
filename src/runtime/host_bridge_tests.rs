@@ -2892,6 +2892,32 @@ fn a_denial_carries_the_message_and_a_terminal_answer_resolves_the_push() {
     });
 }
 
+/// The terminal window's focus goes to Codex and releases no hook of its.
+#[test]
+fn a_look_at_the_window_releases_no_hook() {
+    local(async {
+        let mut rt = Runtime::start_pinned().await;
+        let mut client = rt.client().await;
+        let fake = rt.dir.path().join("fake");
+        let session = rt.launch_approval_agent(&mut client, "codex", &fake).await;
+        let sid = session.id.clone();
+        rt.peer.hello().await;
+        listed(&mut rt.peer, &sid).await;
+        let call = json!({"tool_name": "shell", "tool_input": {"command": "cargo build"}});
+        ask(&fake, 1, call);
+        let asks = |v: &Value| is_session(v, "approval_request");
+        rt.peer.wait(asks).await;
+        attach_client(&mut client, &sid, 24, 80).await;
+        let focus = b"\x1b[I\x1b[O";
+        client.send(&ClientMsg::input(&sid, focus)).await.unwrap();
+        agent_input(&fake, focus).await;
+        rt.peer.drain(Duration::from_millis(300)).await;
+        let closed = |v: &Value| is_session(v, "approval_closed");
+        assert!(!rt.peer.seen.iter().any(closed));
+        rt.shutdown().await;
+    });
+}
+
 #[test]
 fn input_to_codex_releases_its_waiting_hooks_first() {
     local(async {
@@ -2927,13 +2953,6 @@ fn input_to_codex_releases_its_waiting_hooks_first() {
             300_000
         );
         attach_client(&mut client, &sid, 24, 80).await;
-        // A look at the window is no input.
-        let focus = ClientMsg::input(&sid, b"\x1b[I\x1b[O");
-        client.send(&focus).await.unwrap();
-        let peer = &mut rt.peer;
-        peer.drain(Duration::from_millis(300)).await;
-        let closed = |v: &Value| is_session(v, "approval_closed");
-        assert!(!peer.seen.iter().any(closed));
         client.send(&ClientMsg::input(&sid, b"L")).await.unwrap();
         let peer = &mut rt.peer;
         let a = aid.clone();
@@ -2956,7 +2975,7 @@ fn input_to_codex_releases_its_waiting_hooks_first() {
         .await;
         // The next key reaches Codex's own dialog.
         client.send(&ClientMsg::input(&sid, b"M")).await.unwrap();
-        agent_input(&fake, b"\x1b[I\x1b[OM").await;
+        agent_input(&fake, b"M").await;
         let peer = &mut rt.peer;
 
         // The lease holder's terminal input releases it the same way.
@@ -3012,7 +3031,7 @@ fn input_to_codex_releases_its_waiting_hooks_first() {
         let at = peer.wait_from(from, |v| is_terminal(v, "written")).await;
         assert_eq!(peer.seen[at]["data"]["sequence"], 1);
         assert_eq!(peer.seen[at]["data"]["error"], Value::Null);
-        agent_input(&fake, b"\x1b[I\x1b[OMS").await;
+        agent_input(&fake, b"MS").await;
         // Only the keys typed at Codex's own dialog reached it.
         let input = std::fs::read(fake.join("input")).unwrap_or_default();
         assert_eq!(input, b"MS", "{input:?}");
