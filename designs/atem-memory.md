@@ -906,8 +906,8 @@ to check `atem status`, then sync again, and "last sync" isn't recorded.
   harvested Claude memories, and every file in a skill. It looks for common
   key prefixes (`sk-`, `AKIA`, `ghp_`, `xox`), JWT and PEM blocks, and long
   high-entropy tokens, but for one that reads as a name: only words, numbers
-  and pieces of at most three characters between its `-`, `_`, `.`, `/` and
-  `+`, as a file's name has. An assignment like `KEY=VALUE` is split so the value
+  and at most three mixed pieces (`x86`, `aarch64`) between its `-`, `_`, `.`,
+  `/` and `+`, as a file's name has. An assignment like `KEY=VALUE` is split so the value
   is checked on its own. Path- and URL-like tokens (containing `://` or
   starting with `/`, `./`, `~/`) skip only the high-entropy check; the
   prefix checks still apply to them.

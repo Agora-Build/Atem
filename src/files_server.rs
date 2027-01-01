@@ -1,7 +1,7 @@
 //! `atem serv files <DIR>` — static-file HTTPS server for sharing
 //! AI-generated documents (md, html, png, …) on a remote machine.
 //!
-//! Foreground mode binds 0.0.0.0:<port>, groups Local/LAN/tunnel/Custom
+//! Foreground mode binds 0.0.0.0:<port>, groups LAN/tunnel/Custom/Local
 //! URLs in an aligned block, and serves files under
 //! the chosen directory. Markdown files are rendered to HTML by
 //! default; append `?raw=1` to any URL to view the raw bytes.

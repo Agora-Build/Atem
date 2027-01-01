@@ -46,24 +46,27 @@ fn may_end_a_key(line: &str) -> bool {
     base64_runs(line).filter(word).count() < 2 && !line.chars().any(|c| !c.is_ascii() && c.is_alphabetic())
 }
 
-/// The longest word of a name ([`is_name`]).
+/// The longest word of a name ([`is_name`]), and how many mixed pieces it may have.
 const LONGEST_WORD: usize = 16;
+const MOST_MIXED: usize = 3;
 
 /// Whether `tok` reads as a name, of a file for example: between its `-`, `_`, `.`,
-/// `/` and `+` stand only words, numbers, words with a short number, and pieces of at
-/// most three characters. A random value has longer mixed pieces.
+/// `/` and `+` stand only words and numbers, and a few mixed pieces: a word with a
+/// short number (`aarch64`), or at most three characters (`x86`, `v0`). A random
+/// value has longer ones, or more of them.
 fn is_name(tok: &str) -> bool {
+    let mut mixed = 0;
     tok.split(['-', '_', '.', '/', '+']).all(|piece| {
         let word = piece.trim_end_matches(|c: char| c.is_ascii_digit());
         let number = piece.len() - word.len();
-        let one_case = word.chars().skip(1).all(|c| c.is_ascii_lowercase())
-            || number == 0 && word.chars().all(|c| c.is_ascii_uppercase());
-        piece.len() <= 3
-            || word.is_empty()
-            || word.starts_with(|c: char| c.is_ascii_alphabetic())
-                && one_case
-                && word.len() <= LONGEST_WORD
-                && number <= 4
+        let short = word.len() <= LONGEST_WORD;
+        let lower = word.chars().enumerate().all(|(i, c)| c.is_ascii_lowercase() || i == 0 && c.is_ascii_uppercase());
+        let upper = word.chars().all(|c| c.is_ascii_uppercase());
+        if word.is_empty() || number == 0 && short && (lower || upper) {
+            return true;
+        }
+        mixed += 1;
+        mixed <= MOST_MIXED && (piece.len() <= 3 || short && lower && number <= 4)
     })
 }
 
@@ -382,6 +385,9 @@ mod tests {
             "_contextvars.cpython-312-x86_64-linux-gnu.so",
             "Agora_Native_SDK_for_Mac_v4.6.0_FULL.zip",
             "plans/v0.20/macos-aarch64-backup_19.zip",
+            // Three mixed pieces.
+            "iwlwifi-QuZ-a0-hr-b0-73.ucode.zst",
+            "x86-QuZ-b0-atem-linux-words-gnu-2027.tgz",
         ] {
             assert!(name.len() >= 32 && entropy(name) > 4.3, "{name} passes anyway");
             let text = format!("tar xzf {name}");
@@ -394,6 +400,9 @@ mod tests {
             "abcdefghijklmnopq-v0.20.0-test.19-linux.gz",
             "atem-v0.20.0-test.19-linux98765-x86_64.tar.gz",
             "ATEM12-v0.20.0-test.19-linux-x86_64.tar.gz",
+            // Too many mixed pieces.
+            "Ko1-cRu-PMg-4Rl-XsI-FUH-5yA-vzx-qYF",
+            "a1B-c2D-e3F-g4H-linux-word-Test-07-kmzq",
             "Q4mTLy5h9qtD46vr-dMgotPH9WrZ_DsLxThPD9vtlf",
         ] {
             assert_eq!(redact_secrets(value), "[redacted]", "{value}");

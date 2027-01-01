@@ -33,7 +33,7 @@ pub struct AtemConfig {
     /// Extra hostnames the machine is reachable on, beyond loopback + LAN IP.
     /// Each entry is baked into the self-signed cert's SAN list so browsers
     /// that hit any of these names get a valid TLS handshake, and the URL
-    /// is printed alongside Local/Network when a server starts.
+    /// is printed alongside LAN and Local when a server starts.
     ///
     /// Typical examples:
     ///   extra_hostnames = ["genie.netbird.cloud", "dev.mytailnet.ts.net"]
