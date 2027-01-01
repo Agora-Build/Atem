@@ -431,7 +431,8 @@ Two equivalent forms; the chat form answers in chat ops.
   integration or a browser grant (`forbidden`). Each file of a `message` has its
   `digest` (SHA-256): a device that has no such file reads it with `file_get`,
   piece by piece, `view` being enough. `file_gone`: it isn't on the host any
-  more; `file_changed`: the agent changed it. The same section has the rules.
+  more, or the host can't read it; `file_changed`: the agent changed it. The same
+  section has the rules.
 
 ### 3.3 Receipt states and their chat form
 

@@ -545,11 +545,13 @@ bounds: [session-v1 §6](protocol/atem-session-v1.md#files)). The host's side:
   conversation shows its older session's files. A thread compares the file with
   its digest; the result stands while the disk says the same of the file (device,
   inode, size, both times), which is looked at before and after each read of a
-  piece. The bytes go through the runtime's pass, a piece a request. At most 2
-  pieces a device wait for a check, and nothing else is kept for the reader. A
-  third one, a file written to during its check, and a channel that has more than
-  512 KB waiting (terminal frames wait then, too) are `busy`. A message's
-  `digest` is read from the file's record as the message is sent.
+  piece; on a disk that keeps its times in whole seconds, only the device's own
+  comparison finds a second write in the same one. The bytes go through the
+  runtime's pass, a piece a request. At most 2 pieces a device wait for a check,
+  and nothing else is kept for the reader. A third one, a file written to during
+  its check, and a channel that has more than 512 KB waiting (terminal frames
+  wait then, too) are `busy`. A message's `digest` is read from the file's record
+  as the message is sent.
 - **Reading them without an approval**: Claude's settings for the session allow
   `Read` in the session's own folder of files, from the launch on (a session
   started by an older Atem asks, and so does one whose profile's path holds a
