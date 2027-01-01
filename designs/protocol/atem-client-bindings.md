@@ -412,7 +412,7 @@ list / acquire / renew / release / submit_prompt / submit_interrupt /
 submit_stop / submit_approval / submit_rule_revoke / submit_model / receipt_query /
 approval_seen / revoke_grant / send_membership / terminal_subscribe /
 chat_open / send_host_enc_key_new /
-send_file_open / send_file_put / send_file_drop /
+send_file_open / send_file_put / send_file_drop / send_file_get /
 send_work_resume / send_work_done / send_activity_list /
 send_cred_requests / send_cred_answer / send_host_lock / send_unlock_begin
                                         → Outgoing{id, frame}   send; replies carry re = id
@@ -527,8 +527,9 @@ each file first, then sends the prompt, which names them.
 | `ClientConnection::send_file_open(session_id, file, now)` | `file_open`: starts the file's upload, or finds the one there is |
 | `ClientConnection::send_file_put(session_id, file_id, offset, piece, now)` | `file_put`: the piece that starts at the byte `offset`, as raw bytes (the core encodes them) |
 | `ClientConnection::send_file_drop(session_id, file_id, now)` | `file_drop`: removes a file no prompt named; fine when there is none |
+| `ClientConnection::send_file_get(session_id, file_id, offset, now)` | `file_get`: the piece of a message's file that starts at the byte `offset` ("To open a message's file" below) |
 
-The three requests need `control`, no lease. The host answers each with
+The first three requests need `control`, no lease. The host answers each with
 `file_state`: a `ClientEvent::Session` with `op` `file_state` and `re` the
 request's `id`. The `data` of its `json` has `file_id`, `received` (the bytes
 the host has) and `ready` (the host has the whole file and its digest matches).
@@ -564,6 +565,31 @@ A refusal arrives as `ClientEvent::Error` with `re` the request's `id`:
 A prompt refused `lease_held` leaves the files on the host: "Take over and send"
 uploads nothing again.
 
+To open a message's file on an own device (`view` is enough, no lease):
+
+1. A chat message's `files` have `file_id`, `name`, `size`, `media_type` and
+   `digest`, or `removed: true` when the host hasn't the file any more. One with
+   neither (its record on the host is lost) is shown and can't be opened. When
+   the device has a file with that `digest`, open it. A file of 0 bytes needs no
+   request.
+2. Send `send_file_get` from `offset` 0. The answer is a `ClientEvent::Session`
+   with `op` `file_data` and `re` the request's `id`; the `data` of its `json` has
+   `file_id`, `offset` and `data`, standard base64 of `piece_bytes` bytes, or of
+   what is left. At most 2 requests may wait, for one file at a time in the whole
+   device.
+3. After a new channel, or 20 s without an answer, ask again from the bytes the
+   device has. To cancel, stop asking.
+4. Hash the whole file and compare it with `digest`. When it differs, drop it and
+   start again once.
+
+| `code` | what the app does |
+|---|---|
+| `busy` | asks again once the pieces before it came, or after a second when none is due |
+| `file_gone` | drops what it has and says that the host no longer has the file, or can't read it |
+| `file_changed` | the same, in the middle of a file too: the agent changed the file on the host, which has no other copy |
+| `unknown_session`, `stale_target` | the session isn't on the host any more, or started again: lists again |
+| `forbidden` | an integration or a browser grant asked |
+
 The binding refuses with `Request`, before anything is sealed, a file that
 breaks a rule (`invalid file`), a piece that isn't 1 to 98,304 bytes
 (`invalid piece`) and a prompt whose `files` aren't 1 to 10 different UUID v4s
@@ -571,13 +597,15 @@ breaks a rule (`invalid file`), a piece that isn't 1 to 98,304 bytes
 
 JS: `chatFileLimits()` → `{fileBytes, files, pieceBytes}`, `chatFileName(name)`,
 `chatFileCheck(file)` (`undefined` when the file may be sent), `sendFileOpen(sessionId,
-file, nowMs)`, `sendFilePut(sessionId, fileId, offset, piece, nowMs)` and
-`sendFileDrop(sessionId, fileId, nowMs)`, with `file` `{fileId, name, size,
+file, nowMs)`, `sendFilePut(sessionId, fileId, offset, piece, nowMs)`,
+`sendFileDrop(sessionId, fileId, nowMs)` and
+`sendFileGet(sessionId, fileId, offset, nowMs)`, with `file` `{fileId, name, size,
 digest, mediaType}`, `offset` a number and `piece` a `Uint8Array`.
 
 Tests: `session/files-v1.json` in the core's `tests/session_files.rs`, the FFI's
-`tests/files.rs` and one check of each conformance suite; an upload and its
-prompt in the core's `tests/client_e2e.rs` and in the end-to-end test.
+`tests/files.rs` and one check of each conformance suite; an upload, its
+prompt and the file read back in the core's `tests/client_e2e.rs` and in the
+end-to-end test.
 
 ### Questions and plans
 

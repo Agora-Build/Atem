@@ -57,7 +57,7 @@
 //! trust (`confirm_approval_rules`; the worker drops the rest, and allows by
 //! none until then), and a rebind or trust change drops them all.
 use super::broker::{BrokerSession, SessionState as BrokerState, WriteOutcome, WriteTag};
-use super::chat_files::{Asked, ChatFiles, Limits as FileLimits, Pass as FilesPass};
+use super::chat_files::{Asked, ChatFiles, FULL, Limits as FileLimits, Pass as FilesPass};
 use super::delegated::start::{DelegatedStart, StartView};
 use super::delegated::station::{
     Call as StationCall, Inbound as StationInbound, LinkKind, Station,
@@ -81,9 +81,9 @@ use crate::session_protocol::file_journal::FileJournal;
 use crate::session_protocol::host::{
     AdoptedChat, Attach, ChatReply, DETAIL_AGENT_BUSY, DETAIL_DELIVERED_WHILE_BUSY,
     DETAIL_MENU_CLOSED, DETAIL_MENU_NOT_CLOSED, DETAIL_SENT_AS_COMMAND, DETAIL_TURN_DONE,
-    DETAIL_TURN_INTERRUPTED, DETAIL_UNKNOWN_COMMAND, DispatchReport, Effect, HostConfig,
-    HostContext, HostInterrupt, LEASE_EPOCH_BLOCK, LEASE_MS, Origin, RECONCILE_MS, Reconciled,
-    SessionHost, SessionSpec, random_ids, reconcile_turn,
+    DETAIL_TURN_INTERRUPTED, DETAIL_UNKNOWN_COMMAND, DispatchReport, Effect, FileRequest,
+    HostConfig, HostContext, HostInterrupt, LEASE_EPOCH_BLOCK, LEASE_MS, Origin, RECONCILE_MS,
+    Reconciled, SessionHost, SessionSpec, random_ids, reconcile_turn,
 };
 use crate::session_protocol::journal::TurnIds;
 use crate::session_protocol::membership::{
@@ -3299,10 +3299,18 @@ impl HostBridge {
                     principal,
                     request,
                 } => {
-                    let asked = Asked { attachment, re };
                     let (now, mut done) = (host_now().wall_ms, FilesPass::default());
-                    self.files
-                        .handle(&session_id, &principal, request, asked, now, &mut done);
+                    let reads = matches!(request, FileRequest::Get { .. });
+                    let full = reads && self.r9.backlog(&attachment) > R9_FRAME_BACKLOG;
+                    let asked = Asked { attachment, re };
+                    if full {
+                        // More pieces than the device's channel takes would
+                        // close it.
+                        done.answers.push((asked, Err(FULL)));
+                    } else {
+                        self.files
+                            .handle(&session_id, &principal, request, asked, now, &mut done);
+                    }
                     self.files_done(done, cx);
                 }
                 Effect::FilesNamed {

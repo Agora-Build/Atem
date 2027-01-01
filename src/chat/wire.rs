@@ -145,6 +145,9 @@ struct FileBody<'a> {
     name: &'a str,
     size: u64,
     media_type: &'a str,
+    /// Of the bytes that were sent, while the host has the file.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    digest: Option<String>,
     /// It is no longer on the host.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     removed: bool,
@@ -263,6 +266,7 @@ fn file_body(f: &FileRef) -> FileBody<'_> {
         name: &f.name,
         size: f.size,
         media_type: &f.media_type,
+        digest: f.digest(),
         removed: f.removed(),
     }
 }

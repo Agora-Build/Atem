@@ -952,6 +952,39 @@ fn a_phone_sends_a_file_and_names_it_in_a_prompt() {
     });
     assert!(has_receipt(&ev, ReceiptState::Accepted));
 
+    // Another of the account's devices reads it back.
+    let mac = Device::native(&world, "dev-mac", world.log(&L));
+    let mut mac_wire = world.tcp();
+    let mut m = mac.connect(&mut mac_wire).unwrap();
+    list(&mut m, &mut mac_wire, now());
+    let get = m.send_file_get(SES_A, &id, 0, now());
+    let Event::Session(piece) = answer(&mut m, &mut mac_wire, get, now()) else {
+        panic!("no piece")
+    };
+    let Op::FileData {
+        file_id,
+        offset,
+        data,
+    } = piece.op
+    else {
+        panic!("{piece:?}")
+    };
+    use base64::Engine as _;
+    let bytes = base64::engine::general_purpose::STANDARD
+        .decode(data)
+        .unwrap();
+    assert_eq!((file_id, offset), (id.clone(), 0));
+    assert_eq!(atem_client::canonical::sha256_hex(&bytes), file.digest);
+    let refusals = [
+        (id.as_str(), 90_007, "invalid_request"),
+        ("eeeeeeee-0000-4000-8000-000000000009", 0, "file_gone"),
+    ];
+    for (file_id, offset, code) in refusals {
+        let get = m.send_file_get(SES_A, file_id, offset, now());
+        let refused = error(answer(&mut m, &mut mac_wire, get, now()));
+        assert_eq!(refused, (code.into(), vec![]));
+    }
+
     // Bytes that aren't the file named, and a file dropped.
     let other = ChatFile {
         file_id: "eeeeeeee-0000-4000-8000-000000000003".into(),

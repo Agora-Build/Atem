@@ -160,6 +160,10 @@ pub enum ErrorCode {
     /// A `submit` names files that aren't ready (`file_ids`); nothing was
     /// accepted.
     FilesNotReady,
+    /// `file_get`: the host has no such file of a message (any more).
+    FileGone,
+    /// `file_get`: what stands there isn't the file that was sent.
+    FileChanged,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -878,6 +882,19 @@ pub enum Op {
     },
     /// The answer to each of the three.
     FileState(FileState),
+    /// The piece of a message's file that starts at `offset`: an own
+    /// device's, which has read the file's facts in the message.
+    FileGet {
+        binding: Binding,
+        file_id: String,
+        offset: u64,
+    },
+    /// Its answer, in standard padded base64.
+    FileData {
+        file_id: String,
+        offset: u64,
+        data: String,
+    },
     Receipt(Receipt),
     ReceiptQuery {
         binding: Binding,
@@ -1363,10 +1380,17 @@ impl Op {
             }
             Op::FileOpen { binding, .. }
             | Op::FilePut { binding, .. }
-            | Op::FileDrop { binding, .. } => binding.validate(Read),
+            | Op::FileDrop { binding, .. }
+            | Op::FileGet { binding, .. } => binding.validate(Read),
             Op::FileState(state) => {
                 uuid(&state.file_id, "file_id")?;
                 safe(state.received, "received")
+            }
+            Op::FileData {
+                file_id, offset, ..
+            } => {
+                uuid(file_id, "file_id")?;
+                safe(*offset, "offset")
             }
             Op::Receipt(r) => r.validate(),
             Op::ReceiptQuery {

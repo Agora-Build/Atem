@@ -2556,11 +2556,14 @@ impl Upload<'_> {
         d.wait(router, |v| v["re"] == id)
     }
 
-    fn open(&self, d: &mut Dev, router: &mut Router) -> Value {
+    fn digest(&self) -> String {
         use sha2::{Digest, Sha256};
-        let digest = atem_client::encoding::hex(&Sha256::digest(self.bytes));
+        atem_client::encoding::hex(&Sha256::digest(self.bytes))
+    }
+
+    fn open(&self, d: &mut Dev, router: &mut Router) -> Value {
         let file = json!({"file_id": self.id, "name": self.name, "size": self.bytes.len(),
-                          "digest": digest, "media_type": "application/octet-stream"});
+                          "digest": self.digest(), "media_type": "application/octet-stream"});
         self.ask(d, router, "file_open", json!({ "file": file }))
     }
 
@@ -2586,6 +2589,39 @@ impl Upload<'_> {
             assert_eq!(last["op"], "file_state", "{last}");
         }
         last
+    }
+
+    /// The piece at `offset`, or the refusal's code.
+    fn piece(&self, d: &mut Dev, router: &mut Router, id: &str) -> Result<Vec<u8>, String> {
+        use base64::Engine as _;
+        let answer = Self::answer(d, router, id);
+        if answer["op"] == "error" {
+            return Err(answer["code"].as_str().unwrap().to_string());
+        }
+        assert_eq!(answer["file_id"], self.id, "{}", answer["op"]);
+        let data = answer["data"].as_str().unwrap();
+        let engine = base64::engine::general_purpose::STANDARD;
+        Ok(engine.decode(data).unwrap())
+    }
+
+    /// Reads the file on `d` from `from`, two pieces at a time; what came
+    /// before a refusal, and the refusal's code.
+    fn get(&self, d: &mut Dev, router: &mut Router, from: usize) -> (Vec<u8>, Option<String>) {
+        let mut waiting = std::collections::VecDeque::new();
+        let (mut at, mut read) = (from, Vec::new());
+        while at < self.bytes.len() || !waiting.is_empty() {
+            if at < self.bytes.len() && waiting.len() < 2 {
+                let fields = json!({"file_id": self.id, "offset": at});
+                waiting.push_back(self.send(d, router, "file_get", fields));
+                at += PIECE;
+                continue;
+            }
+            match self.piece(d, router, &waiting.pop_front().unwrap()) {
+                Ok(piece) => read.extend(piece),
+                Err(code) => return (read, Some(code)),
+            }
+        }
+        (read, None)
     }
 }
 
@@ -2689,6 +2725,8 @@ fn a_phones_file_survives_a_cut_and_goes_with_its_prompt() {
                               "media_type": "application/octet-stream"});
         if removed {
             file["removed"] = json!(true);
+        } else {
+            file["digest"] = json!(up.digest());
         }
         assert_eq!(m["files"], json!([file]), "{m}");
         assert_eq!(m["parts"][0]["markdown"], "what is in this?", "{m}");
@@ -2708,8 +2746,42 @@ fn a_phones_file_survives_a_cut_and_goes_with_its_prompt() {
     let refused = up.ask(&mut p, &mut router, "file_drop", json!({"file_id": up.id}));
     assert_eq!(refused["code"], "invalid_request", "{refused}");
 
+    // The Mac, which hasn't the file, reads it from the host.
+    next_init();
+    let mut m = Dev::connect(&mut router, "mac", "relay", &rig.log, &mac());
+    m.list(&mut router, &sid);
+    let started = Instant::now();
+    let (read, refused) = up.get(&mut m, &mut router, 0);
+    assert_eq!(refused, None);
+    assert!(read == big, "the bytes differ");
+    let took = started.elapsed().as_secs_f64();
+    println!(
+        "50 MB read back in {took:.1} s ({:.1} MB/s)",
+        big.len() as f64 / took / 1e6
+    );
+    // One that asks for far more at once than it may keeps its channel:
+    // each request gets its piece or `busy`.
+    let asked: Vec<(usize, String)> = (0..60)
+        .map(|n| {
+            let fields = json!({"file_id": up.id, "offset": n * PIECE});
+            (n, up.send(&mut m, &mut router, "file_get", fields))
+        })
+        .collect();
+    let mut busy = 0;
+    for (n, id) in asked {
+        match up.piece(&mut m, &mut router, &id) {
+            Ok(piece) => assert!(piece == big[n * PIECE..(n + 1) * PIECE]),
+            Err(code) => {
+                assert_eq!(code, "busy");
+                busy += 1;
+            }
+        }
+    }
+    println!("60 pieces asked for at once: {busy} busy");
+
     // The runtime starts again: the chat is read back from the agent's
-    // own record.
+    // own record. A read goes on from where it was; one of a file that
+    // changed or went ends with why.
     for removed in [false, true] {
         drop(router);
         rig.stop();
@@ -2722,6 +2794,19 @@ fn a_phones_file_survives_a_cut_and_goes_with_its_prompt() {
         p.list(&mut router, &sid);
         p.open_chat(&mut router, &sid);
         check(&p.wait(&mut router, shown), removed);
+        if removed {
+            let gone = up.get(&mut p, &mut router, 0);
+            assert_eq!(gone, (vec![], Some("file_gone".into())));
+            continue;
+        }
+        let from = big.len() - 2 * PIECE - 5;
+        let (read, refused) = up.get(&mut p, &mut router, from);
+        assert_eq!((read.as_slice(), refused), (&big[from..], None));
+        let mut changed = big.clone();
+        changed[0] ^= 1;
+        std::fs::write(&place, changed).unwrap();
+        let (_, refused) = up.get(&mut p, &mut router, from);
+        assert_eq!(refused.as_deref(), Some("file_changed"));
     }
 }
 

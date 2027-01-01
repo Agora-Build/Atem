@@ -123,7 +123,8 @@
 //! - [`files`]: files in chat (session-v1 §6 "Files"): a file as its sender
 //!   describes it, its rules, a disk name made valid, and the limits
 //!   (`ClientConnection::send_file_open`, `send_file_put` and
-//!   `send_file_drop` send them, `submit_prompt` names them);
+//!   `send_file_drop` send them, `submit_prompt` names them, `send_file_get`
+//!   reads a message's);
 //! - [`approvals`]: an approval's card with Claude's questions or plan
 //!   (session-v1 §6a), its reader, and the check of an answer to a question
 //!   (`ClientConnection::submit_approval` sends it);

@@ -591,6 +591,9 @@ fn one_authority_check_per_request() {
         need("agentChat", json!({"op": "send_anyway"})),
         Need::Manage
     );
+    // And `file_get` (session-v1 §6 "Files"): that the device may see the
+    // session is the host's check.
+    assert_eq!(need("session", json!({"op": "file_get"})), Need::Manage);
     assert_eq!(
         bot.authorize(Need::Manage, None),
         Err(Denied::Forbidden),

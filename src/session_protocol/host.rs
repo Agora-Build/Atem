@@ -145,7 +145,7 @@ use super::wire::{
 use crate::chat::codex;
 use crate::chat::history::valid_page_id;
 use atem_client::principal::{Authority, ScopeView};
-use atem_client::session::files::{ChatFile, FileState, check_file_ids};
+use atem_client::session::files::{ChatFile, check_file_ids};
 use atem_client::session::questions::{AnswerProblem, Question};
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
@@ -361,7 +361,7 @@ pub enum Origin {
     },
 }
 
-/// `file_open`, `file_put` or `file_drop`, as sent.
+/// `file_open`, `file_put`, `file_drop` or `file_get`, as sent.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum FileRequest {
     Open(ChatFile),
@@ -372,6 +372,10 @@ pub enum FileRequest {
     },
     Drop {
         file_id: String,
+    },
+    Get {
+        file_id: String,
+        offset: u64,
     },
 }
 
@@ -3707,6 +3711,11 @@ impl<J: Journal> SessionHost<J> {
             Op::FileDrop { binding, file_id } => {
                 self.file_request(att, m.id, &binding, FileRequest::Drop { file_id })
             }
+            Op::FileGet {
+                binding,
+                file_id,
+                offset,
+            } => self.file_request(att, m.id, &binding, FileRequest::Get { file_id, offset }),
             // Host-to-client ops are not requests.
             _ => Err(ErrorCode::UnsupportedVersion),
         });
@@ -3719,6 +3728,8 @@ impl<J: Journal> SessionHost<J> {
     // ── A prompt's files (§6 "Files") ──
 
     /// Who may prompt a session may add files for it: `control`, no lease.
+    /// An own device that sees its chat may read a message's, also once the
+    /// session ended (`file_get`).
     fn file_request(
         &mut self,
         att: &str,
@@ -3728,17 +3739,24 @@ impl<J: Journal> SessionHost<J> {
     ) -> Checked {
         let state = self.check_binding(att, b)?.state;
         let a = &self.attachments[att];
-        if !a.can(Permission::Control) {
+        let reads = matches!(request, FileRequest::Get { .. });
+        let may = match reads {
+            true => a.is_own_device(),
+            false => a.can(Permission::Control),
+        };
+        if !may {
             return Err(ErrorCode::Forbidden);
         }
         // A `file_open`'s fields are the store's to check.
-        if let FileRequest::Put { file_id, .. } | FileRequest::Drop { file_id } = &request
+        if let FileRequest::Put { file_id, .. }
+        | FileRequest::Drop { file_id }
+        | FileRequest::Get { file_id, .. } = &request
             && !wire::is_uuid_v4(file_id)
         {
             return Err(ErrorCode::InvalidRequest);
         }
         let ends = matches!(request, FileRequest::Drop { .. });
-        if state != SessionState::Running && !ends {
+        if state != SessionState::Running && !ends && !reads {
             return Err(ErrorCode::SessionClosed);
         }
         self.out.push(Effect::File {
@@ -3751,15 +3769,16 @@ impl<J: Journal> SessionHost<J> {
         Ok(())
     }
 
-    /// The runtime's answer to an [`Effect::File`].
+    /// The runtime's answer to an [`Effect::File`]: `file_state` or
+    /// `file_data`.
     pub fn file_answer(
         &mut self,
         att: &str,
         re: String,
-        answer: Result<FileState, (ErrorCode, &'static str)>,
+        answer: Result<Op, (ErrorCode, &'static str)>,
     ) -> Vec<Effect> {
         match answer {
-            Ok(state) => self.send(att, Some(re), Op::FileState(state)),
+            Ok(op) => self.send(att, Some(re), op),
             Err((code, detail)) => self.error(att, Some(re), code, Some(detail)),
         }
         self.take()
@@ -6161,6 +6180,8 @@ pub fn code_text(code: ErrorCode) -> &'static str {
         ErrorCode::NoSpace => "this host has no room for the file",
         ErrorCode::DigestMismatch => "the file changed while it was sent",
         ErrorCode::FilesNotReady => "the files aren't on this host yet",
+        ErrorCode::FileGone => "the file is no longer on this host",
+        ErrorCode::FileChanged => "the file on this host isn't the one that was sent",
     }
 }
 

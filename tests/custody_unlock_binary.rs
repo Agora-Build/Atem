@@ -504,6 +504,8 @@ fn a_grant_ahead_of_its_host_lock_unlocks_once() {
     assert!(ok, "{out}");
     assert!(out.contains("released by dev-mac"), "{out}");
     assert!(!out.contains(NOT_TAKEN), "{out}");
+    // A line reaches the log through a process of its own.
+    rig.serve_until("the unlock in runtime.log", |rig| opened(rig) > 0);
     assert_eq!(opened(&rig), 1, "{}", rig.runtime_log());
 }
 
@@ -1246,7 +1248,10 @@ impl FakeClaude {
                 ("ATEM_TEST_CRED_STATION", station.to_str().unwrap()),
             ],
         );
-        support::within("the fake agent", || dir.join("events").exists());
+        // The agent runs a moment before the runtime lists its session.
+        support::within("the fake agent", || {
+            dir.join("events").exists() && !rig.sandbox.list().is_empty()
+        });
         FakeClaude {
             _frontend: frontend,
             dir,

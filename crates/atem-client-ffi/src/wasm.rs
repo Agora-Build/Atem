@@ -4959,6 +4959,21 @@ impl ClientConnection {
     ) -> JsResult<JsValue> {
         ok(self.0.send_file_drop(session_id, file_id, ms(now_ms)?))
     }
+    /// The piece of a message's file from the byte `offset`, for an own
+    /// device; its answer is the `session` event `file_data`.
+    #[wasm_bindgen(js_name = sendFileGet)]
+    pub fn send_file_get(
+        &self,
+        session_id: String,
+        file_id: String,
+        offset: f64,
+        now_ms: f64,
+    ) -> JsResult<JsValue> {
+        let offset = count(offset, "a piece's offset")?;
+        ok(self
+            .0
+            .send_file_get(session_id, file_id, offset, ms(now_ms)?))
+    }
     #[wasm_bindgen(js_name = submitInterrupt)]
     pub fn submit_interrupt(
         &self,

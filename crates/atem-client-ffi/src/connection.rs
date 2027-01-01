@@ -826,6 +826,21 @@ impl ClientConnection {
         self.request(|a| a.send_file_drop(&session_id, &file_id, now_ms))
     }
 
+    /// `file_get`: the piece of a message's file that starts at `offset`
+    /// (`chat_file_limits`' `piece_bytes`, or what is left), for an own
+    /// device. Its answer is the `file_data` event (`Session`), `data` in
+    /// base64; at most 2 may wait for theirs. The whole file has the message's
+    /// `digest`, or it is dropped.
+    pub fn send_file_get(
+        &self,
+        session_id: String,
+        file_id: String,
+        offset: u64,
+        now_ms: u64,
+    ) -> Result<Outgoing> {
+        self.request(|a| a.send_file_get(&session_id, &file_id, offset, now_ms))
+    }
+
     /// `interrupt` (needs the lease).
     pub fn submit_interrupt(
         &self,

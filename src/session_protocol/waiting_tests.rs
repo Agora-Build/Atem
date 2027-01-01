@@ -615,6 +615,32 @@ fn one_that_may_only_look_takes_nothing_back() {
     assert_eq!(kept(&rt), [1]);
 }
 
+/// A message's file is read by the user's own devices, with `view` alone, and
+/// by no service or browser grant (`file_get`, session-v1 §6 "Files").
+#[test]
+fn only_an_own_device_reads_a_messages_file() {
+    let mut rt = waiting(WaitReason::Task);
+    for (who, may) in [(MAC, true), (LOOK, true), (BOT, false), (WEB, false)] {
+        let get = json!({"type": "session", "data": {"v": 1, "op": "file_get", "id": rid(90),
+            "binding": binding(&rt, who, S1, None), "file_id": rid(91), "offset": 0}});
+        rt.take(who);
+        rt.host.take_effects();
+        rt.effects.clear();
+        rt.send(who, &get);
+        let asked = |e: &Effect| matches!(e, Effect::File { .. });
+        assert_eq!(rt.effects.iter().any(asked), may, "{who}");
+        let codes: Vec<Value> = (rt.take(who).iter())
+            .map(|m| m["data"]["code"].clone())
+            .collect();
+        let refused = if may {
+            vec![]
+        } else {
+            vec![json!("forbidden")]
+        };
+        assert_eq!(codes, refused, "{who}");
+    }
+}
+
 /// `send_anyway` is an own device's with `control`; the runtime gets it then.
 #[test]
 fn only_an_own_device_with_control_sends_anyway() {

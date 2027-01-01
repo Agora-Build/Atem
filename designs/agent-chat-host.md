@@ -540,6 +540,18 @@ bounds: [session-v1 §6](protocol/atem-session-v1.md#files)). The host's side:
   reads a pasted line that ends as an image's path does as an attached image,
   which would change the prompt's text. The 32,768 bytes are the sender's text's
   alone.
+- **Another device reads one** (`file_get`): `ChatFiles` finds it by its id, in
+  the messages of the session asked about or else of any, as a continued
+  conversation shows its older session's files. A thread compares the file with
+  its digest; the result stands while the disk says the same of the file (device,
+  inode, size, both times), which is looked at before and after each read of a
+  piece; on a disk that keeps its times in whole seconds, only the device's own
+  comparison finds a second write in the same one. The bytes go through the
+  runtime's pass, a piece a request. At most 2 pieces a device wait for a check,
+  and nothing else is kept for the reader. A third one, a file written to during
+  its check, and a channel that has more than 512 KB waiting (terminal frames
+  wait then, too) are `busy`. A message's `digest` is read from the file's record
+  as the message is sent.
 - **Reading them without an approval**: Claude's settings for the session allow
   `Read` in the session's own folder of files, from the launch on (a session
   started by an older Atem asks, and so does one whose profile's path holds a
@@ -959,7 +971,7 @@ message {
   turnId,             // the prompt this message belongs to (Claude promptId)
   command?: true,     // a `/` command sent from the chat, whose turnId is its
                       // own, or a `!` command, from the chat or typed
-  files?: [ { file_id, name, size, media_type, removed?: true } ],
+  files?: [ { file_id, name, size, media_type, digest?, removed?: true } ],
                       // on user messages sent with files ("Files"); one of
                       // files alone has no parts
   requestId?,         // on user messages with origin "remote", and on the
