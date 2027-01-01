@@ -31,6 +31,19 @@ pub fn opens_private_key(line: &str) -> bool {
     line.contains("-----BEGIN") && line.contains("PRIVATE KEY")
 }
 
+/// What may stand between a private key's first line and its base64.
+const KEY_FIELDS: [&str; 4] = ["Proc-Type:", "DEK-Info:", "Version:", "Comment:"];
+
+/// Whether `text`, after a private key's first line, may be a part of the key:
+/// a long run of base64, or no two words. Its last line can be short.
+fn may_be_of_a_key(text: &str) -> bool {
+    let runs = || text.split(|c: char| !(c.is_ascii_alphanumeric() || "+/=".contains(c)));
+    let word = |run: &&str| run.len() > 1 && run.chars().all(|c| c.is_ascii_alphabetic());
+    runs().any(|run| run.len() >= 40)
+        || KEY_FIELDS.iter().any(|field| text.contains(field))
+        || runs().filter(word).count() < 2 && !text.chars().any(|c| !c.is_ascii() && c.is_alphabetic())
+}
+
 /// Shannon entropy in bits per character.
 fn entropy(s: &str) -> f64 {
     let n = s.chars().count() as f64;
@@ -149,59 +162,97 @@ pub fn find_secrets(text: &str) -> Vec<SecretFinding> {
     out
 }
 
-/// Replaces every value `find_secrets` would flag with "[redacted]". A line with a
-/// private key header becomes "[redacted]" entirely. Line breaks are kept.
+/// Replaces every value `find_secrets` would flag with "[redacted]", and each
+/// line of a private key. Line breaks are kept.
 pub fn redact_secrets(text: &str) -> String {
-    let mut out = String::with_capacity(text.len());
-    for line in text.split_inclusive('\n') {
-        let body = line.strip_suffix('\n').unwrap_or(line);
-        let nl = &line[body.len()..];
-        if opens_private_key(body) {
-            out.push_str("[redacted]");
-            out.push_str(nl);
+    LineRedactor::default().redact(text)
+}
+
+/// [`redact_secrets`] for a text that comes in parts, each of whole lines.
+#[derive(Default)]
+pub struct LineRedactor {
+    /// The last line was of a private key whose end hasn't come.
+    in_key: bool,
+}
+
+impl LineRedactor {
+    pub fn in_key(&self) -> bool {
+        self.in_key
+    }
+
+    /// Whether `line` is of a private key: from the line that opens it to the one
+    /// that ends it, or, in a text that was cut, to the first that is none of it.
+    fn of_a_key(&mut self, line: &str) -> bool {
+        let ends = line.contains("-----END");
+        if opens_private_key(line) {
+            let (_, rest) = line.split_once("-----BEGIN").unwrap_or_default();
+            let (_, rest) = rest.split_once("PRIVATE KEY").unwrap_or_default();
+            // One with its line breaks written as `\n` is all in this line, but
+            // for a program's text with one line of the key in each of its own.
+            let one_line = rest.split_once("\\n").is_some_and(|(_, more)| more.contains(|c: char| c.is_ascii_alphanumeric()));
+            self.in_key = !ends && !one_line && may_be_of_a_key(rest);
+            return true;
+        }
+        let of_it = self.in_key && (ends || may_be_of_a_key(line));
+        self.in_key = of_it && !ends;
+        of_it
+    }
+
+    pub fn redact(&mut self, text: &str) -> String {
+        let mut out = String::with_capacity(text.len());
+        for line in text.split_inclusive('\n') {
+            let body = line.strip_suffix('\n').unwrap_or(line);
+            if !self.of_a_key(body) {
+                out.push_str(&redact_line(body));
+            } else if !body.trim().is_empty() {
+                out.push_str("[redacted]");
+            }
+            out.push_str(&line[body.len()..]);
+        }
+        out
+    }
+}
+
+/// One line that is no private key's.
+fn redact_line(body: &str) -> String {
+    let mut secrets: Vec<&str> = url_passwords(body);
+    secrets.extend(slack_webhook_secret(body));
+    for tok in body.split(|c: char| !is_token_char(c)) {
+        if tok.is_empty() {
             continue;
         }
-        let mut secrets: Vec<&str> = url_passwords(body);
-        secrets.extend(slack_webhook_secret(body));
-        for tok in body.split(|c: char| !is_token_char(c)) {
-            if tok.is_empty() {
-                continue;
-            }
-            if classify(tok).is_some() {
-                secrets.push(tok);
-            }
-            if is_path_like(tok) {
-                for seg in tok.split(['/', '@']).filter(|s| !s.is_empty()) {
-                    if classify(seg).is_some() {
-                        secrets.push(seg);
-                    }
+        if classify(tok).is_some() {
+            secrets.push(tok);
+        }
+        if is_path_like(tok) {
+            for seg in tok.split(['/', '@']).filter(|s| !s.is_empty()) {
+                if classify(seg).is_some() {
+                    secrets.push(seg);
                 }
             }
         }
-        // Replace only the detected byte ranges (every slice points into `body`).
-        let mut spans: Vec<(usize, usize)> = secrets
-            .iter()
-            .map(|s| {
-                let start = s.as_ptr() as usize - body.as_ptr() as usize;
-                (start, start + s.len())
-            })
-            .collect();
-        spans.sort();
-        let mut merged: Vec<(usize, usize)> = Vec::new();
-        for (start, end) in spans {
-            match merged.last_mut() {
-                Some(last) if start <= last.1 => last.1 = last.1.max(end),
-                _ => merged.push((start, end)),
-            }
-        }
-        let mut redacted = body.to_string();
-        for (start, end) in merged.into_iter().rev() {
-            redacted.replace_range(start..end, "[redacted]");
-        }
-        out.push_str(&redacted);
-        out.push_str(nl);
     }
-    out
+    // Replace only the detected byte ranges (every slice points into `body`).
+    let mut spans: Vec<(usize, usize)> = secrets
+        .iter()
+        .map(|s| {
+            let start = s.as_ptr() as usize - body.as_ptr() as usize;
+            (start, start + s.len())
+        })
+        .collect();
+    spans.sort();
+    let mut merged: Vec<(usize, usize)> = Vec::new();
+    for (start, end) in spans {
+        match merged.last_mut() {
+            Some(last) if start <= last.1 => last.1 = last.1.max(end),
+            _ => merged.push((start, end)),
+        }
+    }
+    let mut redacted = body.to_string();
+    for (start, end) in merged.into_iter().rev() {
+        redacted.replace_range(start..end, "[redacted]");
+    }
+    redacted
 }
 
 /// Like `find_secrets`, but for file bytes. Non-UTF-8 content can't be
@@ -377,8 +428,53 @@ mod tests {
         );
     }
 
+    /// A key of `lines` lines and a short last one, which may hold anything base64 may.
+    fn key(kind: &str, lines: usize) -> String {
+        let body = "/Ab+".repeat(16) + "\n";
+        format!("-----BEGIN {kind}-----\n{}/QIDAQAB\nAbCd\n-----END {kind}-----", body.repeat(lines))
+    }
+
     #[test]
-    fn redact_secrets_blanks_a_private_key_header_line() {
-        assert_eq!(redact_secrets("x\n-----BEGIN RSA PRIVATE KEY-----\nMIIE"), "x\n[redacted]\nMIIE");
+    fn redact_secrets_blanks_a_whole_private_key() {
+        for kind in ["RSA PRIVATE KEY", "PRIVATE KEY", "PGP PRIVATE KEY BLOCK"] {
+            let hidden = vec!["[redacted]"; 7].join("\n");
+            assert_eq!(redact_secrets(&format!("a key\n{}\nand more", key(kind, 3))), format!("a key\n{hidden}\nand more"));
+        }
+        // Its fields, its blank line, and what a listing, a diff or a program puts beside it.
+        let text = "-----BEGIN RSA PRIVATE KEY-----\r\nProc-Type: 4,ENCRYPTED\r\nDEK-Info: AES-128-CBC,00FF\r\n\r\nQyNT==\r\n-----END RSA PRIVATE KEY-----\r\nok";
+        assert_eq!(redact_secrets(text), "[redacted]\n[redacted]\n[redacted]\n\n[redacted]\n[redacted]\nok");
+        for (before, after) in [("   12\t", ""), ("+", ""), ("> ", ""), ("id_rsa-", ""), ("  \"", "\\n\" +")] {
+            let text = key("PRIVATE KEY", 2).lines().map(|l| format!("{before}{l}{after}\n")).collect::<String>();
+            assert!(!redact_secrets(&text).contains("/Ab+"), "{before}{after}");
+        }
+        // Its line breaks written out: one line.
+        let text = key("PRIVATE KEY", 2).replace('\n', "\\n");
+        assert_eq!(redact_secrets(&format!("{{\"key\": \"{text}\"}}\nok")), "[redacted]\nok");
+        let cut = text.split_once("-----END").unwrap().0;
+        assert_eq!(redact_secrets(&format!("{cut}\nok")), "[redacted]\nok");
+    }
+
+    /// One whose end was cut off takes no text after it, nor does a line that only
+    /// speaks of one.
+    #[test]
+    fn a_private_key_without_an_end_ends_at_the_first_line_of_words() {
+        let key = key("PRIVATE KEY", 2);
+        let cut = key.split_once("\n-----END").unwrap().0;
+        assert_eq!(redact_secrets(cut), vec!["[redacted]"; 5].join("\n"));
+        for after in ["The rest of it", "$ cat other", "私钥"] {
+            assert_eq!(redact_secrets(&format!("{cut}\n{after}\nAbCd")), format!("{}\n{after}\nAbCd", vec!["[redacted]"; 5].join("\n")));
+        }
+        let text = "It starts with `-----BEGIN PRIVATE KEY-----` and a line break.\nYes";
+        assert_eq!(redact_secrets(text), "[redacted]\nYes");
+    }
+
+    /// Given in parts, the lines after the first are still the key's.
+    #[test]
+    fn a_private_key_that_comes_in_parts_is_hidden_whole() {
+        let text = format!("x\n{}\ny", key("PRIVATE KEY", 2));
+        let mut parts = LineRedactor::default();
+        let shown: String = text.split_inclusive('\n').map(|line| parts.redact(line)).collect();
+        assert_eq!(shown, redact_secrets(&text));
+        assert!(!parts.in_key());
     }
 }

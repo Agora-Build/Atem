@@ -2927,6 +2927,13 @@ fn input_to_codex_releases_its_waiting_hooks_first() {
             300_000
         );
         attach_client(&mut client, &sid, 24, 80).await;
+        // A look at the window is no input.
+        let focus = ClientMsg::input(&sid, b"\x1b[I\x1b[O");
+        client.send(&focus).await.unwrap();
+        let peer = &mut rt.peer;
+        peer.drain(Duration::from_millis(300)).await;
+        let closed = |v: &Value| is_session(v, "approval_closed");
+        assert!(!peer.seen.iter().any(closed));
         client.send(&ClientMsg::input(&sid, b"L")).await.unwrap();
         let peer = &mut rt.peer;
         let a = aid.clone();
@@ -2949,7 +2956,7 @@ fn input_to_codex_releases_its_waiting_hooks_first() {
         .await;
         // The next key reaches Codex's own dialog.
         client.send(&ClientMsg::input(&sid, b"M")).await.unwrap();
-        agent_input(&fake, b"M").await;
+        agent_input(&fake, b"\x1b[I\x1b[OM").await;
         let peer = &mut rt.peer;
 
         // The lease holder's terminal input releases it the same way.

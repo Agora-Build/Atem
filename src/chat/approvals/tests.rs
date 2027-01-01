@@ -725,9 +725,17 @@ fn the_summary_is_short_and_redacted() {
         "/w/b.rs"
     );
     assert_eq!(
-        summary("WebFetch", &j(r#"{"url":"https://u:p@h/x"}"#)),
-        "WebFetch"
+        summary(
+            "WebFetch",
+            &j(r#"{"url":"https://u:p@h/x","prompt":"Sum up"}"#)
+        ),
+        "https://u:[redacted]@h/x"
     );
+    assert_eq!(
+        summary("WebSearch", &j(r#"{"query":"rust pem"}"#)),
+        "rust pem"
+    );
+    assert_eq!(summary("WebFetch", &j("{}")), "WebFetch");
     assert_eq!(
         summary(
             "apply_patch",

@@ -999,6 +999,86 @@ fn a_start_waits_for_a_runtime_still_exiting() {
     });
 }
 
+/// `atem runtime restart` beside another client's restart: it waits for the
+/// runtime which that client starts, and leaves one of this build alone.
+#[test]
+fn a_restart_beside_another_waits_for_the_next_runtime() {
+    use super::client::restart_runtime;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    local(async {
+        let dir = short_dir();
+        let locator = super::client::Locator::in_dir(dir.path());
+        let socket = locator.socket.clone();
+        let root = dir.path().to_path_buf();
+        let held = crate::daemon::lock_exclusive_with_pid(&locator.lock)
+            .unwrap()
+            .expect("the old runtime's lock");
+        let old = tokio::net::UnixListener::bind(&socket).unwrap();
+        let (_stop, stopped) = tokio::sync::oneshot::channel::<()>();
+        tokio::task::spawn_local(async move {
+            let (mut stream, _) = old.accept().await.unwrap();
+            let mut hello = [0; 512];
+            assert!(stream.read(&mut hello).await.unwrap() > 0);
+            let text = format!("{} for a client", super::client::RESTARTING);
+            let reply = super::protocol::encode_runtime(&RuntimeMsg::error(text, Some("hello")));
+            stream.write_all(reply.as_bytes()).await.unwrap();
+            // It doesn't answer any more, then it is gone, then the next comes.
+            drop((stream, old));
+            std::fs::remove_file(&socket).unwrap();
+            tokio::time::sleep(Duration::from_millis(200)).await;
+            drop(held);
+            tokio::time::sleep(Duration::from_millis(200)).await;
+            serve(
+                app(&root),
+                tokio::net::UnixListener::bind(&socket).unwrap(),
+                Options {
+                    idle: Duration::from_secs(600),
+                    uid: own_uid(),
+                    launcher: launcher(&root),
+                    profile: None,
+                    clock: Default::default(),
+                    ops: crate::runtime::ops::OpEnv::unavailable(),
+                },
+                async {
+                    let _ = stopped.await;
+                },
+            )
+            .await
+        });
+        let wait = Duration::from_secs(5);
+        let found = RuntimeClient::to_restart(&locator, wait).await.unwrap();
+        assert!(found.as_ref().is_some_and(|(_, next)| *next));
+        let own = crate::memory::cred_agent::build_id();
+        let start = || panic!("it runs already");
+        let said = restart_runtime(found, &locator, own, &start, wait).await;
+        assert_eq!(
+            said.unwrap(),
+            format!("Atem's runtime restarted as build {own}; sessions kept: 0 running.")
+        );
+    });
+}
+
+/// With no runtime, a restart waits for none, but for one on its way out.
+#[test]
+fn a_restart_of_nothing_says_so_at_once() {
+    local(async {
+        let dir = short_dir();
+        let locator = super::client::Locator::in_dir(dir.path());
+        let held = crate::daemon::lock_exclusive_with_pid(&locator.lock)
+            .unwrap()
+            .expect("the lock of one that ends");
+        let ending = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(200));
+            drop(held);
+        });
+        let since = std::time::Instant::now();
+        let found = RuntimeClient::to_restart(&locator, Duration::from_secs(30)).await;
+        assert!(found.unwrap().is_none());
+        assert!(since.elapsed() < Duration::from_secs(10));
+        ending.join().unwrap();
+    });
+}
+
 /// A window whose runtime went away waits for the one someone else starts,
 /// and hears when none comes.
 #[test]

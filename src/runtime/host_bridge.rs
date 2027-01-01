@@ -2311,6 +2311,11 @@ impl HostBridge {
         self.restore.insert(sid);
     }
 
+    /// Whether `pid` is the shell of a command from Astation's CMD tab.
+    pub fn runs_command(&self, pid: u32) -> bool {
+        self.commands.runs.is_shell(pid)
+    }
+
     /// Local frontend input: revokes any remote lease (a new input epoch,
     /// sent to the worker first when a lease was held or remote bytes were
     /// sent), then writes `bytes` (none for a reclaim). Local writes in
@@ -2337,8 +2342,9 @@ impl HostBridge {
                 .ok_or_else(|| anyhow::anyhow!("The session has ended"))?;
             return session.write(&bytes);
         }
-        // Scrolling through a task's turn doesn't end its control.
-        if crate::pty_session::is_mouse(&bytes) && self.controller(sid.as_str()) == Some(TASK) {
+        // Scrolling through a task's turn, or a look at its window, doesn't
+        // end its control.
+        if crate::pty_session::is_no_key(&bytes) && self.controller(sid.as_str()) == Some(TASK) {
             let session = cx
                 .sessions
                 .get_mut(sid)

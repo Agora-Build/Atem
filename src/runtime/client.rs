@@ -246,6 +246,33 @@ impl RuntimeClient {
         }
     }
 
+    /// The runtime that a restart is for: the one at `locator`, or the next one
+    /// while another client restarts it (`true`). `None`: there is none.
+    pub(crate) async fn to_restart(
+        locator: &Locator,
+        wait: Duration,
+    ) -> Result<Option<(Self, bool)>> {
+        let deadline = tokio::time::Instant::now() + wait;
+        let mut next = false;
+        loop {
+            match Self::connect_as(locator, true).await {
+                Ok(client) => return Ok(Some((client, next))),
+                Err(Failure::Other(error)) => return Err(error),
+                Err(Failure::Restarting) => next = true,
+                // It may be on its way out, or the next one not listen yet.
+                Err(Failure::Absent) => {
+                    if !next && crate::daemon::lock_is_held(&locator.lock) != Some(true) {
+                        return Ok(None);
+                    }
+                }
+            }
+            if tokio::time::Instant::now() >= deadline {
+                return Ok(None);
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    }
+
     pub(crate) async fn connect_or_start_with(
         locator: &Locator,
         start: impl FnOnce() -> Result<()>,
@@ -777,34 +804,40 @@ pub(crate) async fn replace_other_build(
     Ok(client)
 }
 
-/// `atem runtime restart`: the running runtime is restarted as this build
-/// (`start`); its sessions keep running and the new one adopts them. What
-/// to print, or why it couldn't.
+/// `atem runtime restart`: the runtime `found` ([`RuntimeClient::to_restart`])
+/// is restarted as this build (`start`); its sessions keep running and the new
+/// one adopts them. One that another client just started as this build stays.
+/// What to print, or why it couldn't.
 pub(crate) async fn restart_runtime(
+    found: Option<(RuntimeClient, bool)>,
     locator: &Locator,
     own: &str,
     start: &impl Fn() -> Result<()>,
     wait: Duration,
 ) -> Result<String> {
-    let Some(mut client) = RuntimeClient::existing_at(locator, true).await? else {
+    let Some((mut client, next)) = found else {
         return Ok(
             "Atem's runtime isn't running; the next atem command that needs it starts this build."
                 .into(),
         );
     };
     let theirs = client.welcome.build.clone();
-    if let Err(kept) = may_replace(&mut client, locator, false).await {
-        bail!(kept_message(&kept, &theirs, own));
+    let mut was = String::new();
+    if !next || theirs != own {
+        if let Err(kept) = may_replace(&mut client, locator, false).await {
+            bail!(kept_message(&kept, &theirs, own));
+        }
+        if let Err(kept) = stop_for_restart(client, locator).await? {
+            bail!(kept_message(&kept, &theirs, own));
+        }
+        record_replacement(&locator.replaced, &theirs, own);
+        client = RuntimeClient::connect_or_start_with(locator, start, wait).await?;
+        was = format!(" (was {theirs})");
     }
-    if let Err(kept) = stop_for_restart(client, locator).await? {
-        bail!(kept_message(&kept, &theirs, own));
-    }
-    record_replacement(&locator.replaced, &theirs, own);
-    let mut client = RuntimeClient::connect_or_start_with(locator, start, wait).await?;
     let sessions = super::commands::sessions(&mut client).await?;
     let running = sessions.iter().filter(|s| s.state == "running").count();
     Ok(format!(
-        "Atem's runtime restarted as build {} (was {theirs}); sessions kept: {running} running.",
+        "Atem's runtime restarted as build {}{was}; sessions kept: {running} running.",
         client.welcome.build
     ))
 }
@@ -821,7 +854,8 @@ pub async fn restart() -> Result<()> {
     let start = move || start_by_service(&log, crate::service::Start::Restart);
     let own = crate::memory::cred_agent::build_id();
     // With nothing to restart, the service still moves to this build.
-    if RuntimeClient::existing_at(&locator, true).await?.is_none() {
+    let found = RuntimeClient::to_restart(&locator, START_WAIT).await?;
+    if found.is_none() {
         let service = crate::service::find();
         match crate::service::follow(service.as_ref(), &crate::service::System) {
             // The service manager started one as it read the new file.
@@ -835,7 +869,7 @@ pub async fn restart() -> Result<()> {
             }
         }
     }
-    say(&restart_runtime(&locator, own, &start, START_WAIT).await?);
+    say(&restart_runtime(found, &locator, own, &start, START_WAIT).await?);
     Ok(())
 }
 

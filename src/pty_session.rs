@@ -196,16 +196,8 @@ pub fn may_leave_a_draft(bytes: &[u8]) -> bool {
     !rest.is_empty()
 }
 
-/// Whether `bytes` are the mouse's alone.
-pub fn is_mouse(bytes: &[u8]) -> bool {
-    let mut rest = bytes;
-    while let Some(length) = mouse_event(rest) {
-        rest = &rest[length..];
-    }
-    rest.is_empty() && !bytes.is_empty()
-}
-
 /// Whether `bytes` press no key: the mouse's and the window's focus, in and out.
+/// Not none at all, with which a terminal takes the control back.
 pub fn is_no_key(bytes: &[u8]) -> bool {
     let mut rest = bytes;
     while let Some(length) = mouse_event(rest).or(match rest {
@@ -214,7 +206,7 @@ pub fn is_no_key(bytes: &[u8]) -> bool {
     }) {
         rest = &rest[length..];
     }
-    rest.is_empty()
+    rest.is_empty() && !bytes.is_empty()
 }
 
 /// The text of `bytes`, typed at the terminal: what is printed, and each paste as
@@ -1183,21 +1175,21 @@ mod tests {
             b"\x1b[5~",
             b"\x1b[6;5~",
             b"\x1b[6~\x1b[6~",
-            b"\x1b[I",
         ] {
             assert!(!may_leave_a_draft(bytes), "{bytes:?}");
-            assert!(!is_mouse(bytes), "{bytes:?}");
+            assert!(!is_no_key(bytes), "{bytes:?}");
         }
         for bytes in [
             &b"\x1b[<64;10;5M"[..],
             b"\x1b[<0;10;5m",
             b"\x1b[<65;1;1M\x1b[<65;1;1M",
             b"\x1b[M`!!",
+            b"\x1b[I",
+            b"\x1b[I\x1b[<35;1;1M\x1b[O",
         ] {
             assert!(!may_leave_a_draft(bytes), "{bytes:?}");
-            assert!(is_mouse(bytes) && is_no_key(bytes), "{bytes:?}");
+            assert!(is_no_key(bytes), "{bytes:?}");
         }
-        assert!(is_no_key(b"\x1b[I\x1b[<35;1;1M\x1b[O"));
         for key in [
             &b"\x1b"[..],
             b"\x03",
@@ -1227,9 +1219,9 @@ mod tests {
             b"\x1b[M`!",
         ] {
             assert!(may_leave_a_draft(bytes), "{bytes:?}");
-            assert!(!is_mouse(bytes), "{bytes:?}");
+            assert!(!is_no_key(bytes), "{bytes:?}");
         }
-        assert!(!is_mouse(b""));
+        assert!(!is_no_key(b""));
     }
 
     #[test]

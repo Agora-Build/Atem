@@ -688,8 +688,8 @@ Session-v1 form (after each `sessions` snapshot, and live):
 {"type":"session","data":{"v":1,"op":"approval_closed","id":"…","approval_id":"88888888-…","reason":"answered_terminal"}}
 ```
 
-`summary` is redacted and shows the first line of the command or a file path,
-never file contents. For an MCP server's tool it shows all that the call sends,
+`summary` is redacted and shows the first line of the command, a file path, a web
+page's address or what is searched for, never file contents. For an MCP server's tool it shows all that the call sends,
 since all of it is allowed: the text, when that is the input's only field, else the
 input as one line of JSON, and the tool's name when it has no fields. A cut one ends
 in `…`. Key by `approval_id`; a repeat replaces.
