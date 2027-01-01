@@ -6,7 +6,7 @@ use super::command_session as processes;
 use super::host_clock::os::boot_ns;
 use super::host_work::BASIC_ENV;
 use crate::chat::session::redact;
-use crate::memory::secrets::{is_token_char, opens_private_key};
+use crate::memory::secrets::{LineRedactor, is_token_char, opens_private_key};
 use crate::pty_open;
 use crate::session_protocol::membership::host_now;
 use atem_client::session::commands::{self as wire, MAX_READ_BYTES, MAX_RUNS, RunState};
@@ -227,6 +227,13 @@ impl CommandRuns {
     pub fn read(&self, session: &str, run_id: &str, from: u64) -> Option<Piece> {
         let run = self.find(session, run_id)?;
         Some(run.now().output.read(from))
+    }
+
+    /// Whether `pid` is the shell of a command that may still run.
+    pub fn is_shell(&self, pid: u32) -> bool {
+        self.live.iter().any(|(run, thread)| {
+            !thread.is_finished() && run.shell.get().is_some_and(|shell| shell.pid == pid)
+        })
     }
 
     /// Stops a run, whoever started it; nothing for one that ended. `None`:
@@ -643,6 +650,7 @@ impl Cleaner {
 /// where a value may go on.
 #[derive(Default)]
 struct Redactor {
+    lines: LineRedactor,
     held: String,
     /// What was replaced goes on: the rest of it is left out.
     inside: Option<Inside>,
@@ -687,8 +695,11 @@ impl Redactor {
     }
 
     /// Nothing came for a moment: a word is held back as long as it may be
-    /// the start of a value.
+    /// the start of a value, and a line as long as it may be a private key's.
     fn idle(&mut self, out: &mut String) {
+        if self.lines.in_key() {
+            return;
+        }
         let word = self.last_word();
         let whole = !self.held[word..].contains(|c: char| c.is_alphanumeric() || c == '-');
         self.pass(if whole { self.held.len() } else { word }, out);
@@ -700,7 +711,7 @@ impl Redactor {
     }
 
     fn pass(&mut self, end: usize, out: &mut String) {
-        out.push_str(&redact(&self.held[..end]));
+        out.push_str(&self.lines.redact(&self.held[..end]));
         self.held.drain(..end);
     }
 

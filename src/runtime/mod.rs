@@ -170,6 +170,9 @@ pub async fn run_runtime(config_dir: PathBuf) -> Result<()> {
         }
         Err(error) => return Err(error.into()),
     };
+    // One that the service manager made, or an older Atem, may be open to others.
+    let owners = std::os::unix::fs::PermissionsExt::from_mode(0o600);
+    let _ = std::fs::set_permissions(&files.log, owners);
     eprintln!(
         "atem runtime (protocol v{}, build {build}, pid {}) listening on {}",
         protocol::PROTOCOL,

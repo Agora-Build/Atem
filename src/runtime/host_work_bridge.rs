@@ -3467,20 +3467,23 @@ provider = "claude"
                 "the host's own, free by then"
             );
             assert_eq!(rig.bridge.controller(rig.sid.as_str()), Some("Task"));
-            // The wheel scrolls through the turn and leaves its control; a
-            // key takes it, as an empty input does.
-            rig.bridge
-                .local_input(
-                    &rig.sid,
-                    b"\x1b[<64;10;5M".to_vec(),
-                    &rig.app.astation_client,
-                    &mut rig.sessions,
-                )
-                .unwrap();
-            assert_eq!(
-                rig.bridge.host.lease_holder(rig.sid.as_str()),
-                rig.bridge.host_work_attachment()
-            );
+            // The wheel scrolls through the turn and leaves its control, as the
+            // window's focus does; a key takes it, as an empty input does.
+            for look in [&b"\x1b[<64;10;5M"[..], b"\x1b[I", b"\x1b[O"] {
+                rig.bridge
+                    .local_input(
+                        &rig.sid,
+                        look.to_vec(),
+                        &rig.app.astation_client,
+                        &mut rig.sessions,
+                    )
+                    .unwrap();
+                assert_eq!(
+                    rig.bridge.host.lease_holder(rig.sid.as_str()),
+                    rig.bridge.host_work_attachment(),
+                    "{look:?}"
+                );
+            }
             rig.bridge
                 .local_input(
                     &rig.sid,

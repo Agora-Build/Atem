@@ -376,6 +376,14 @@ fn the_owner_runs_commands_in_a_sessions_folder() {
     );
     assert_eq!(phone.read(router, &sid, &run), first + "end\n");
 
+    // One of Atem's own commands that need to know who calls says where it runs.
+    let atem = env!("CARGO_BIN_EXE_atem");
+    let text = format!("export ATEM_SERVICE=off; {atem} message directory");
+    let run = phone.run(router, &log, &sid, &text)["run"].clone();
+    assert_ne!(phone.ends(router, &run)["exit_code"], 0);
+    let said = phone.read(router, &sid, &run);
+    assert!(said.contains("CMD tab; run it in a terminal"), "{said}");
+
     // Each way a command is ended, its processes with it.
     let pid_file = sandbox.home.join("pid");
     let long = |phone: &mut Dev, router: &mut Router| {

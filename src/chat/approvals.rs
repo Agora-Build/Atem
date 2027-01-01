@@ -343,9 +343,9 @@ fn mcp_input(input: &Value) -> Option<String> {
     (!empty).then(|| redact(input).to_string())
 }
 
-/// The card's summary: Bash's command's first line, a file tool's path,
-/// `apply_patch`'s files, the first question, a plan's first line, else the
-/// tool's name; never their full inputs. Redacted. Of an MCP call all that goes out,
+/// The card's summary: Bash's command's first line, a file tool's path, a web
+/// page's address or what is searched for, `apply_patch`'s files, the first
+/// question, a plan's first line, else the tool's name; never their full inputs. Redacted. Of an MCP call all that goes out,
 /// since all of it is allowed: its text when that is the only field, else the whole
 /// input.
 pub fn summary(tool: &str, input: &Value) -> String {
@@ -380,11 +380,14 @@ pub fn summary(tool: &str, input: &Value) -> String {
             }
         }),
         ASK | PLAN => asks(tool, input).map(str::to_string),
+        "WebFetch" => s("url").map(str::to_string),
+        "WebSearch" => s("query").map(str::to_string),
         _ => s("file_path")
             .or_else(|| s("notebook_path"))
             .or_else(|| s("path"))
             .map(str::to_string),
     };
+    let text = text.filter(|text| !text.trim().is_empty());
     redacted(
         &text.unwrap_or_else(|| tool.to_string()),
         MAX_APPROVAL_SUMMARY_BYTES,

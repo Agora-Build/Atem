@@ -73,7 +73,7 @@ stream, or additional network listener.
   (Option+drag in iTerm2) in the outer terminal. The outer terminal keeps its
   mouse when the agent doesn't ask, in Atem's history and help, and while a
   remote viewer has control, which any local input would take back. A task keeps
-  its control whatever the mouse does.
+  its control whatever the mouse and the window's focus do.
 - Local agent launch works without Astation. Remote access uses the existing
   authenticated Astation connection and its pairing rules.
 - Any number of sessions run in `atem runtime`, each in its own `atem worker`;

@@ -1,4 +1,5 @@
-//! The log's UTC prefix survives the death of the process that wrote it.
+//! The log's UTC prefix survives the death of the process that wrote it, and the
+//! log is the owner's alone.
 #![cfg(target_os = "linux")]
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
@@ -127,6 +128,31 @@ fn a_killed_runtime_leaves_its_lines_prefixed_and_no_prefixer_or_lock() {
     unsafe { libc::kill(second.id() as i32, libc::SIGKILL) };
     let _ = second.wait();
     assert!(started && text.contains("listening on"), "{text}");
+}
+
+/// The profile's log is the owner's alone, also one that the service manager or an
+/// older Atem made readable by others.
+#[test]
+fn the_log_is_open_to_nobody_else() {
+    use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
+    let dir = tempfile::Builder::new()
+        .prefix("atem-lm")
+        .tempdir_in("/tmp")
+        .unwrap();
+    let (home, run) = (dir.path().join("home"), dir.path().join("run"));
+    let config = home.join(".config/atem");
+    std::fs::create_dir_all(&config).unwrap();
+    std::fs::DirBuilder::new().mode(0o700).create(&run).unwrap();
+    let log = config.join("runtime.log");
+    std::fs::write(&log, "").unwrap();
+    std::fs::set_permissions(&log, std::fs::Permissions::from_mode(0o664)).unwrap();
+    let mut child = start_runtime(&home, &run, &log);
+    let listens = within(60, || read(&log).contains("listening on"));
+    unsafe { libc::kill(child.id() as i32, libc::SIGKILL) };
+    let _ = child.wait();
+    assert!(listens, "{}", read(&log));
+    let mode = std::fs::metadata(&log).unwrap().permissions().mode();
+    assert_eq!(mode & 0o777, 0o600);
 }
 
 /// A line written right before a SIGKILL still reaches the log, prefixed:

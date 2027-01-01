@@ -105,8 +105,8 @@ with text or files (files alone preview their names) as your chat history shows 
 `"last_message":{"message_id":"…","role":"assistant","at":1760500100000,"preview":"All 42 tests pass."}`.
 `preview` is one line of plain text, at most 160 Unicode scalar values cut
 back to a whole character (add your own ellipsis); a remote prompt reads as
-its sender's text (Atem's framing lines left out), and a command as it was
-sent, never what it printed. A message of tool use
+its sender's text (Atem's framing lines and Claude Code's own notes left out),
+and a command as it was sent, never what it printed. A message of tool use
 only and an approval card, pending or final, never count: they move
 neither `message_id`, `at` nor the preview, and send no update, so a
 working agent's tool steps don't mark a chat unread (`activity` shows it
@@ -688,8 +688,8 @@ Session-v1 form (after each `sessions` snapshot, and live):
 {"type":"session","data":{"v":1,"op":"approval_closed","id":"…","approval_id":"88888888-…","reason":"answered_terminal"}}
 ```
 
-`summary` is redacted and shows the first line of the command or a file path,
-never file contents. For an MCP server's tool it shows all that the call sends,
+`summary` is redacted and shows the first line of the command, a file path, a web
+page's address or what is searched for, never file contents. For an MCP server's tool it shows all that the call sends,
 since all of it is allowed: the text, when that is the input's only field, else the
 input as one line of JSON, and the tool's name when it has no fields. A cut one ends
 in `…`. Key by `approval_id`; a repeat replaces.

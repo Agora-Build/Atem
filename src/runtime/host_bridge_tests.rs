@@ -2892,6 +2892,32 @@ fn a_denial_carries_the_message_and_a_terminal_answer_resolves_the_push() {
     });
 }
 
+/// The terminal window's focus goes to Codex and releases no hook of its.
+#[test]
+fn a_look_at_the_window_releases_no_hook() {
+    local(async {
+        let mut rt = Runtime::start_pinned().await;
+        let mut client = rt.client().await;
+        let fake = rt.dir.path().join("fake");
+        let session = rt.launch_approval_agent(&mut client, "codex", &fake).await;
+        let sid = session.id.clone();
+        rt.peer.hello().await;
+        listed(&mut rt.peer, &sid).await;
+        let call = json!({"tool_name": "shell", "tool_input": {"command": "cargo build"}});
+        ask(&fake, 1, call);
+        let asks = |v: &Value| is_session(v, "approval_request");
+        rt.peer.wait(asks).await;
+        attach_client(&mut client, &sid, 24, 80).await;
+        let focus = b"\x1b[I\x1b[O";
+        client.send(&ClientMsg::input(&sid, focus)).await.unwrap();
+        agent_input(&fake, focus).await;
+        rt.peer.drain(Duration::from_millis(300)).await;
+        let closed = |v: &Value| is_session(v, "approval_closed");
+        assert!(!rt.peer.seen.iter().any(closed));
+        rt.shutdown().await;
+    });
+}
+
 #[test]
 fn input_to_codex_releases_its_waiting_hooks_first() {
     local(async {

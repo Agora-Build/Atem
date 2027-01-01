@@ -664,6 +664,29 @@ fn a_string_without_an_end_shows_no_part_of_a_value() {
     }
 }
 
+/// A private key is hidden to its end however the reads cut it, also one that is
+/// printed with pauses, and what follows shows.
+#[test]
+fn no_line_of_a_private_key_shows() {
+    let body = "/Ab+".repeat(16);
+    let text = format!(
+        "a\n-----BEGIN PRIVATE KEY-----\n{body}\n{body}\n/QID==\n-----END PRIVATE KEY-----\nb {KEY}\n"
+    );
+    let whole = format!("a\n{}b [redacted]\n", "[redacted]\n".repeat(5));
+    for cut in 0..text.len() {
+        let (a, b) = text.split_at(cut);
+        assert_eq!(redacted(&[a, b], false), whole, "cut at {cut}");
+        let shown = redacted(&[a, b], true);
+        assert!(
+            shown.ends_with("\nb [redacted]\n"),
+            "{shown:?} cut at {cut}"
+        );
+        for value in ["Ab+", "QID", "1234567"] {
+            assert!(!shown.contains(value), "{shown:?} cut at {cut}");
+        }
+    }
+}
+
 #[test]
 fn a_very_long_line_is_shown_in_parts_without_its_values() {
     let filler = "word ".repeat(HELD / 5);

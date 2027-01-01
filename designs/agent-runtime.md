@@ -214,7 +214,9 @@ it), while an Astation operation runs, within 60 s of the last replacement
 (`runtime.replaced`), so two atem builds in use don't keep replacing each
 other. `runtime.toml` never keeps it: a mistake there costs the new runtime
 only the entry it is in. `atem runtime restart` does the same on request,
-without the 60 s guard.
+without the 60 s guard. Beside another client that restarts the runtime it waits
+for the next one (`runtime.replaced` is written before the old one is gone), and
+leaves it alone when that is of its own build.
 
 `atem message …` is not such a client: agents run it
 inside the runtime, so it only connects to the one that is running

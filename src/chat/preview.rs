@@ -14,8 +14,10 @@
 //! a command, whose output never counts; a user
 //! message's own lines of Atem's (the framing lines, which hold the
 //! session's tags) are left out first, so a remote prompt previews its
-//! sender's text; one of files alone previews their names. One whose text leaves nothing (empty, or Atem's
-//! truncation marker alone) is passed over for an older one, as is one
+//! sender's text, as are the notes that Claude Code adds in tags of its own
+//! ([`NOTES`]); one of files alone previews their names. One whose text leaves
+//! nothing (empty, only such notes, or Atem's truncation marker alone) is
+//! passed over for an older one, as is one
 //! whose id isn't an opaque id (session-v1 §1: chat history can't name
 //! it). Every preview's white space collapses to single spaces, trimmed,
 //! bidirectional controls go, and it is cut to at most 160 Unicode scalar
@@ -47,6 +49,23 @@ pub const MAX_LINK_DEPTH: usize = 8;
 /// What stands for a masked tag while Markdown is read (its `*`s would
 /// read as emphasis): a private-use scalar, restored after.
 const MASKED: char = '\u{E000}';
+
+/// The tags around what Claude Code adds to a user's message, or writes as one:
+/// the news of a background task, for example. The apps show a short line or
+/// nothing for them (the Mac's `PromptNote`, the phones' `_notes`), so a tag added
+/// there belongs here too.
+const NOTES: [&str; 10] = [
+    "task-notification",
+    "system-reminder",
+    "agent-message",
+    "local-command-caveat",
+    "local-command-stdout",
+    "local-command-stderr",
+    "command-name",
+    "command-message",
+    "command-args",
+    "command-contents",
+];
 
 /// What a viewer is shown of a session's chat.
 pub struct Viewer<'a> {
@@ -140,8 +159,31 @@ fn has_text(m: &ChatMessage) -> bool {
     text
 }
 
-/// `m`'s text parts joined (a user message's own lines of Atem's left
-/// out), redacted over its whole length, whoever views it.
+/// The note that starts where `text` does, if one does: its tag's name.
+fn note(text: &str) -> Option<&'static str> {
+    let (tag, _) = text.lines().next()?.strip_prefix('<')?.split_once('>')?;
+    let name = tag.split(char::is_whitespace).next()?;
+    NOTES.into_iter().find(|note| *note == name)
+}
+
+/// `text` without its notes ([`NOTES`]): each from the start of a line to its
+/// closing tag, or to the end when it was cut short.
+fn without_notes(text: &str) -> String {
+    let (mut out, mut rest) = (String::new(), text);
+    while !rest.is_empty() {
+        if let Some(name) = note(rest) {
+            let end = format!("</{name}>");
+            rest = rest.split_once(&end).map_or("", |(_, after)| after);
+        }
+        let line = rest.find('\n').map_or(rest.len(), |at| at + 1);
+        out.push_str(&rest[..line]);
+        rest = &rest[line..];
+    }
+    out
+}
+
+/// `m`'s text parts joined (a user message's own lines of Atem's and its notes
+/// left out), redacted over its whole length, whoever views it.
 fn redact_message(m: &ChatMessage, atem_line: &dyn Fn(&str) -> bool) -> String {
     let texts: Vec<&str> = m
         .parts
@@ -158,6 +200,9 @@ fn redact_message(m: &ChatMessage, atem_line: &dyn Fn(&str) -> bool) -> String {
             .filter(|l| !atem_line(l))
             .collect::<Vec<_>>()
             .join("\n");
+        if !m.command {
+            text = without_notes(&text);
+        }
     }
     redact(&text)
 }

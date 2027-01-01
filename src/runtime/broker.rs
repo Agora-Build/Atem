@@ -882,7 +882,7 @@ impl BrokerSession {
         }
         let worker = self.worker.as_ref().expect("live");
         let (seq, epoch) = (self.next_seq, self.input_epoch);
-        let release = self.releases_approvals() && !crate::pty_session::is_mouse(bytes);
+        let release = self.releases_approvals() && !crate::pty_session::is_no_key(bytes);
         match interrupt {
             true => worker.interrupt(seq, epoch, not_after, release)?,
             false => worker.write_until(seq, bytes, epoch, not_after, release)?,

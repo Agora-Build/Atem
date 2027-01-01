@@ -73,6 +73,48 @@ fn a_shell_command_previews_as_it_was_sent() {
     assert_eq!(controller(&[command]), before);
 }
 
+/// What Claude Code adds in tags of its own is nobody's text: a message of it
+/// alone is passed over, and beside somebody's words those are the preview.
+#[test]
+fn a_note_of_claude_code_previews_as_nothing() {
+    let news = "<task-notification>\n<status>completed</status>\n</task-notification>";
+    let older = user("u1", 5, "Run the tests");
+    let of = |text: &str| controller(&[older.clone(), user("u2", 6, text)]).unwrap();
+    for note in [
+        news.to_string(),
+        format!("\n{news}\n{news}\n"),
+        "<system-reminder>a\n\nb</system-reminder>".into(),
+        "<agent-message from=\"a b\">\nhi\n</agent-message>".into(),
+        "<command-name>/x</command-name>\n<command-args></command-args>".into(),
+        // Cut short.
+        "<task-notification>\n<summary>CI is".into(),
+    ] {
+        assert_eq!(of(&note), controller(&[older.clone()]).unwrap(), "{note}");
+    }
+    for (text, words) in [
+        (format!("{news}\nGo on\n{news}"), "Go on"),
+        (format!("Go on\n{news} then stop"), "Go on then stop"),
+        // Somebody's own words about one, and a tag of another kind.
+        (
+            format!("See {news}"),
+            "See <task-notification> <status>completed</status> </task-notification>",
+        ),
+        (
+            "<task-notifications>x</b>".into(),
+            "<task-notifications>x</b>",
+        ),
+    ] {
+        let last = of(&text);
+        assert_eq!((last.message_id(), last.preview()), ("u2", words));
+    }
+    // An agent's answer is its text, and a command what was sent.
+    let answer = assistant("a1", 7, vec![text("p1", news)]);
+    assert_eq!(
+        controller(&[older.clone(), answer]).unwrap().message_id(),
+        "a1"
+    );
+}
+
 fn same(text: &str) -> String {
     text.to_string()
 }

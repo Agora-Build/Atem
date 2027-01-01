@@ -204,15 +204,15 @@ Descriptor:
     spaces and trimmed; at most 160 Unicode scalar values, with no ellipsis
     (the client adds its own). **The newest message with text gives it**: a
     message with a `text` part that leaves something once this section's rules
-    apply (a prompt's framing lines left out, the credential redactor,
-    Markdown's markers removed, the cut). A user message of files without such a
+    apply (a prompt's framing lines and what Claude Code adds in tags of its own
+    left out, the credential redactor, Markdown's markers removed, the cut). A user message of files without such a
     text counts too: their names give it, joined by `, `. "With text" below
     includes it. These move neither `message_id`, `at` nor `preview`, for any
     viewer:
     - a message of tool use only, or with any other parts but no text;
     - an approval card, pending or final;
-    - a message whose text leaves nothing (empty, or Atem's truncation
-      marker alone).
+    - a message whose text leaves nothing (empty, only what Claude Code adds,
+      such as the news of a background task, or Atem's truncation marker alone).
 
     On a phone each tool step would otherwise mark a working chat unread,
     while the session's `activity` already shows the agent working. A
@@ -666,7 +666,8 @@ lease (appendix §G).
   changes — expiry, release, takeover, local input, a trust change — never
   close one.
 - **What it shows.** `tool` and a short redacted `summary` (the command's
-  first line or the file path) — never full inputs such as file contents. Only
+  first line, the file path, a web page's address or what is searched for) —
+  never full inputs such as file contents. Only
   of a call to an MCP server (`mcp__…`) it is the whole input, on one line and
   cut at the bound: nothing else says what goes out.
   `always_rules` are the agent's own suggested rules, exactly as the agent

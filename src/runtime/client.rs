@@ -246,6 +246,37 @@ impl RuntimeClient {
         }
     }
 
+    /// The runtime that a restart is for: the one at `locator`, or the next one
+    /// while another client restarts it (`true`). `None`: there is none.
+    pub(crate) async fn to_restart(
+        locator: &Locator,
+        wait: Duration,
+    ) -> Result<Option<(Self, bool)>> {
+        let deadline = tokio::time::Instant::now() + wait;
+        let mut next = false;
+        loop {
+            match Self::connect_as(locator, true).await {
+                Ok(client) => return Ok(Some((client, next))),
+                Err(Failure::Other(error)) => return Err(error),
+                Err(Failure::Restarting) => next = true,
+                Err(Failure::Absent) => {
+                    // That client wrote it down before the old one was gone.
+                    let held = crate::daemon::lock_is_held(&locator.lock) == Some(true);
+                    next |= last_replacement(&locator.replaced)
+                        .and_then(|(at_ms, _)| now_ms().checked_sub(at_ms))
+                        .is_some_and(|age| age < START_WAIT.as_millis() as u64);
+                    if !held && !next {
+                        return Ok(None);
+                    }
+                }
+            }
+            if tokio::time::Instant::now() >= deadline {
+                return Ok(None);
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    }
+
     pub(crate) async fn connect_or_start_with(
         locator: &Locator,
         start: impl FnOnce() -> Result<()>,
@@ -607,7 +638,7 @@ fn now_ms() -> u64 {
         .map_or(0, |d| d.as_millis() as u64)
 }
 
-fn record_replacement(path: &Path, from: &str, to: &str) {
+pub(crate) fn record_replacement(path: &Path, from: &str, to: &str) {
     let value = serde_json::json!({"at_ms": now_ms(), "from": from, "to": to});
     let _ = crate::daemon::write_private(path, value.to_string().as_bytes());
 }
@@ -644,10 +675,12 @@ async fn may_replace(
     Ok(())
 }
 
-/// Asks `client`'s runtime to exit for a restart, then waits for it to go.
+/// Asks `client`'s runtime to exit for a restart as build `own`, writes that down
+/// (`runtime.replaced`), then waits for it to go.
 async fn stop_for_restart(
     mut client: RuntimeClient,
     locator: &Locator,
+    own: &str,
 ) -> Result<Result<(), Kept>> {
     client.send(&ClientMsg::Restart).await?;
     let reply = tokio::time::timeout(Duration::from_secs(5), async {
@@ -672,6 +705,7 @@ async fn stop_for_restart(
         Err(text) if text == crate::runtime::server::RESTARTING_NOW => {}
         Err(text) => bail!("the atem runtime refused to restart: {text}"),
     }
+    record_replacement(&locator.replaced, &client.welcome.build, own);
     let old = client.welcome.pid;
     drop(client);
     let deadline = tokio::time::Instant::now() + GONE_WAIT;
@@ -761,14 +795,13 @@ pub(crate) async fn replace_other_build(
         note(kept_message(&kept, &theirs, own));
         return Ok(client);
     }
-    match stop_for_restart(client, locator).await? {
+    match stop_for_restart(client, locator, own).await? {
         Ok(()) => {}
         Err(kept) => {
             note(kept_message(&kept, &theirs, own));
             return RuntimeClient::connect_or_start_with(locator, start, wait).await;
         }
     }
-    record_replacement(&locator.replaced, &theirs, own);
     let client = RuntimeClient::connect_or_start_with(locator, start, wait).await?;
     note(format!(
         "Atem's runtime updated to {} (was {theirs}); sessions kept.",
@@ -777,34 +810,39 @@ pub(crate) async fn replace_other_build(
     Ok(client)
 }
 
-/// `atem runtime restart`: the running runtime is restarted as this build
-/// (`start`); its sessions keep running and the new one adopts them. What
-/// to print, or why it couldn't.
+/// `atem runtime restart`: the runtime `found` ([`RuntimeClient::to_restart`])
+/// is restarted as this build (`start`); its sessions keep running and the new
+/// one adopts them. One that another client just started as this build stays.
+/// What to print, or why it couldn't.
 pub(crate) async fn restart_runtime(
+    found: Option<(RuntimeClient, bool)>,
     locator: &Locator,
     own: &str,
     start: &impl Fn() -> Result<()>,
     wait: Duration,
 ) -> Result<String> {
-    let Some(mut client) = RuntimeClient::existing_at(locator, true).await? else {
+    let Some((mut client, next)) = found else {
         return Ok(
             "Atem's runtime isn't running; the next atem command that needs it starts this build."
                 .into(),
         );
     };
     let theirs = client.welcome.build.clone();
-    if let Err(kept) = may_replace(&mut client, locator, false).await {
-        bail!(kept_message(&kept, &theirs, own));
+    let mut was = String::new();
+    if !next || theirs != own {
+        if let Err(kept) = may_replace(&mut client, locator, false).await {
+            bail!(kept_message(&kept, &theirs, own));
+        }
+        if let Err(kept) = stop_for_restart(client, locator, own).await? {
+            bail!(kept_message(&kept, &theirs, own));
+        }
+        client = RuntimeClient::connect_or_start_with(locator, start, wait).await?;
+        was = format!(" (was {theirs})");
     }
-    if let Err(kept) = stop_for_restart(client, locator).await? {
-        bail!(kept_message(&kept, &theirs, own));
-    }
-    record_replacement(&locator.replaced, &theirs, own);
-    let mut client = RuntimeClient::connect_or_start_with(locator, start, wait).await?;
     let sessions = super::commands::sessions(&mut client).await?;
     let running = sessions.iter().filter(|s| s.state == "running").count();
     Ok(format!(
-        "Atem's runtime restarted as build {} (was {theirs}); sessions kept: {running} running.",
+        "Atem's runtime restarted as build {}{was}; sessions kept: {running} running.",
         client.welcome.build
     ))
 }
@@ -821,7 +859,8 @@ pub async fn restart() -> Result<()> {
     let start = move || start_by_service(&log, crate::service::Start::Restart);
     let own = crate::memory::cred_agent::build_id();
     // With nothing to restart, the service still moves to this build.
-    if RuntimeClient::existing_at(&locator, true).await?.is_none() {
+    let found = RuntimeClient::to_restart(&locator, START_WAIT).await?;
+    if found.is_none() {
         let service = crate::service::find();
         match crate::service::follow(service.as_ref(), &crate::service::System) {
             // The service manager started one as it read the new file.
@@ -835,7 +874,7 @@ pub async fn restart() -> Result<()> {
             }
         }
     }
-    say(&restart_runtime(&locator, own, &start, START_WAIT).await?);
+    say(&restart_runtime(found, &locator, own, &start, START_WAIT).await?);
     Ok(())
 }
 

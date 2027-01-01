@@ -292,8 +292,9 @@ The descriptor's `last_message` (feature `session.last_message`, session-v1
 §4) comes from the same retained history, per viewer: the newest message
 with text, or of files alone (then their names), the attachment's history shows
 (a message of tool use only and an approval card, pending or final, never count;
-agreed with Astation, #120 7689564172), a prompt's own framing lines left out,
-an echoed tag masked without `control` and its credentials redacted, as one line
+agreed with Astation, #120 7689564172), a prompt's own framing lines and the notes
+that Claude Code adds in tags of its own left out (the history keeps those: the
+apps show them as a short line), an echoed tag masked without `control` and its credentials redacted, as one line
 of at most 160 Unicode
 scalar values cut back to a whole character, bidirectional controls left
 out (`chat/preview.rs`). Markdown is read from the first 4,096 scalars only

@@ -483,6 +483,9 @@ pub async fn serve(
 const UNVERIFIED: &str =
     "the calling process could not be verified (it ended or was replaced); run the command again";
 
+/// Refuses a command typed in Astation's CMD tab: no agent's, and no terminal's.
+const IN_A_COMMAND: &str = "Atem's own commands that need to know who calls them don't run in Astation's CMD tab; run it in a terminal";
+
 const NO_SESSION_HOST: &str = "this host's session host isn't running";
 
 /// Refuses a session's unlock after the owner denied one.
@@ -762,6 +765,23 @@ impl Server {
             && (self.adopting || (self.launching > 0 && self.caller(client) == Caller::Unverified))
     }
 
+    /// Says why `client`, which is [`Caller::Unverified`], isn't answered.
+    fn refuse_unverified(&self, client: u64, op: &str) {
+        let peer = self.clients.get(&client).and_then(|c| c.peer);
+        let in_a_command = self.bridge.as_ref().is_some_and(|bridge| {
+            peer.is_some_and(|(pid, _)| {
+                let above = super::adopt::ancestors(pid, 64);
+                above.iter().any(|pid| bridge.runs_command(*pid))
+            })
+        });
+        let why = if in_a_command {
+            IN_A_COMMAND
+        } else {
+            UNVERIFIED
+        };
+        self.error(client, why, op);
+    }
+
     /// The calling session, for a command only an agent runs.
     fn calling_session(&self, client: u64, op: &str) -> Option<SessionId> {
         match self.caller(client) {
@@ -771,7 +791,7 @@ impl Server {
                 None
             }
             Caller::Unverified => {
-                self.error(client, UNVERIFIED, op);
+                self.refuse_unverified(client, op);
                 None
             }
         }
@@ -784,7 +804,7 @@ impl Server {
             Caller::Session(sid) => Ok(Some(sid)),
             Caller::Owner => Ok(None),
             Caller::Unverified => {
-                self.error(client, UNVERIFIED, op);
+                self.refuse_unverified(client, op);
                 Err(())
             }
         }
