@@ -504,6 +504,8 @@ fn a_grant_ahead_of_its_host_lock_unlocks_once() {
     assert!(ok, "{out}");
     assert!(out.contains("released by dev-mac"), "{out}");
     assert!(!out.contains(NOT_TAKEN), "{out}");
+    // A line reaches the log through a process of its own.
+    rig.serve_until("the unlock in runtime.log", |rig| opened(rig) > 0);
     assert_eq!(opened(&rig), 1, "{}", rig.runtime_log());
 }
 
