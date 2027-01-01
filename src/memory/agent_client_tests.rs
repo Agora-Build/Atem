@@ -850,10 +850,18 @@ fn spawning_nothing(launches: &Arc<AtomicUsize>) -> Launcher {
     })
 }
 
-/// A socket file nobody listens on, as a dead agent leaves it.
+/// A socket file nobody listens on, as a dead agent leaves it. A process
+/// another test starts meanwhile has a copy of the listener until its program
+/// runs: the socket answers that long.
 fn leave_stale_socket(socket: &Path) {
+    use std::os::unix::net::{UnixListener, UnixStream};
     make_private(socket.parent().unwrap());
-    drop(std::os::unix::net::UnixListener::bind(socket).unwrap());
+    drop(UnixListener::bind(socket).unwrap());
+    let until = std::time::Instant::now() + Duration::from_secs(10);
+    while UnixStream::connect(socket).is_ok() {
+        assert!(std::time::Instant::now() < until, "someone listens");
+        std::thread::sleep(Duration::from_millis(2));
+    }
     assert!(socket.exists());
 }
 
