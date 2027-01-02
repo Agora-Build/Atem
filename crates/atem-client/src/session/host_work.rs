@@ -375,7 +375,8 @@ pub enum Request {
         task_id: String,
     },
     /// `work_query`, `work_cancel`, `work_interrupt` and the other requests
-    /// answered with an item's status or the activity list: each of them is
+    /// answered with an item's status, the activity list or a schedule: each of
+    /// them is
     /// [`items::Request`]'s, read and written by it.
     #[serde(untagged, skip_deserializing)]
     Item(items::Request),
@@ -910,6 +911,12 @@ pub enum ResultBody {
     },
     /// `activity_list`: a page of the host's activity list (§12).
     Activity(items::Activity),
+    /// `schedule_list`: every schedule of the host (§16.5).
+    Schedules {
+        schedules: Vec<items::Schedule>,
+    },
+    /// `schedule_get`, `schedule_put` and `schedule_act`: one schedule.
+    Schedule(Box<items::ScheduleAnswer>),
     /// The task's reply, or none yet.
     Reply {
         reply: Option<ResultReply>,
@@ -979,7 +986,8 @@ impl Response {
             ResultBody::AgentOptions { options } => agent_options::options_valid(options),
             ResultBody::LaunchReport { report } => report.valid(),
             // Read by its own reader, every field within its rule.
-            ResultBody::Item { .. } | ResultBody::Activity(_) => true,
+            ResultBody::Item { .. } | ResultBody::Activity(_) | ResultBody::Schedule(_) => true,
+            ResultBody::Schedules { schedules } => items::list_ok(schedules),
             ResultBody::Reply { reply } => reply.as_ref().is_none_or(ResultReply::valid),
         };
         if !valid {
@@ -1065,6 +1073,10 @@ impl Response {
                 item.id() == task.task_id && item.kind() == items::Kind::Task
             }
             (ResultBody::Item { item }, Request::Item(request)) => item.answers(request),
+            (ResultBody::Schedules { .. }, Request::Item(items::Request::ScheduleList { .. })) => {
+                true
+            }
+            (ResultBody::Schedule(answer), Request::Item(request)) => answer.answers(request),
             _ => false,
         }
     }

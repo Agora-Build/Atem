@@ -169,6 +169,11 @@ pub enum Need {
     /// ([`crate::commands::check_rights`],
     /// [`crate::commands::verify_command`]).
     Command,
+    /// The four requests of `host.schedules` (designs/messages-and-tasks.md
+    /// §16.1): a `native` member with `control`, never a service or a
+    /// browser. The host also checks it at its committed head when it
+    /// handles the request.
+    Schedules,
 }
 
 impl Need {
@@ -213,6 +218,9 @@ impl Need {
             ("session", "key_get" | "key_put") => Need::Keys,
             ("session", op) if crate::session::commands::CommandsRequest::is_op(op) => {
                 Need::Command
+            }
+            ("session", "schedule_list" | "schedule_get" | "schedule_put" | "schedule_act") => {
+                Need::Schedules
             }
             // Agent workspaces (`host.workspaces`, designs/agent-workspaces.md
             // §4): listing and browsing them, and choosing or creating one
@@ -845,7 +853,9 @@ impl Authority {
             (_, Need::Control) => control,
             (_, Need::RevokeGrant) => self.client_kind != ClientKind::Browser && control,
             (_, Need::Manage | Need::Unlock | Need::Keys) => self.client_kind == ClientKind::Native,
-            (_, Need::Command) => self.client_kind == ClientKind::Native && control,
+            (_, Need::Command | Need::Schedules) => {
+                self.client_kind == ClientKind::Native && control
+            }
             (None, Need::Seen) => control,
             (Some(scope), Need::Seen) => control && scope.ops.contains(&Op::Approval),
             (None, Need::Op(Op::View | Op::Message)) => true,

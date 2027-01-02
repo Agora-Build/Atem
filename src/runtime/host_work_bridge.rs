@@ -2004,6 +2004,14 @@ impl HostBridge {
             Request::Item(items::Request::ActivityList {
                 group_id, after, ..
             }) => self.activity_list(attachment, &a, group_id.as_deref(), *after),
+            // Schedules (designs/messages-and-tasks.md §16): this host doesn't
+            // list `host.schedules` yet.
+            Request::Item(
+                items::Request::ScheduleList { .. }
+                | items::Request::ScheduleGet { .. }
+                | items::Request::SchedulePut { .. }
+                | items::Request::ScheduleAct { .. },
+            ) => Err("invalid_request".into()),
             // Agent workspaces (designs/agent-workspaces.md §4, `host.workspaces`):
             // reads under the `launch` op, nothing reserved or granted.
             Request::WorkspaceList { root, repo, .. } => {
