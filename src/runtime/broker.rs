@@ -587,6 +587,12 @@ impl BrokerSession {
         self.state == SessionState::Running && self.worker.is_some()
     }
 
+    /// Its folder's name, all of the folder that is told (session-v1 §4).
+    pub fn cwd_label(&self) -> String {
+        let name = self.cwd.file_name().unwrap_or_default();
+        name.to_string_lossy().into_owned()
+    }
+
     /// Tests: the worker's `message` as this broker takes it.
     #[cfg(test)]
     pub fn take_worker_message(&mut self, message: WorkerMsg) {

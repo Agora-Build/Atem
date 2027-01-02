@@ -59,6 +59,13 @@ pub(super) struct Waits {
 }
 
 impl Waits {
+    /// Whether an earlier item of `principal`'s on session `sid` waits without
+    /// holding the session: another of theirs there would wait behind it.
+    pub(super) fn holds(&self, principal: &str, sid: &str) -> bool {
+        let order = (principal.to_owned(), sid.to_owned());
+        self.by_sender.contains_key(&order)
+    }
+
     /// `r` waits; if it is a rollback, its session's chat messages wait for it.
     fn rollback(&mut self, r: &WorkRecord) {
         if r.rolls_back_next() {

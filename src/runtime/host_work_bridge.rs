@@ -108,6 +108,8 @@ mod delegated_remote_stops;
 mod delegated_requests;
 #[path = "delegated/results_pass.rs"]
 mod delegated_results_pass;
+#[path = "delegated/schedules_pass.rs"]
+mod delegated_schedules_pass;
 #[path = "delegated/send_pass.rs"]
 mod delegated_send_pass;
 #[path = "delegated/target.rs"]
@@ -462,6 +464,12 @@ pub(super) struct State {
     /// The channels that follow the activity list, by attachment
     /// (`delegated_activity_pass`).
     followers: HashMap<String, delegated_activity_pass::Follower>,
+    /// The schedules as the store has them (`delegated_schedules_pass`); none
+    /// until first needed, and after an error.
+    schedules: Option<Vec<crate::runtime::delegated::schedules::Scheduled>>,
+    /// The channels that follow the schedules, by attachment, each with them
+    /// as it was last told.
+    schedule_followers: HashMap<String, Vec<items::Schedule>>,
     /// The run's control-alert tally the feed stores count into (it
     /// outlives a store loaded again: ruling T33c, N3).
     alert_tally: crate::runtime::delegated::feeds::AlertTally,
@@ -492,6 +500,9 @@ pub(super) struct State {
     /// to the r9 engine.
     #[cfg(test)]
     changes_sent: Vec<(String, items::Entry)>,
+    /// Tests: each `schedule_changed` the same way.
+    #[cfg(test)]
+    schedules_sent: Vec<(String, items::Schedule)>,
     /// Tests: each ack as it was handed to the link (its results' record
     /// ids) with the principals the r9 engine held attachments of then.
     #[cfg(test)]
@@ -597,6 +608,8 @@ impl State {
             answers_unsent: HashMap::new(),
             kept: None,
             followers: HashMap::new(),
+            schedules: None,
+            schedule_followers: HashMap::new(),
             alert_tally: Default::default(),
             intents: Default::default(),
             #[cfg(debug_assertions)]
@@ -611,6 +624,8 @@ impl State {
             channels: Vec::new(),
             #[cfg(test)]
             changes_sent: Vec::new(),
+            #[cfg(test)]
+            schedules_sent: Vec::new(),
             #[cfg(test)]
             acks_handed: Vec::new(),
             #[cfg(test)]
@@ -1576,6 +1591,7 @@ impl HostBridge {
             // The receipts owed to host senders, now that this pass has
             // looked at their tasks: one it just took has its reason.
             self.mail_receipts();
+            self.tell_schedules(cx.sessions);
         }
         self.activity_pass();
     }
@@ -1601,8 +1617,8 @@ impl HostBridge {
         let Some(store) = self.work.store.as_ref() else {
             return false;
         };
-        match store.bound() {
-            Ok(Some(bound)) if bound != *identity => {}
+        let account = match store.bound() {
+            Ok(Some(bound)) if bound != *identity => bound.account_id,
             Ok(Some(_)) => return store.bind(identity).is_ok(),
             Ok(None) => {
                 if store.bind(identity).is_err() {
@@ -1622,7 +1638,7 @@ impl HostBridge {
                 return true;
             }
             Err(_) => return false,
-        }
+        };
         for p in self.work.pending.drain().map(|(_, p)| p) {
             p.permit.store(false, Ordering::SeqCst);
         }
@@ -1646,6 +1662,16 @@ impl HostBridge {
             self.start_view().standings.clear();
         }
         let store = self.work.store.take().expect("checked above");
+        // This account's schedules go on in the new store
+        // (designs/messages-and-tasks.md §16.7).
+        self.work.schedules = None;
+        let schedules = match account == identity.account_id {
+            true => store.carried_schedules(),
+            false => Ok(vec![]),
+        };
+        let Ok(schedules) = schedules else {
+            return false;
+        };
         // The new identity's store keeps a control state from its start,
         // unread until its first complete read (ruling T35d, B: the old
         // identity's revokes are read again from its Station's feed, revoke
@@ -1654,7 +1680,8 @@ impl HostBridge {
         // while the old identity's revokes matter.
         let next = store.replace(host_now().wall_ms, |next| {
             crate::runtime::host_work::replace_step("bind")?;
-            next.bind(identity)
+            next.bind(identity)?;
+            schedules.iter().try_for_each(|s| next.save_schedule(s))
         });
         self.work.kept = Some(KeptControls::Of(identity.clone()));
         match next {
@@ -2004,14 +2031,39 @@ impl HostBridge {
             Request::Item(items::Request::ActivityList {
                 group_id, after, ..
             }) => self.activity_list(attachment, &a, group_id.as_deref(), *after),
-            // Schedules (designs/messages-and-tasks.md §16): this host doesn't
-            // list `host.schedules` yet.
-            Request::Item(
-                items::Request::ScheduleList { .. }
-                | items::Request::ScheduleGet { .. }
-                | items::Request::SchedulePut { .. }
-                | items::Request::ScheduleAct { .. },
-            ) => Err("invalid_request".into()),
+            // Schedules (designs/messages-and-tasks.md §16).
+            Request::Item(items::Request::ScheduleList { .. }) => {
+                self.schedule_list(attachment, &a, cx.sessions)
+            }
+            Request::Item(items::Request::ScheduleGet { schedule_id, .. }) => {
+                self.schedule_get(&a, schedule_id, cx.sessions)
+            }
+            Request::Item(items::Request::SchedulePut {
+                schedule_id,
+                request_id,
+                rev,
+                text,
+                run_ms,
+                timing,
+                session,
+                ..
+            }) => self.schedule_put(
+                &a,
+                schedule_id,
+                request_id,
+                *rev,
+                (text, *run_ms),
+                timing.as_ref(),
+                session.as_ref(),
+                cx.sessions,
+            ),
+            Request::Item(items::Request::ScheduleAct {
+                schedule_id,
+                request_id,
+                rev,
+                act,
+                ..
+            }) => self.schedule_act(&a, schedule_id, request_id, *rev, *act, cx.sessions),
             // Agent workspaces (designs/agent-workspaces.md §4, `host.workspaces`):
             // reads under the `launch` op, nothing reserved or granted.
             Request::WorkspaceList { root, repo, .. } => {
@@ -2069,8 +2121,8 @@ impl HostBridge {
     /// its task settled, then goes (`Store::drop_kept_replies`;
     /// over the kept replies' budget the oldest go early, and one
     /// runtime.log line says how many), the items finished 30 days ago leave
-    /// the activity list (`Store::unlist`), and collaboration counters whose
-    /// windows passed go.
+    /// the activity list (`Store::unlist`), the schedules that ended 30 days
+    /// ago go, and so do collaboration counters whose windows passed.
     fn work_cleanup(&mut self) -> anyhow::Result<()> {
         if Instant::now() < self.work.cleanup {
             return Ok(());
@@ -2104,7 +2156,8 @@ impl HostBridge {
             eprintln!("atem runtime: host work: {}", kept_early_line(kept.early));
         }
         store.unlist(now)?;
-        crate::runtime::collab::prune_counters(&store.db, now)
+        crate::runtime::collab::prune_counters(&store.db, now)?;
+        self.drop_ended_schedules(now)
     }
 
     /// The sessions the last run left a waiting rollback task on; none while
@@ -2157,6 +2210,9 @@ impl HostBridge {
         for mut r in tasks {
             self.schedule_delegated(&mut r, &mut occupied, &mut waits, now_d, cx)?;
         }
+        // The schedules, whose runs wait until nothing else does for their
+        // agent.
+        self.schedules_pass(&mut occupied, &mut waits, now_d, cx)?;
         self.waiting.rollbacks = Some(waits.rollbacks);
         // The interrupt intents (design I.5.7), after every task's record
         // was settled above: what they change, they read fresh.
@@ -2772,6 +2828,7 @@ mod local_tests {
         include!("delegated/decisions_tests.rs");
         include!("delegated/messages_tests.rs");
         include!("delegated/activity_pass_tests.rs");
+        include!("delegated/schedules_pass_tests.rs");
         include!("delegated/needs_update_tests.rs");
         // Results at the turn's end (designs/task-results.md §1), on the
         // helpers above.
@@ -3003,6 +3060,7 @@ mod local_tests {
                 clock.moved(&store);
             }
             work.store = Some(store);
+            work.schedules = None;
             work.feeds = Feeds::Unloaded;
             work.kept = None;
             work.reverified = None;

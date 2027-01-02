@@ -1264,6 +1264,10 @@ pub struct WorkRecord {
     /// agent reads it as Atem's line, and it takes no reply.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub atem_line: bool,
+    /// The schedule that made it (designs/messages-and-tasks.md §16). None on
+    /// every other item.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub run_of: Option<crate::runtime::delegated::schedules::RunOf>,
 }
 
 /// The session `target` names directly; none of an address.
@@ -1348,6 +1352,7 @@ impl WorkRecord {
             decided: Vec::new(),
             rollback_of: None,
             atem_line: false,
+            run_of: None,
         }
     }
 
@@ -1788,6 +1793,7 @@ fn make_tables(db: &Connection) -> Result<()> {
         d::results_back::TABLES,
         d::host_senders::TABLES,
         d::retired_dones::TABLES,
+        d::schedules::TABLES,
         super::cred_requests::TABLES,
     ] {
         tx.execute_batch(tables)?;
@@ -2530,19 +2536,6 @@ impl Store {
     /// Records, digests and states stay.
     pub fn drop_kept_replies(&self, now: u64, budget: u64) -> Result<KeptDropped> {
         let tx = self.db.unchecked_transaction()?;
-        let drop = |id: &str| -> Result<()> {
-            let record: String =
-                tx.query_row("SELECT record FROM results WHERE task_id=?1", [id], |r| {
-                    r.get(0)
-                })?;
-            let mut reply: super::collab::results::Reply = serde_json::from_str(&record)?;
-            reply.drop_payload();
-            tx.execute(
-                "UPDATE results SET record=?2,kept_bytes=NULL WHERE task_id=?1",
-                params![id, serde_json::to_string(&reply)?],
-            )?;
-            Ok(())
-        };
         let kept = |sql: &str, values: &[u64]| -> Result<Vec<(String, u64)>> {
             let mut q = tx.prepare(sql)?;
             let rows = q.query_map(rusqlite::params_from_iter(values), |r| {
@@ -2552,7 +2545,7 @@ impl Store {
         };
         let expired = kept(KEPT_DUE, &[now])?;
         for (id, _) in &expired {
-            drop(id)?;
+            self.drop_reply(id)?;
         }
         let mut total: u64 = tx.query_row(KEPT_TOTAL, [], |r| r.get(0))?;
         let mut early = 0;
@@ -2560,7 +2553,7 @@ impl Store {
             let Some((id, bytes)) = kept(KEPT_OLDEST, &[])?.pop() else {
                 break;
             };
-            drop(&id)?;
+            self.drop_reply(&id)?;
             total = total.saturating_sub(bytes);
             early += 1;
         }
@@ -2569,6 +2562,27 @@ impl Store {
             expired: expired.len(),
             early,
         })
+    }
+
+    /// The text and context of task `id`'s reply, if it has one, go, in the
+    /// caller's transaction.
+    pub(super) fn drop_reply(&self, id: &str) -> Result<()> {
+        let record: Option<String> = self
+            .db
+            .query_row("SELECT record FROM results WHERE task_id=?1", [id], |r| {
+                r.get(0)
+            })
+            .optional()?;
+        let Some(record) = record else {
+            return Ok(());
+        };
+        let mut reply: super::collab::results::Reply = serde_json::from_str(&record)?;
+        reply.drop_payload();
+        self.db.execute(
+            "UPDATE results SET record=?2,kept_bytes=NULL WHERE task_id=?1",
+            params![id, serde_json::to_string(&reply)?],
+        )?;
+        Ok(())
     }
 
     /// Writes the task: its record, its status and its reason

@@ -1,0 +1,705 @@
+// Schedules (designs/messages-and-tasks.md §16) in the bridge: when a run is
+// made and for which agent, what the requests answer, and what a channel that
+// follows them is told. The rules of one schedule have their own tests
+// (`schedules_tests.rs`). Included beside the messages' and the activity
+// list's tests, whose helpers it shares; every name here starts with `sc_`.
+//
+// The time of a schedule goes on by its own start and end moving back
+// ([`sc_hours`]).
+
+use crate::runtime::delegated::schedules::{ScheduleRecord, Scheduled};
+use items::{
+    LiveSession, PauseReason, RunReason, Schedule, ScheduleAct, ScheduleState, Timing, Unmade,
+};
+
+const DAY: u64 = 24 * HOUR;
+
+/// The rig's host with its senders, its session ready.
+async fn sc_rig(root: &Path) -> (LocalRig, Senders, ManualOs, MsAgent) {
+    let mut rig = LocalRig::new(root).await;
+    let start = host_now().wall_ms;
+    let os = ManualOs::at(start);
+    let s = with_bot(&mut rig, root, &os, start + 3 * HOUR);
+    let agent = ms_agents(&mut rig, root, 0).await.remove(0);
+    (rig, s, os, agent)
+}
+
+fn sc_timing(every_ms: u64, length_ms: u64) -> Option<Timing> {
+    Some(Timing {
+        every_ms,
+        length_ms,
+        first_at: None,
+    })
+}
+
+fn sc_session(rig: &LocalRig, sid: &SessionId) -> LiveSession {
+    LiveSession {
+        session_id: sid.to_string(),
+        process_gen: rig.sessions[sid].process_gen.clone(),
+    }
+}
+
+/// The schedule `who`'s request is answered with, or the refusal's code.
+fn sc_ask(
+    rig: &mut LocalRig,
+    who: &Authority,
+    request: items::Request,
+) -> Result<Schedule, &'static str> {
+    match ask_req(rig, who, &hw::Request::Item(request)).map_err(|e| e.code)? {
+        ResultBody::Schedule(answer) => Ok(answer.schedule().clone()),
+        other => panic!("a schedule: {other:?}"),
+    }
+}
+
+/// A `schedule_put` of `schedule_id` at `rev`, its runs an hour long.
+fn sc_put(
+    rig: &LocalRig,
+    schedule_id: &str,
+    rev: u64,
+    text: &str,
+    timing: Option<Timing>,
+    session: Option<LiveSession>,
+) -> items::Request {
+    items::Request::schedule_put(
+        &pd_id(),
+        &rig.bridge.work_host(),
+        schedule_id,
+        &pd_id(),
+        rev,
+        text,
+        HOUR,
+        timing,
+        session,
+    )
+}
+
+/// `who`'s new schedule for the rig's session, every 6 hours for 3 days from
+/// now.
+fn sc_new(rig: &mut LocalRig, who: &Authority, text: &str) -> Schedule {
+    let session = Some(sc_session(rig, &rig.sid.clone()));
+    let put = sc_put(
+        rig,
+        &pd_id(),
+        0,
+        text,
+        sc_timing(6 * HOUR, 3 * DAY),
+        session,
+    );
+    sc_ask(rig, who, put).unwrap()
+}
+
+/// `who`'s `act` on the schedule as `s` has it.
+fn sc_act(
+    rig: &mut LocalRig,
+    who: &Authority,
+    s: &Schedule,
+    act: ScheduleAct,
+) -> Result<Schedule, &'static str> {
+    let host = rig.bridge.work_host();
+    let id = &s.schedule_id;
+    let act = items::Request::schedule_act(&pd_id(), &host, id, &pd_id(), s.rev, act);
+    sc_ask(rig, who, act)
+}
+
+/// Every schedule, as `who`'s `schedule_list` answers.
+fn sc_list(rig: &mut LocalRig, who: &Authority) -> Result<Vec<Schedule>, &'static str> {
+    let list = items::Request::schedule_list(&pd_id(), &rig.bridge.work_host());
+    match ask_req(rig, who, &hw::Request::Item(list)).map_err(|e| e.code)? {
+        ResultBody::Schedules { schedules } => Ok(schedules),
+        other => panic!("schedules: {other:?}"),
+    }
+}
+
+/// The one schedule, as the passes left it.
+fn sc_kept(rig: &LocalRig) -> &Scheduled {
+    let all = rig.bridge.work.schedules.as_ref().unwrap();
+    assert_eq!(*all, pd_store(rig).schedules().unwrap(), "as stored");
+    assert_eq!(all.len(), 1);
+    &all[0]
+}
+
+/// The task of its latest run.
+fn sc_task(rig: &LocalRig) -> String {
+    sc_kept(rig).runs[0].run.task_id().to_owned()
+}
+
+/// Every schedule is changed by hand.
+fn sc_change(rig: &mut LocalRig, change: impl Fn(&mut ScheduleRecord)) {
+    let State {
+        schedules, store, ..
+    } = &mut rig.bridge.work;
+    for s in schedules.as_mut().unwrap() {
+        change(&mut s.record);
+        store.as_ref().unwrap().save_schedule(&s.record).unwrap();
+    }
+}
+
+/// `hours` go by for every schedule.
+fn sc_hours(rig: &mut LocalRig, hours: u64) {
+    sc_change(rig, |s| {
+        let waits = s.waits.as_mut().map(|run| &mut run.due_at);
+        for at in waits.into_iter().chain([&mut s.starts_at, &mut s.ends_at]) {
+            *at -= hours * HOUR;
+        }
+    });
+}
+
+fn sc_waits(rig: &LocalRig) -> Option<RunReason> {
+    sc_kept(rig).record.waits.map(|run| run.reason)
+}
+
+/// §16.3, §16.5: a run is the sender's task for the session, which its agent
+/// gets in the pass that made it; the channel that had the list hears of each
+/// change, the answer among them. No hint is owed for it.
+#[test]
+fn sc_a_due_run_goes_to_its_agent_and_its_answer_is_told() {
+    local_test(async |root| {
+        let (mut rig, s, _, _) = sc_rig(root).await;
+        al_channel(&mut rig, &s.log, "dev-phone");
+        assert_eq!(sc_list(&mut rig, &s.phone), Ok(vec![]));
+        let made = sc_new(&mut rig, &s.phone, "SC_CHECK");
+        assert_eq!((made.rev, made.sender.as_str()), (1, "dev-phone"));
+        assert_eq!(made.next_at, Some(made.starts_at));
+        assert_eq!(made.ends_at, made.starts_at + 3 * DAY);
+        assert_eq!(made.agent.cwd_label, "repo");
+        let session = sc_session(&rig, &rig.sid);
+        assert_eq!(made.agent.session.as_ref(), Some(&session));
+        let before = host_now().wall_ms;
+        passes(&mut rig, 1);
+        let task = sc_task(&rig);
+        let r = stored_record(&rig, &task);
+        assert_eq!(attempts(&rig, &task).len(), 1, "dispatched in that pass");
+        assert_eq!(r.principal, PHONE);
+        assert_eq!(r.task.target, rig.target());
+        assert!((before + HOUR..host_now().wall_ms + 2 * HOUR).contains(&r.task.expires_at));
+        assert_eq!(r.run_of.as_ref().unwrap().schedule_id, made.schedule_id);
+        assert_ne!(r.task.task_id, r.task.workflow_id);
+        run(&mut rig, &task, "SC_CHECK").await;
+        passes(&mut rig, 1);
+        let answer = reply_text(ask(&mut rig, &s.phone, Q::Reply(&task)));
+        let told = std::mem::take(&mut rig.bridge.work.schedules_sent);
+        assert!(told.iter().all(|(attachment, _)| attachment == "att-asker"));
+        for (at, (_, schedule)) in told.iter().enumerate().skip(1) {
+            assert_ne!(told[at - 1].1, *schedule, "each says something new");
+        }
+        let (_, last) = told.last().unwrap();
+        assert_eq!(
+            (last.done, last.failed, last.missed, last.rev),
+            (1, 0, 0, 1)
+        );
+        let shown = last.last.as_ref().unwrap();
+        assert_eq!(
+            (shown.task_id(), shown.status()),
+            (task.as_str(), Status::Completed)
+        );
+        assert_eq!(shown.answer(), Some(items::excerpt(&answer)));
+        assert_eq!(last.next_at, Some(made.starts_at + 6 * HOUR));
+        assert_eq!(sc_list(&mut rig, &s.phone).unwrap(), [last.clone()]);
+        assert_eq!(pd_store(&rig).task_hint_id(&task).unwrap(), None);
+        // The whole of it, its runs newest first.
+        let host = rig.bridge.work_host();
+        let get = items::Request::schedule_get(&pd_id(), &host, &made.schedule_id);
+        match ask_req(&mut rig, &s.mac, &hw::Request::Item(get)) {
+            Ok(ResultBody::Schedule(whole)) => {
+                assert_eq!(whole.text(), Some("SC_CHECK"));
+                assert_eq!(whole.runs(), Some(&[shown.clone()][..]));
+            }
+            other => panic!("{other:?}"),
+        }
+        // Nothing follows while nothing changes, nor once it may not.
+        passes(&mut rig, 2);
+        assert!(rig.bridge.work.schedules_sent.is_empty());
+        al_channel(&mut rig, &s.log, "dev-viewer");
+        sc_act(&mut rig, &s.phone, last, ScheduleAct::Pause).unwrap();
+        passes(&mut rig, 2);
+        assert!(rig.bridge.work.schedules_sent.is_empty());
+        assert!(rig.bridge.work.schedule_followers.is_empty());
+    });
+}
+
+/// §16.1, §16.5: who asks, and the refusals in their order.
+#[test]
+fn sc_refusals() {
+    local_test(async |root| {
+        let (mut rig, mut s, _, _) = sc_rig(root).await;
+        let made = sc_new(&mut rig, &s.phone, "SC_TEXT");
+        let id = made.schedule_id.clone();
+        let host = rig.bridge.work_host();
+        let (_, browser) = phones_browser(&mut s, &["message", "notify", "prompt", "view"]);
+        let session = sc_session(&rig, &rig.sid);
+        let six = sc_timing(6 * HOUR, DAY);
+        for who in [&s.viewer, &s.bot, &browser] {
+            let id = pd_id();
+            let put = sc_put(&rig, &id, 0, "SC_TEXT", six, Some(session.clone()));
+            assert_eq!(sc_ask(&mut rig, who, put), Err("forbidden"));
+            assert_eq!(sc_list(&mut rig, who), Err("forbidden"));
+            let act = sc_act(&mut rig, who, &made, ScheduleAct::End);
+            assert_eq!(act, Err("forbidden"));
+        }
+        assert!(rig.bridge.work.schedule_followers.is_empty());
+        let phone = s.phone.clone();
+        let refused = |rig: &mut LocalRig, request, code| {
+            assert_eq!(sc_ask(rig, &phone, request), Err(code));
+        };
+        // A schedule it doesn't have.
+        let get = items::Request::schedule_get(&pd_id(), &host, &pd_id());
+        refused(&mut rig, get, "forbidden");
+        let put = sc_put(&rig, &pd_id(), 1, "SC_TEXT", None, None);
+        refused(&mut rig, put, "forbidden");
+        // Another `rev`, before its state; rev 0 is another one too.
+        for rev in [0, 2] {
+            let (timing, session) = match rev {
+                0 => (six, Some(session.clone())),
+                _ => (None, None),
+            };
+            let put = sc_put(&rig, &id, rev, "SC_TEXT", timing, session);
+            refused(&mut rig, put, "stale_target");
+        }
+        // What its state doesn't allow.
+        for act in [ScheduleAct::Resume, ScheduleAct::Renew, ScheduleAct::LetEnd] {
+            assert_eq!(
+                sc_act(&mut rig, &s.phone, &made, act),
+                Err("invalid_request")
+            );
+        }
+        // A session that isn't live, and a start out of its bounds.
+        let other = LiveSession {
+            process_gen: pd_id(),
+            ..session.clone()
+        };
+        let put = sc_put(&rig, &pd_id(), 0, "SC_TEXT", six, Some(other));
+        refused(&mut rig, put, "invalid_request");
+        let now = host_now().wall_ms;
+        for first_at in [now - 5 * 60_000, now + 31 * DAY] {
+            let first_at = Some(first_at);
+            let timing = six.map(|t| Timing { first_at, ..t });
+            let put = sc_put(&rig, &pd_id(), 0, "SC_TEXT", timing, Some(session.clone()));
+            refused(&mut rig, put, "invalid_request");
+            let put = sc_put(&rig, &id, 1, "SC_TEXT", timing, None);
+            refused(&mut rig, put, "invalid_request");
+        }
+        let listed = sc_list(&mut rig, &s.mac).unwrap();
+        assert_eq!((listed.len(), listed[0].rev), (1, 1));
+        // Nothing changes an ended one.
+        let ended = sc_act(&mut rig, &s.mac, &made, ScheduleAct::End).unwrap();
+        assert_eq!((ended.state, ended.rev), (ScheduleState::Ended, 2));
+        let put = sc_put(&rig, &id, 2, "SC_TEXT", None, None);
+        refused(&mut rig, put, "invalid_request");
+        for act in ScheduleAct::ALL {
+            assert_eq!(
+                sc_act(&mut rig, &s.phone, &ended, act),
+                Err("invalid_request")
+            );
+        }
+    });
+}
+
+/// Of two devices that answer the question whether to renew it the first
+/// counts; its request sent again is answered and changes nothing, also one
+/// whose start is in the past by then.
+#[test]
+fn sc_the_first_of_two_answers_counts() {
+    local_test(async |root| {
+        let (mut rig, s, _, _) = sc_rig(root).await;
+        sc_new(&mut rig, &s.phone, "SC_ASKS");
+        sc_hours(&mut rig, 2 * 24);
+        let asks = sc_list(&mut rig, &s.phone).unwrap().remove(0);
+        assert!(asks.asks_renewal && asks.may_renew);
+        let host = rig.bridge.work_host();
+        let (id, rev) = (asks.schedule_id.as_str(), asks.rev);
+        let request_id = pd_id();
+        let renew = |act| items::Request::schedule_act(&pd_id(), &host, id, &request_id, rev, act);
+        let renewed = sc_ask(&mut rig, &s.mac, renew(ScheduleAct::Renew)).unwrap();
+        assert_eq!(renewed.ends_at, asks.ends_at + 3 * DAY);
+        assert_eq!((renewed.sender.as_str(), renewed.rev), (MAC, rev + 1));
+        assert!(!renewed.asks_renewal);
+        let second = sc_act(&mut rig, &s.phone, &asks, ScheduleAct::LetEnd);
+        assert_eq!(second, Err("stale_target"));
+        for _ in 0..2 {
+            let again = sc_ask(&mut rig, &s.mac, renew(ScheduleAct::Renew));
+            assert_eq!(again, Ok(renewed.clone()));
+        }
+        let timing = Timing {
+            every_ms: HOUR,
+            length_ms: DAY,
+            first_at: Some(host_now().wall_ms - 1_000),
+        };
+        let mut put = sc_put(&rig, id, rev + 1, "SC_ANEW", Some(timing), None);
+        let anew = sc_ask(&mut rig, &s.phone, put.clone()).unwrap();
+        assert_eq!(
+            (anew.sender.as_str(), anew.text.as_str()),
+            ("dev-phone", "SC_ANEW")
+        );
+        if let items::Request::SchedulePut {
+            timing: Some(timing),
+            ..
+        } = &mut put
+        {
+            timing.first_at = Some(host_now().wall_ms - HOUR);
+        }
+        let listed = sc_list(&mut rig, &s.phone).unwrap().remove(0);
+        assert_eq!(listed.rev, anew.rev);
+        assert_eq!(sc_ask(&mut rig, &s.phone, put), Ok(listed));
+    });
+}
+
+/// §16.2: a due run waits while its agent couldn't take a task, and nothing
+/// is made of it until then; the next one due takes its place.
+#[test]
+fn sc_a_due_run_waits_for_its_agent() {
+    local_test(async |root| {
+        let (mut rig, s, _, agent) = sc_rig(root).await;
+        let busy = ms_busy(&mut rig, &agent, "SC_BUSY").await;
+        sc_new(&mut rig, &s.phone, "SC_WAITS");
+        passes(&mut rig, 2);
+        assert_eq!(sc_waits(&rig), Some(RunReason::AgentWorking));
+        assert!(sc_kept(&rig).runs.is_empty());
+        sc_hours(&mut rig, 7);
+        passes(&mut rig, 1);
+        let record = &sc_kept(&rig).record;
+        assert_eq!((record.missed, record.next), (1, 2));
+        let first = record.last_missed.unwrap();
+        assert_eq!(
+            (first.reason, first.due_at),
+            (RunReason::AgentWorking, record.starts_at)
+        );
+        // Another item is first, though the agent is free by then.
+        rig.manual_clock();
+        let queued = ms_queue(&mut rig, &agent, "SC_QUEUED");
+        complete(&mut rig, &busy).await;
+        rig.until(|r| said(r, &queued) == "working").await;
+        assert_eq!(sc_waits(&rig), Some(RunReason::AgentWorking));
+        complete(&mut rig, &queued).await;
+        rig.until(|r| !sc_kept(r).runs.is_empty()).await;
+        assert_eq!(sc_waits(&rig), None);
+        let task = sc_task(&rig);
+        run(&mut rig, &task, "SC_WAITS").await;
+    });
+}
+
+/// Two schedules due at once for one agent: one run, then the other.
+#[test]
+fn sc_two_schedules_of_one_agent_take_turns() {
+    local_test(async |root| {
+        let (mut rig, s, _, _) = sc_rig(root).await;
+        let host = rig.bridge.work_host();
+        let first = sc_new(&mut rig, &s.phone, "SC_ONE");
+        let second = sc_new(&mut rig, &s.mac, "SC_TWO");
+        passes(&mut rig, 1);
+        let listed = sc_list(&mut rig, &s.phone).unwrap();
+        let ids: Vec<_> = listed.iter().map(|s| s.schedule_id.clone()).collect();
+        assert_eq!(ids, [&*first.schedule_id, &*second.schedule_id]);
+        assert!(listed[0].last.is_some() && listed[0].waits.is_none());
+        let waits = listed[1].waits.unwrap();
+        assert_eq!(waits.reason, RunReason::AgentWorking);
+        assert!(listed[1].last.is_none());
+        let task = listed[0].last.as_ref().unwrap().task_id().to_owned();
+        run(&mut rig, &task, "SC_ONE").await;
+        rig.until(|r| input(r).contains("SC_TWO")).await;
+        let all = pd_store(&rig).schedules().unwrap();
+        assert_eq!(all[1].runs[0].run.due_at(), waits.due_at);
+        let r = stored_record(&rig, all[1].runs[0].run.task_id());
+        assert_eq!((r.principal, r.task.target.host()), (s.mac.name(), &host));
+    });
+}
+
+/// While nothing may start, a due run waits, `host not ready`.
+#[test]
+fn sc_a_run_waits_for_the_host() {
+    local_test(async |root| {
+        let (mut rig, s, _, _) = sc_rig(root).await;
+        rig.bridge.start_view().gates = Gates::default();
+        sc_new(&mut rig, &s.phone, "SC_HOST");
+        passes(&mut rig, 2);
+        assert_eq!(sc_waits(&rig), Some(RunReason::HostNotReady));
+        rig.bridge.start_view().gates.open_own_station(ORIGIN);
+        passes(&mut rig, 1);
+        assert_eq!((sc_waits(&rig), sc_kept(&rig).runs.len()), (None, 1));
+    });
+}
+
+/// §16.2 "One at a time", §16.3: a run due while the one before it is in its
+/// turn is missed. Once that one is over, Paused, the next run is made and it
+/// is Cancelled, `no decision`.
+#[test]
+fn sc_one_run_at_a_time() {
+    local_test(async |root| {
+        let (mut rig, s, _, _) = sc_rig(root).await;
+        sc_new(&mut rig, &s.phone, "SC_SINGLE");
+        passes(&mut rig, 1);
+        let first = sc_task(&rig);
+        turn_journaled(&mut rig, &first, "SC_SINGLE").await;
+        sc_hours(&mut rig, 6);
+        passes(&mut rig, 1);
+        let record = &sc_kept(&rig).record;
+        let second = record.starts_at + 6 * HOUR;
+        let missed = Unmade {
+            due_at: second,
+            reason: RunReason::RunNotOver,
+        };
+        assert_eq!((record.last_missed, record.waits), (Some(missed), None));
+        turn_interrupted(&mut rig, &first).await;
+        rig.until(|r| said(r, &first) == "paused (interrupted)")
+            .await;
+        passes(&mut rig, 1);
+        assert_eq!(
+            sc_kept(&rig).runs.len(),
+            1,
+            "a missed run isn't made up for"
+        );
+        sc_hours(&mut rig, 6);
+        passes(&mut rig, 1);
+        assert_eq!(said(&rig, &first), "cancelled (no decision)");
+        let s = sc_kept(&rig);
+        assert_eq!((s.runs.len(), s.record.failed, s.record.missed), (2, 1, 1));
+        assert_eq!(s.failures(), 0, "a person stopped it");
+        let second = sc_task(&rig);
+        rig.until(|r| input(r).matches("SC_SINGLE").count() == 2)
+            .await;
+        complete(&mut rig, &second).await;
+    });
+}
+
+/// §16.3: a run is resumed as any task, for its own time. While it runs again
+/// the next one due waits no longer than any: it is missed.
+#[test]
+fn sc_a_resumed_run_has_its_own_time_again() {
+    local_test(async |root| {
+        let (mut rig, s, os, _) = sc_rig(root).await;
+        sc_new(&mut rig, &s.phone, "SC_AGAIN");
+        passes(&mut rig, 1);
+        let task = sc_task(&rig);
+        pd_interrupted(&mut rig, &task, "SC_AGAIN").await;
+        os.pass(3 * HOUR);
+        passes(&mut rig, 1);
+        let now = rig.bridge.start_view().now_d_ms.unwrap();
+        let resumed = pd_ask(&mut rig, &s.mac, &task, Decision::Resume, &pd_id());
+        assert_eq!(status(resumed).to_string(), "delivered");
+        assert_eq!(stored_record(&rig, &task).task.expires_at, now + HOUR);
+        sc_hours(&mut rig, 6);
+        passes(&mut rig, 1);
+        assert_eq!(sc_kept(&rig).runs.len(), 1);
+        let missed = sc_kept(&rig).record.last_missed.unwrap();
+        assert_eq!(missed.reason, RunReason::RunNotOver);
+        pd_second_turn(&mut rig, &task, "SC_AGAIN").await;
+        complete(&mut rig, &task).await;
+        passes(&mut rig, 1);
+        assert_eq!(sc_kept(&rig).record.done, 1);
+    });
+}
+
+/// §16.1 "The agent": the session it was made for while it lives, else the
+/// one of its provider in its folder that started last, else none.
+#[test]
+fn sc_a_run_goes_to_the_latest_session_of_its_folder() {
+    local_test(async |root| {
+        let (mut rig, s, _, _) = sc_rig(root).await;
+        let repo = root.join("repo");
+        let elsewhere = root.join("elsewhere");
+        std::fs::create_dir_all(&elsewhere).unwrap();
+        let older = start_agent(&mut rig, &repo, &fake_agent(), "fake-older").await;
+        let latest = start_agent(&mut rig, &repo, &fake_agent(), "fake-latest").await;
+        let other = start_agent(&mut rig, &elsewhere, &fake_agent(), "fake-other").await;
+        for (sid, started) in [(&older, 1), (&latest, 2), (&other, 3)] {
+            let now = host_now().wall_ms;
+            rig.sessions.get_mut(sid).unwrap().created_at_ms = now + started;
+        }
+        sc_new(&mut rig, &s.phone, "SC_AGENT");
+        let goes_to = |rig: &mut LocalRig| {
+            let listed = sc_list(rig, &s.phone).unwrap();
+            let session = listed[0].agent.session.as_ref();
+            session.map(|session| session.session_id.clone())
+        };
+        sc_change(&mut rig, |s| s.starts_at += HOUR);
+        for (ends, next) in [
+            (None, Some(rig.sid.to_string())),
+            (Some(rig.sid.clone()), Some(latest.to_string())),
+            (Some(latest), Some(older.to_string())),
+            (Some(older), None),
+        ] {
+            if let Some(sid) = ends {
+                let _ = rig.sessions.remove(&sid).unwrap().stop();
+            }
+            assert_eq!(goes_to(&mut rig), next);
+        }
+        sc_hours(&mut rig, 1);
+        passes(&mut rig, 1);
+        assert_eq!(sc_waits(&rig), Some(RunReason::NoAgentRunning));
+    });
+}
+
+/// §16.1 "The sender": once the device list no longer holds it the schedule is
+/// paused; another device resumes it, and sends its runs from then on.
+#[test]
+fn sc_a_schedule_whose_sender_is_removed_is_paused() {
+    local_test(async |root| {
+        let (mut rig, mut s, _, agent) = sc_rig(root).await;
+        al_channel(&mut rig, &s.log, MAC);
+        sc_list(&mut rig, &s.mac).unwrap();
+        let busy = ms_busy(&mut rig, &agent, "SC_BUSY").await;
+        sc_new(&mut rig, &s.phone, "SC_REMOVED");
+        passes(&mut rig, 1);
+        assert_eq!(sc_waits(&rig), Some(RunReason::AgentWorking));
+        rig.list_fails();
+        passes(&mut rig, 1);
+        rig.list_opens();
+        assert_eq!(sc_kept(&rig).record.state(), ScheduleState::Active);
+        let removal = s.log.remove("dev-phone");
+        carry(&mut rig, &s.log, removal);
+        passes(&mut rig, 1);
+        let told = rig.bridge.work.schedules_sent.pop().unwrap().1;
+        let removed = ScheduleState::Paused(PauseReason::SenderRemoved);
+        assert_eq!((told.state, told.rev, told.missed), (removed, 2, 1));
+        assert_eq!(told.last_missed.unwrap().reason, RunReason::AgentWorking);
+        let resumed = sc_act(&mut rig, &s.mac, &told, ScheduleAct::Resume).unwrap();
+        assert_eq!((resumed.sender.as_str(), resumed.rev), (MAC, 3));
+        complete(&mut rig, &busy).await;
+        sc_hours(&mut rig, 6);
+        rig.until(|r| !sc_kept(r).runs.is_empty()).await;
+        assert_eq!(stored_record(&rig, &sc_task(&rig)).principal, s.mac.name());
+    });
+}
+
+/// §16.7: with 20 that haven't ended there is no room; a new one takes the
+/// place of the one that ended first. An ended one is kept for 30 days.
+#[test]
+fn sc_a_host_keeps_20_schedules() {
+    local_test(async |root| {
+        let (mut rig, s, _, _) = sc_rig(root).await;
+        let later = |rig: &mut LocalRig, text: &str| {
+            let first_at = Some(host_now().wall_ms + DAY);
+            let timing = sc_timing(6 * HOUR, DAY).map(|t| Timing { first_at, ..t });
+            let session = Some(sc_session(rig, &rig.sid.clone()));
+            let put = sc_put(rig, &pd_id(), 0, text, timing, session);
+            sc_ask(rig, &s.phone, put)
+        };
+        let all: Vec<Schedule> = (0..20)
+            .map(|n| later(&mut rig, &format!("SC_{n}")).unwrap())
+            .collect();
+        assert_eq!(later(&mut rig, "SC_MORE"), Err("busy"));
+        for ends in [7, 3] {
+            sc_act(&mut rig, &s.phone, &all[ends], ScheduleAct::End).unwrap();
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        let more = later(&mut rig, "SC_MORE").unwrap();
+        let ids = |rig: &mut LocalRig| -> Vec<String> {
+            let listed = sc_list(rig, &s.phone).unwrap();
+            listed.iter().map(|s| s.schedule_id.clone()).collect()
+        };
+        let mut left: Vec<String> = all.iter().map(|s| s.schedule_id.clone()).collect();
+        left.remove(7);
+        left.push(more.schedule_id.clone());
+        assert_eq!(ids(&mut rig), left);
+        // The other one's 30 days.
+        for (since, goes) in [(30 * DAY - HOUR, false), (30 * DAY, true)] {
+            sc_change(&mut rig, |s| {
+                s.ended_at = s.ended_at.map(|_| host_now().wall_ms - since);
+            });
+            rig.bridge.work.cleanup = Instant::now();
+            passes(&mut rig, 1);
+            if goes {
+                left.remove(3);
+            }
+            assert_eq!(ids(&mut rig), left);
+            assert_eq!(pd_store(&rig).schedules().unwrap().len(), left.len());
+        }
+    });
+}
+
+/// §16.7: the schedules go into the next store of the same account, without
+/// their runs, in the step that puts it in place; into another account's not.
+#[test]
+fn sc_a_host_that_pairs_again_keeps_its_schedules() {
+    use crate::runtime::host_work::fail_replace_at;
+    for (account_id, kept) in [("acct", true), ("other", false)] {
+        local_test(async |root| {
+            let (mut rig, s, _, _) = sc_rig(root).await;
+            sc_new(&mut rig, &s.phone, "SC_PAIRS");
+            passes(&mut rig, 1);
+            assert_eq!(sc_kept(&rig).runs.len(), 1);
+            let before = sc_kept(&rig).clone();
+            let next = HostTarget {
+                account_id: account_id.into(),
+                atem_device_id: "host".into(),
+                host_trust_gen: 2,
+            };
+            fail_replace_at(Some("rename"));
+            assert!(!rig.bridge.work_store_ready(&next));
+            fail_replace_at(None);
+            let old = Store::open(&root.join("runtime")).unwrap();
+            assert_eq!(old.schedules().unwrap(), [before.clone()]);
+            rig.bridge.work.store = Some(old);
+            assert!(rig.bridge.work_store_ready(&next));
+            let carried = pd_store(&rig).schedules().unwrap();
+            if !kept {
+                assert_eq!(carried, []);
+                return;
+            }
+            let [s] = &carried[..] else {
+                panic!("one: {carried:?}")
+            };
+            assert_eq!((s.runs.len(), s.record.failed, s.failures()), (0, 1, 1));
+            let record = ScheduleRecord {
+                failed: 0,
+                failures_before: 0,
+                ..s.record.clone()
+            };
+            assert_eq!(record, before.record);
+        });
+    }
+}
+
+/// A broker that goes at once makes no run a second time and forgets none.
+#[test]
+fn sc_schedules_go_on_after_a_crash() {
+    local_test(async |root| {
+        let (mut rig, s, os, _) = sc_rig(root).await;
+        sc_new(&mut rig, &s.phone, "SC_CRASH");
+        passes(&mut rig, 1);
+        let task = sc_task(&rig);
+        turn_journaled(&mut rig, &task, "SC_CRASH").await;
+        sc_hours(&mut rig, 6);
+        let before = sc_kept(&rig).record.clone();
+        restart(&mut rig, root, &os, false, true);
+        passes(&mut rig, 1);
+        let s = sc_kept(&rig);
+        assert_eq!((s.runs.len(), sc_task(&rig)), (1, task.clone()));
+        assert_eq!((s.record.next, s.record.missed), (before.next + 1, 1));
+        rig.bridge.start_view().gates.open_own_station(ORIGIN);
+        complete(&mut rig, &task).await;
+        passes(&mut rig, 1);
+        assert_eq!(sc_kept(&rig).record.done, 1);
+        sc_hours(&mut rig, 6);
+        rig.until(|r| sc_kept(r).runs.len() == 2).await;
+        let count = "SELECT count(*) FROM work WHERE json_extract(record,'$.run_of') IS NOT NULL";
+        let made: u64 = (pd_store(&rig).db)
+            .query_row(count, [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(made, 2);
+    });
+}
+
+/// `atem schedule list` and `atem schedule end`: by the start of an id, as an
+/// item's.
+#[test]
+fn sc_the_owners_terminal_lists_and_ends_them() {
+    local_test(async |root| {
+        let (mut rig, s, _, agent) = sc_rig(root).await;
+        ms_busy(&mut rig, &agent, "SC_BUSY").await;
+        let made = sc_new(&mut rig, &s.phone, "SC_TERMINAL");
+        passes(&mut rig, 1);
+        let listed = rig.bridge.schedules_here(&rig.sessions).unwrap();
+        assert_eq!(listed, sc_list(&mut rig, &s.phone).unwrap());
+        for bad in ["1234567", "not hexadecimal", "00000000"] {
+            assert!(rig.bridge.end_schedule(bad).is_err());
+        }
+        let start = &made.schedule_id[..8];
+        let ended = rig.bridge.end_schedule(start).unwrap();
+        assert_eq!(ended, made.schedule_id);
+        let s = &sc_kept(&rig).record;
+        assert_eq!((s.state(), s.rev), (ScheduleState::Ended, 2));
+        assert_eq!(s.last_missed.unwrap().reason, RunReason::ByOwner);
+        let again = rig.bridge.end_schedule(start).unwrap_err().to_string();
+        assert!(again.contains("has ended already"), "{again}");
+    });
+}

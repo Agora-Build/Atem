@@ -9,7 +9,8 @@
 //! same check of a launch at the spawn boundary ([`start::launch_check`], I.4.3
 //! "Launches"), who may query, cancel or decide it ([`authority`], I.4.5),
 //! what a person decides about it ([`decisions`]), what the
-//! people in Astation see of all of them ([`activity`]),
+//! people in Astation see of all of them ([`activity`]), the schedules that
+//! make some of them ([`schedules`]),
 //! the interrupt intents that stop its attempt at its deadline ([`intents`],
 //! I.4.4, I.5.7), which `work_interrupt` shares (§11.2; the bridge serves it),
 //! a launch's detail texts ([`details`]), the host's Station link with its own device-list
@@ -51,6 +52,7 @@ pub mod puts;
 pub mod remote_send;
 pub mod results_back;
 pub mod retired_dones;
+pub mod schedules;
 pub mod send_plan;
 pub mod start;
 pub mod station;

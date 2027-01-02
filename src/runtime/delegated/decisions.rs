@@ -108,9 +108,11 @@ impl Store {
             DelegatedSender::Browser { .. } => r.delegated.grant_expires_at,
             _ => None,
         };
+        // A schedule's run may take as long again as its schedule says.
+        let lifetime = r.run_of.as_ref().map_or(MAX_LIFETIME_MS, |run| run.run_ms);
         r.decided.push(request_id.to_owned());
         r.task.expires_at = now_ms
-            .saturating_add(MAX_LIFETIME_MS)
+            .saturating_add(lifetime)
             .min(grant_ends.unwrap_or(u64::MAX));
         // The next attempt's prompt is another turn, and an earlier stop is
         // decided over.
