@@ -564,9 +564,9 @@ like any other (sections 1 to 13), but for what this section says. Agreed on
   target is the session, named directly; its expiry is `run_ms` after it was
   made. It carries no context, screenshot or mark.
 - It is over when it is finished, or Paused with its turn over. A person may
-  then Resume it or mark it Done as any task (section 9). **When the
-  schedule's next run is made,** an earlier one still Paused is Cancelled,
-  `no decision`.
+  then Resume it or mark it Done as any task (section 9), but a resumed
+  run's expiry is `run_ms` after the resume. **When the schedule's next run is
+  made,** an earlier one still Paused is Cancelled, `no decision`.
 - No `task_status` hint goes for a run: the sender's devices follow the
   schedule (16.5). The hints of an approval or a question are unchanged.
 - The schedule counts a run as **done** when it is Completed and as
@@ -578,16 +578,18 @@ like any other (sections 1 to 13), but for what this section says. Agreed on
 
 - A schedule **asks to be renewed** from some time before its end. It is part
   of its state (`asks_renewal`): a device sees it whenever it next reads the
-  schedule.
+  schedule. A paused schedule asks too.
 
   | Length | Asks from |
   |---|---|
   | 14 days or more | 3 days before the end |
   | 3 days or more | 1 day before the end |
-  | Less | When its last run is due |
+  | Less | When its last run would be due |
 
-- **`renew`**, while it asks, moves the end by the schedule's length. The due
-  times go on as they were. **`let_end`** stops the question.
+- **`renew`** moves the end by the schedule's length. The due times go on as
+  they were, and a paused schedule stays paused. **`let_end`** only stops the
+  question: `renew` is allowed from the time above until the end, also after
+  `let_end` (`may_renew`).
 - **The end**, by its time or by `end`: no further run is due, and a waiting
   one is missed. A run already made goes on. An ended schedule takes no
   change; "start again" is a new schedule.
@@ -617,14 +619,15 @@ like any other (sections 1 to 13), but for what this section says. Agreed on
 - **`request_id`** is a UUID v4. The one a schedule accepted last, sent again,
   answers the schedule as it is and changes nothing.
 - Refusals: an unknown `schedule_id` is `forbidden`; a field outside 16.7, an
-  `act` its state doesn't allow (`renew` while it doesn't ask, anything once
+  `act` its state doesn't allow (`renew` without `may_renew`, anything once
   it ended) and a `session` that isn't live are `invalid_request`; no room is
   `busy`.
 - **While attached:** after a `schedule_list`, the host sends that channel
   `schedule_changed` for every later change of a schedule, as
-  `{"v":1,"op":"schedule_changed","id":<UUID v4>,"schedule":{…}}`. One that
-  changed several times in one pass of the host comes once, as it is. Nothing
-  follows once the device no longer holds `control`.
+  `{"v":1,"op":"schedule_changed","id":<UUID v4>,"schedule":{…}}`. Any field
+  of 16.6 counts, the status, reason and answer of its `last` run included.
+  One that changed several times in one pass of the host comes once, as it
+  is. Nothing follows once the device no longer holds `control`.
 
 ### 16.6 The schedule
 
@@ -638,11 +641,11 @@ like any other (sections 1 to 13), but for what this section says. Agreed on
 | `every_ms`, `length_ms`, `run_ms` | As set |
 | `starts_at`, `ends_at` | 16.2; `ends_at` moves with `renew` |
 | `state`, `reason`? | `active`, `paused` with `by owner` or `sender removed`, or `ended` |
-| `asks_renewal` | `true` or `false` (16.4) |
+| `asks_renewal`, `may_renew` | `true` or `false` (16.4): it asks; `renew` is allowed |
 | `next_at`? | When the next run is due; absent when none is |
 | `waits`? | `{due_at, reason}` of a waiting run: a reason below but the last two |
 | `done`, `failed`, `missed` | 16.3, since it was made |
-| `failures` | How many runs in a row, the latest first, are over and not Completed. 0 once one is Completed. Missed runs don't count |
+| `failures` | How many runs in a row, the latest first, are over and not Completed. 0 once one is Completed. Missed runs don't count. A run that a person stopped (`interrupted`, `by sender`, `by owner`) neither counts nor sets it back to 0, also when it is Cancelled, `no decision`, later |
 | `last`? | The latest run made (below) |
 | `last_missed`? | `{due_at, reason}` of the latest missed run |
 
@@ -657,9 +660,10 @@ its `task_id`, for any member device holding `control`.
 | `agent not ready`, `agent working` | As in section 6; `agent working` also while another item waits for that agent |
 | `host not ready` | The host was off, starts nothing yet, or is at a limit of section 13 |
 | `run not over` | An earlier run of the schedule wasn't over |
-| `by owner` | It waited when the schedule was paused, ended or started anew |
+| `by owner` | It waited when a person paused the schedule, ended it or started it anew |
 
-A missed run has the reason it waited for last.
+Otherwise a missed run has the reason it waited for last, also when the
+schedule was paused for `sender removed` or came to its end.
 
 ### 16.7 Limits
 
