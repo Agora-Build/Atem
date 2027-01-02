@@ -6,6 +6,7 @@ use sha2::{Digest, Sha256};
 use super::agent_options::{
     self, AgentOption, AuthMode, LaunchReport, SignInAction, SignInCode, SignInKind,
 };
+use super::framing::has_control;
 use super::items;
 use super::wire::{Target, is_digest, is_opaque_id, is_session_id, is_uuid_v4, is_uuid_v5};
 use super::workspace::{
@@ -194,20 +195,18 @@ impl WorkTask {
     /// its target is on `host`, and it renders within
     /// [`WorkTask::prompt_bound`].
     pub fn valid(&self, host: &HostTarget) -> bool {
-        let clean = |text: &str| {
-            !text
-                .chars()
-                .any(|c| c.is_control() && c != '\n' && c != '\t')
-        };
         (!self.prompt.trim().is_empty() || self.mark.is_some())
             && is_uuid_v4(&self.task_id)
             && is_uuid_v4(&self.workflow_id)
             && self.target.host() == host
             && self.expires_at <= MAX_SAFE_INTEGER
             && self.prompt.len() <= MAX_TASK_TEXT_BYTES
-            && clean(&self.prompt)
+            && !has_control(&self.prompt)
             && self.context.len() <= 8
-            && self.context.iter().all(|c| c.valid() && clean(&c.text))
+            && self
+                .context
+                .iter()
+                .all(|c| c.valid() && !has_control(&c.text))
             && self.mark.as_ref().is_none_or(super::mark::MarkTask::valid)
             && self.screenshots().len() <= 4
             && self.screenshots().iter().all(|a| a.valid())
@@ -375,8 +374,8 @@ pub enum Request {
         task_id: String,
     },
     /// `work_query`, `work_cancel`, `work_interrupt` and the other requests
-    /// answered with an item's status or the activity list: each of them is
-    /// [`items::Request`]'s, read and written by it.
+    /// answered with an item's status, the activity list or a schedule: each
+    /// of them is [`items::Request`]'s, read and written by it.
     #[serde(untagged, skip_deserializing)]
     Item(items::Request),
 }
@@ -844,10 +843,7 @@ impl ResultReply {
             && is_digest(&self.digest)
             && (!self.dropped || self.text.is_empty() && self.context.is_empty())
             && self.text.len() <= MAX_REPLY_TEXT_BYTES
-            && !self
-                .text
-                .chars()
-                .any(|c| c.is_control() && c != '\n' && c != '\t')
+            && !has_control(&self.text)
             && self.context.len() <= 8
             && self.context.iter().all(ContextSnapshot::valid)
             && (self.state == ReplyState::Submitted || self.context.is_empty())
@@ -910,6 +906,12 @@ pub enum ResultBody {
     },
     /// `activity_list`: a page of the host's activity list (§12).
     Activity(items::Activity),
+    /// `schedule_list`: every schedule of the host (§16.5).
+    Schedules {
+        schedules: Vec<items::Schedule>,
+    },
+    /// `schedule_get`, `schedule_put` and `schedule_act`: one schedule.
+    Schedule(Box<items::ScheduleAnswer>),
     /// The task's reply, or none yet.
     Reply {
         reply: Option<ResultReply>,
@@ -979,7 +981,8 @@ impl Response {
             ResultBody::AgentOptions { options } => agent_options::options_valid(options),
             ResultBody::LaunchReport { report } => report.valid(),
             // Read by its own reader, every field within its rule.
-            ResultBody::Item { .. } | ResultBody::Activity(_) => true,
+            ResultBody::Item { .. } | ResultBody::Activity(_) | ResultBody::Schedule(_) => true,
+            ResultBody::Schedules { schedules } => items::list_ok(schedules),
             ResultBody::Reply { reply } => reply.as_ref().is_none_or(ResultReply::valid),
         };
         if !valid {
@@ -1065,6 +1068,10 @@ impl Response {
                 item.id() == task.task_id && item.kind() == items::Kind::Task
             }
             (ResultBody::Item { item }, Request::Item(request)) => item.answers(request),
+            (ResultBody::Schedules { .. }, Request::Item(items::Request::ScheduleList { .. })) => {
+                true
+            }
+            (ResultBody::Schedule(answer), Request::Item(request)) => answer.answers(request),
             _ => false,
         }
     }

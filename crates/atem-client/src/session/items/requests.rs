@@ -6,14 +6,19 @@
 //! `work_query`, `message_query` and `work_interrupt`; each of those seven
 //! answered with the named item's status, `{"kind":"item","item":{…}}`;
 //! `activity_list`, one page of the host's activity list, answered with
-//! `{"kind":"activity","entries","next","more"}`; and the unsolicited
-//! `activity_changed` that follows it.
+//! `{"kind":"activity","entries","next","more"}`; the unsolicited
+//! `activity_changed` that follows it; and the four requests of schedules
+//! (§16), answered with `{"kind":"schedules","schedules"}` or
+//! `{"kind":"schedule","schedule","text"?,"runs"?}`.
 
 use serde::Serialize;
 use serde_json::{Value, json};
 
+use super::schedule::read_list;
 use super::{
-    Item, Kind, MAX_AGENTS, Message, Reason, Status, check_state, number, object, read_state, text,
+    Item, Kind, LiveSession, MAX_AGENTS, Message, RUN_MS, Reason, SCHEDULES_FEATURE, Schedule,
+    ScheduleAct, ScheduleAnswer, Status, Timing, check_state, number, object, read_state,
+    schedule_text_ok, text,
 };
 use crate::canonical::MAX_SAFE_INTEGER;
 use crate::identity::atem_id_ok;
@@ -30,8 +35,8 @@ pub const ACTIVITY_FEATURE: &str = "host.activity";
 /// An activity page holds at most this many entries.
 pub const MAX_ACTIVITY_ENTRIES: usize = 64;
 
-/// The eight requests' `op`s.
-const OPS: [&str; 8] = [
+/// The requests' `op`s.
+const OPS: [&str; 12] = [
     "work_resume",
     "work_done",
     "activity_list",
@@ -40,9 +45,13 @@ const OPS: [&str; 8] = [
     "work_query",
     "message_query",
     "work_interrupt",
+    "schedule_list",
+    "schedule_get",
+    "schedule_put",
+    "schedule_act",
 ];
 
-/// One of the eight requests. Exact fields, as host work's requests: `v` 1,
+/// One of the requests. Exact fields, as host work's requests: `v` 1,
 /// a fresh UUID v4 `id`, the `host` triple the welcome named.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 #[serde(tag = "op")]
@@ -127,9 +136,118 @@ pub enum Request {
         #[serde(skip_serializing_if = "Option::is_none")]
         rollback: Option<Rollback>,
     },
+    /// Every schedule of the host (§16.5). After its answer the host sends
+    /// that channel `schedule_changed` ([`super::ScheduleChanged`]).
+    #[serde(rename = "schedule_list")]
+    ScheduleList { v: u8, id: String, host: HostTarget },
+    /// One schedule with its whole text and its last runs.
+    #[serde(rename = "schedule_get")]
+    ScheduleGet {
+        v: u8,
+        id: String,
+        host: HostTarget,
+        schedule_id: String,
+    },
+    /// Makes a schedule (`rev` 0, with `timing` and `session`), or changes
+    /// the one whose `rev` the device last read (never with `session`;
+    /// without `timing` its times stay). `request_id` is a UUID v4: the one
+    /// the schedule accepted last, sent again, changes nothing.
+    #[serde(rename = "schedule_put")]
+    SchedulePut {
+        v: u8,
+        id: String,
+        host: HostTarget,
+        schedule_id: String,
+        request_id: String,
+        rev: u64,
+        text: String,
+        run_ms: u64,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        timing: Option<Timing>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        session: Option<LiveSession>,
+    },
+    /// Pauses, resumes, renews or ends a schedule, or lets it end.
+    #[serde(rename = "schedule_act")]
+    ScheduleAct {
+        v: u8,
+        id: String,
+        host: HostTarget,
+        schedule_id: String,
+        request_id: String,
+        rev: u64,
+        act: ScheduleAct,
+    },
 }
 
 impl Request {
+    /// Whether `op` is one of the requests'.
+    pub fn is_op(op: &str) -> bool {
+        OPS.contains(&op)
+    }
+
+    pub fn schedule_list(id: &str, host: &HostTarget) -> Request {
+        Request::ScheduleList {
+            v: 1,
+            id: id.to_owned(),
+            host: host.clone(),
+        }
+    }
+
+    pub fn schedule_get(id: &str, host: &HostTarget, schedule_id: &str) -> Request {
+        Request::ScheduleGet {
+            v: 1,
+            id: id.to_owned(),
+            host: host.clone(),
+            schedule_id: schedule_id.to_owned(),
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn schedule_put(
+        id: &str,
+        host: &HostTarget,
+        schedule_id: &str,
+        request_id: &str,
+        rev: u64,
+        text: &str,
+        run_ms: u64,
+        timing: Option<Timing>,
+        session: Option<LiveSession>,
+    ) -> Request {
+        Request::SchedulePut {
+            v: 1,
+            id: id.to_owned(),
+            host: host.clone(),
+            schedule_id: schedule_id.to_owned(),
+            request_id: request_id.to_owned(),
+            rev,
+            text: text.to_owned(),
+            run_ms,
+            timing,
+            session,
+        }
+    }
+
+    pub fn schedule_act(
+        id: &str,
+        host: &HostTarget,
+        schedule_id: &str,
+        request_id: &str,
+        rev: u64,
+        act: ScheduleAct,
+    ) -> Request {
+        Request::ScheduleAct {
+            v: 1,
+            id: id.to_owned(),
+            host: host.clone(),
+            schedule_id: schedule_id.to_owned(),
+            request_id: request_id.to_owned(),
+            rev,
+            act,
+        }
+    }
+
     pub fn work_resume(id: &str, host: &HostTarget, task_id: &str, request_id: &str) -> Request {
         Request::WorkResume {
             v: 1,
@@ -228,7 +346,11 @@ impl Request {
             | Self::WorkCancel { id, .. }
             | Self::WorkQuery { id, .. }
             | Self::MessageQuery { id, .. }
-            | Self::WorkInterrupt { id, .. } => id,
+            | Self::WorkInterrupt { id, .. }
+            | Self::ScheduleList { id, .. }
+            | Self::ScheduleGet { id, .. }
+            | Self::SchedulePut { id, .. }
+            | Self::ScheduleAct { id, .. } => id,
         }
     }
 
@@ -241,14 +363,19 @@ impl Request {
             | Self::WorkCancel { host, .. }
             | Self::WorkQuery { host, .. }
             | Self::MessageQuery { host, .. }
-            | Self::WorkInterrupt { host, .. } => host,
+            | Self::WorkInterrupt { host, .. }
+            | Self::ScheduleList { host, .. }
+            | Self::ScheduleGet { host, .. }
+            | Self::SchedulePut { host, .. }
+            | Self::ScheduleAct { host, .. } => host,
         }
     }
 
     /// The feature a host lists to serve it. `host.work` for a decision and
     /// for `work_interrupt` (§4.2 "Features"), `host.activity` for the
-    /// list, `host.messages` for a message's two. `work_cancel` and
-    /// `work_query` need none beyond `host.work`, which hosting lists.
+    /// list, `host.messages` for a message's two, `host.schedules` for the
+    /// four of schedules. `work_cancel` and `work_query` need none beyond
+    /// `host.work`, which hosting lists.
     pub fn feature(&self) -> &'static str {
         match self {
             Self::WorkResume { .. }
@@ -258,6 +385,10 @@ impl Request {
             | Self::WorkInterrupt { .. } => WORK_FEATURE,
             Self::MessagePublish { .. } | Self::MessageQuery { .. } => MESSAGES_FEATURE,
             Self::ActivityList { .. } => ACTIVITY_FEATURE,
+            Self::ScheduleList { .. }
+            | Self::ScheduleGet { .. }
+            | Self::SchedulePut { .. }
+            | Self::ScheduleAct { .. } => SCHEDULES_FEATURE,
         }
     }
 
@@ -313,19 +444,54 @@ impl Request {
             } => {
                 *v == 1 && group_id.as_deref().is_none_or(is_uuid_v4) && *after <= MAX_SAFE_INTEGER
             }
+            Self::ScheduleList { v, .. } => *v == 1,
+            Self::ScheduleGet { v, schedule_id, .. } => *v == 1 && is_uuid_v4(schedule_id),
+            Self::SchedulePut {
+                v,
+                schedule_id,
+                request_id,
+                rev,
+                text,
+                run_ms,
+                timing,
+                session,
+                ..
+            } => {
+                *v == 1
+                    && is_uuid_v4(schedule_id)
+                    && is_uuid_v4(request_id)
+                    && *rev <= MAX_SAFE_INTEGER
+                    && schedule_text_ok(text)
+                    && RUN_MS.contains(run_ms)
+                    && timing.as_ref().is_none_or(Timing::valid)
+                    && session.as_ref().is_none_or(LiveSession::valid)
+                    && put_members(*rev, timing.is_some(), session.is_some()).is_ok()
+            }
+            Self::ScheduleAct {
+                v,
+                schedule_id,
+                request_id,
+                rev,
+                ..
+            } => {
+                *v == 1
+                    && is_uuid_v4(schedule_id)
+                    && is_uuid_v4(request_id)
+                    && (1..=MAX_SAFE_INTEGER).contains(rev)
+            }
         };
         fields && is_uuid_v4(self.id()) && self.host().valid()
     }
 
-    /// [`Request::from_data`] of a `data` whose `op` is one of the eight;
-    /// none for any other.
+    /// [`Request::from_data`] of a `data` whose `op` is one of theirs; none
+    /// for any other.
     pub fn read(value: &Value) -> Option<Result<Request, &'static str>> {
         let op = value.get("op").and_then(Value::as_str)?;
         OPS.contains(&op).then(|| Request::from_data(value))
     }
 
     /// Reads a request's `data` as the host reads it: within host work's
-    /// request bound, one of the eight ops, exactly its fields, no `null`,
+    /// request bound, one of their ops, exactly its fields, no `null`,
     /// each within its rule. A refusal names what it found wrong; the host
     /// answers every one `invalid_request`.
     pub fn from_data(value: &Value) -> Result<Request, &'static str> {
@@ -349,6 +515,37 @@ impl Request {
             "work_interrupt" => {
                 object(value, &["v", "op", "id", "host", "task_id"], &["rollback"])?
             }
+            "schedule_list" => object(value, &["v", "op", "id", "host"], &[])?,
+            "schedule_get" => object(value, &["v", "op", "id", "host", "schedule_id"], &[])?,
+            "schedule_put" => object(
+                value,
+                &[
+                    "v",
+                    "op",
+                    "id",
+                    "host",
+                    "schedule_id",
+                    "request_id",
+                    "rev",
+                    "text",
+                    "run_ms",
+                ],
+                &["timing", "session"],
+            )?,
+            "schedule_act" => object(
+                value,
+                &[
+                    "v",
+                    "op",
+                    "id",
+                    "host",
+                    "schedule_id",
+                    "request_id",
+                    "rev",
+                    "act",
+                ],
+                &[],
+            )?,
             _ => object(value, &["v", "op", "id", "host", "task_id"], &[])?,
         };
         if o["v"] != 1 {
@@ -388,6 +585,40 @@ impl Request {
             "work_cancel" => Request::work_cancel(id, &host, uuid("task_id")?),
             "work_query" => Request::work_query(id, &host, uuid("task_id")?),
             "message_query" => Request::message_query(id, &host, uuid("message_id")?),
+            "schedule_list" => Request::schedule_list(id, &host),
+            "schedule_get" => Request::schedule_get(id, &host, uuid("schedule_id")?),
+            "schedule_put" => {
+                let rev = number(o, "rev")?;
+                put_members(rev, o.contains_key("timing"), o.contains_key("session"))?;
+                Request::schedule_put(
+                    id,
+                    &host,
+                    uuid("schedule_id")?,
+                    uuid("request_id")?,
+                    rev,
+                    text(o, "text")
+                        .ok()
+                        .filter(|text| schedule_text_ok(text))
+                        .ok_or("text")?,
+                    number(o, "run_ms")
+                        .ok()
+                        .filter(|ms| RUN_MS.contains(ms))
+                        .ok_or("run_ms")?,
+                    o.get("timing").map(Timing::read).transpose()?,
+                    o.get("session").map(LiveSession::read).transpose()?,
+                )
+            }
+            "schedule_act" => Request::schedule_act(
+                id,
+                &host,
+                uuid("schedule_id")?,
+                uuid("request_id")?,
+                number(o, "rev").ok().filter(|rev| *rev >= 1).ok_or("rev")?,
+                text(o, "act")
+                    .ok()
+                    .and_then(ScheduleAct::parse)
+                    .ok_or("act")?,
+            ),
             _ => {
                 let task_id = uuid("task_id")?;
                 let rollback = match o.get("rollback") {
@@ -410,6 +641,15 @@ impl Request {
     pub fn to_json(&self) -> Value {
         json!({"type": "session", "data": self})
     }
+}
+
+/// A `schedule_put` that makes a schedule (`rev` 0) has `timing` and
+/// `session`; one that changes a schedule has no `session` (§16.5).
+fn put_members(rev: u64, timing: bool, session: bool) -> Result<(), &'static str> {
+    if session != (rev == 0) {
+        return Err("session");
+    }
+    (timing || rev > 0).then_some(()).ok_or("timing")
 }
 
 impl Item {
@@ -435,7 +675,35 @@ impl Item {
             Request::MessageQuery { message_id, .. } => {
                 self.id() == message_id && self.kind() == Kind::Message
             }
-            Request::ActivityList { .. } => false,
+            Request::ActivityList { .. }
+            | Request::ScheduleList { .. }
+            | Request::ScheduleGet { .. }
+            | Request::SchedulePut { .. }
+            | Request::ScheduleAct { .. } => false,
+        }
+    }
+}
+
+impl ScheduleAnswer {
+    /// Whether it is the schedule `request` names: with its whole text and
+    /// its runs for a `schedule_get` alone, and past the `rev` a
+    /// `schedule_put` or a `schedule_act` was accepted with.
+    pub fn answers(&self, request: &Request) -> bool {
+        match request {
+            Request::ScheduleGet { schedule_id, .. } => {
+                self.schedule().schedule_id == *schedule_id && self.text().is_some()
+            }
+            Request::SchedulePut {
+                schedule_id, rev, ..
+            }
+            | Request::ScheduleAct {
+                schedule_id, rev, ..
+            } => {
+                self.schedule().schedule_id == *schedule_id
+                    && self.text().is_none()
+                    && self.schedule().rev > *rev
+            }
+            _ => false,
         }
     }
 }
@@ -480,6 +748,7 @@ pub struct Entry {
     n: u64,
     created_at: u64,
     changed_at: u64,
+    schedule_id: Option<String>,
 }
 
 /// A sender as a principal: one of the four forms, its id by the device
@@ -525,9 +794,17 @@ impl Entry {
             n,
             created_at,
             changed_at,
+            schedule_id: None,
         };
         entry.check()?;
         Ok(entry)
+    }
+
+    /// The same as a run of the schedule `schedule_id` (§16).
+    pub fn of_schedule(mut self, schedule_id: &str) -> Result<Entry, &'static str> {
+        self.schedule_id = Some(schedule_id.to_owned());
+        self.check()?;
+        Ok(self)
     }
 
     fn check(&self) -> Result<(), &'static str> {
@@ -581,7 +858,11 @@ impl Entry {
         if self.changed_at > MAX_SAFE_INTEGER {
             return Err("changed_at");
         }
-        Ok(())
+        // A run is a task, sent by a member device.
+        let run_ok = self.schedule_id.as_deref().is_none_or(|id| {
+            is_uuid_v4(id) && self.kind == Kind::Task && self.from.sender.starts_with("member:")
+        });
+        run_ok.then_some(()).ok_or("schedule_id")
     }
 
     /// The host's own sequence: each change of any entry takes the next
@@ -622,6 +903,10 @@ impl Entry {
     pub fn changed_at(&self) -> u64 {
         self.changed_at
     }
+    /// The schedule it is a run of; none for any other item.
+    pub fn schedule_id(&self) -> Option<&str> {
+        self.schedule_id.as_deref()
+    }
 
     pub fn to_json(&self) -> Value {
         let mut from = json!({"sender": self.from.sender});
@@ -655,6 +940,9 @@ impl Entry {
         if let Some(reason) = &self.reason {
             o["reason"] = json!(reason.as_text());
         }
+        if let Some(schedule_id) = &self.schedule_id {
+            o["schedule_id"] = json!(schedule_id);
+        }
         o
     }
 
@@ -674,7 +962,7 @@ impl Entry {
                 "created_at",
                 "changed_at",
             ],
-            &["group_id", "reason"],
+            &["group_id", "reason", "schedule_id"],
         )?;
         let from = object(&o["from"], &["sender"], &["session"]).map_err(|_| "from")?;
         let from = EntryFrom {
@@ -725,6 +1013,10 @@ impl Entry {
             n,
             created_at: number(o, "created_at")?,
             changed_at: number(o, "changed_at")?,
+            schedule_id: match o.get("schedule_id") {
+                None => None,
+                Some(_) => Some(text(o, "schedule_id")?.to_owned()),
+            },
         };
         entry.check()?;
         Ok(entry)
@@ -820,13 +1112,17 @@ impl<'de> serde::Deserialize<'de> for Activity {
     }
 }
 
-/// What a `host_work_result` answers one of the eight requests with.
+/// What a `host_work_result` answers one of the requests with.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ResultBody {
     /// `{"kind":"item","item":{…}}`: an item's status (§4.2).
     Item(Item),
     /// `{"kind":"activity","entries","next","more"}`: a page (§12).
     Activity(Activity),
+    /// `{"kind":"schedules","schedules":[…]}`: every schedule (§16.5).
+    Schedules(Vec<Schedule>),
+    /// `{"kind":"schedule","schedule","text"?,"runs"?}`: one schedule.
+    Schedule(Box<ScheduleAnswer>),
 }
 
 impl ResultBody {
@@ -837,6 +1133,12 @@ impl ResultBody {
                 let mut page = page.to_json();
                 page["kind"] = json!("activity");
                 page
+            }
+            ResultBody::Schedules(list) => json!({"kind": "schedules", "schedules": list}),
+            ResultBody::Schedule(answer) => {
+                let mut answer = answer.to_json();
+                answer["kind"] = json!("schedule");
+                answer
             }
         }
     }
@@ -853,13 +1155,22 @@ impl ResultBody {
                 page.as_object_mut().map(|page| page.remove("kind"));
                 Activity::read(&page).map(ResultBody::Activity)
             }
+            Some("schedules") => {
+                let o = object(value, &["kind", "schedules"], &[])?;
+                read_list(&o["schedules"]).map(ResultBody::Schedules)
+            }
+            Some("schedule") => {
+                let mut answer = value.clone();
+                answer.as_object_mut().map(|answer| answer.remove("kind"));
+                ScheduleAnswer::read(&answer).map(|a| ResultBody::Schedule(Box::new(a)))
+            }
             _ => Err("kind"),
         }
     }
 }
 
-/// A `host_work_result` that answers one of the eight requests: host
-/// work's result message (host-work-v1 §7) with a [`ResultBody`].
+/// A `host_work_result` that answers one of the requests: host work's result
+/// message (host-work-v1 §7) with a [`ResultBody`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Response {
     pub id: String,
@@ -914,9 +1225,10 @@ impl Response {
         Ok(response)
     }
 
-    /// Whether it answers `request`: its `re` and host; then the item the
-    /// request names ([`Item::answers`]), or a page that follows the cursor
-    /// and the group asked for a list.
+    /// Whether it answers `request`: its `re` and host; then the item or the
+    /// schedule the request names ([`Item::answers`],
+    /// [`ScheduleAnswer::answers`]), or a page that follows the cursor and
+    /// the group asked for a list.
     pub fn answers(&self, request: &Request) -> bool {
         if self.re != request.id() || &self.host != request.host() {
             return false;
@@ -929,6 +1241,8 @@ impl Response {
                     group_id, after, ..
                 },
             ) => page.follows(*after, group_id.as_deref()),
+            (ResultBody::Schedules(_), Request::ScheduleList { .. }) => true,
+            (ResultBody::Schedule(answer), request) => answer.answers(request),
             _ => false,
         }
     }

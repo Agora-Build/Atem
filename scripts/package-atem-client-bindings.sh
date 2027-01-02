@@ -26,7 +26,7 @@
 #           are checked before it is packaged.
 #
 # Next to them: the shared host-work vectors (atem-client-<version>-host-work-
-# {requests,items,prompt-framing,framing-size,framing-host-result}-v1.json),
+# {requests,items,schedules,prompt-framing,framing-size,framing-host-result}-v1.json),
 # atem-client-<version>-SOURCE.json
 # (commit, crate versions, features, toolchains; scripts/atem-client-source-pin.sh)
 # and atem-client-<version>-SHA256SUMS.txt over every file. Archives are
@@ -208,6 +208,11 @@ FILES+=("$WORK_VECTOR")
 ITEMS_VECTOR="atem-client-${VERSION}-host-work-items-v1.json"
 cp designs/protocol/fixtures/host-work/items-v1.json "$OUT/$ITEMS_VECTOR"
 FILES+=("$ITEMS_VECTOR")
+# Schedules (designs/messages-and-tasks.md §16): a schedule and its runs, the
+# four requests and `schedule_changed`.
+SCHEDULES_VECTOR="atem-client-${VERSION}-host-work-schedules-v1.json"
+cp designs/protocol/fixtures/host-work/schedules-v1.json "$OUT/$SCHEDULES_VECTOR"
+FILES+=("$SCHEDULES_VECTOR")
 REPOS_VECTOR="atem-client-${VERSION}-groups-group-repos-v1.json"
 cp designs/protocol/fixtures/groups/group-repos-v1.json "$OUT/$REPOS_VECTOR"
 FILES+=("$REPOS_VECTOR")

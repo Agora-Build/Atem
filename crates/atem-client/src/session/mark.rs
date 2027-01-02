@@ -37,9 +37,7 @@ impl MarkTask {
                 .annotations
                 .iter()
                 .all(|a| a.tool.len() <= 32 && a.text.len() <= 1024 && a.x <= 16384 && a.y <= 16384)
-            && !text
-                .chars()
-                .any(|c| c.is_control() && c != '\n' && c != '\t')
+            && !super::framing::has_control(&text)
             && text.len() <= MAX_RENDERED_BYTES
             && super::framing::mark_len(self, &text) <= MAX_RENDERED_BYTES
     }

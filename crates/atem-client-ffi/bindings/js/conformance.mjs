@@ -3,7 +3,8 @@
 // framing-size-v1.json), the host-work request, result_id, answers, reply
 // result and workspace result vectors
 // (fixtures/host-work/requests-v1.json), the item vectors
-// (fixtures/host-work/items-v1.json) and the session descriptor vectors
+// (fixtures/host-work/items-v1.json), the schedule vectors
+// (fixtures/host-work/schedules-v1.json), the session descriptor vectors
 // (fixtures/session/descriptors-v1.json), the files-in-chat vectors
 // (fixtures/session/files-v1.json), questions and plans
 // (fixtures/session/approvals-v1.json), the machine's numbers
@@ -3080,6 +3081,7 @@ const itemObject = (i) => {
 const entryObject = (e) => {
   const out = { seq: e.seq, id: e.id, kind: e.kind, status: e.status, n: e.n, created_at: e.createdAt, changed_at: e.changedAt, from: { sender: e.from.sender } };
   if (e.groupId != null) out.group_id = e.groupId;
+  if (e.scheduleId != null) out.schedule_id = e.scheduleId;
   if (e.from.session != null) out.from.session = e.from.session;
   if (e.to.type === "astation") out.to = { astation: true };
   else out.to = e.to.sessions.length > 0 ? { host_id: e.to.hostId, sessions: e.to.sessions } : { host_id: e.to.hostId };
@@ -3147,9 +3149,9 @@ check("items: items, entries and addresses read as the vectors say; targets are 
   eq(m.itemReplaces(2, 1), true);
   eq(m.itemReplaces(1, 1), false);
   eq(m.itemReplaces(1, 2), false);
-  eq(items.entries.length, 11);
+  eq(items.entries.length, 12);
   for (const c of items.entries) same(entryObject(m.activityEntryRead(str(c.entry))), c.entry, c.name);
-  eq(items.entries_refused.length, 40);
+  eq(items.entries_refused.length, 44);
   for (const c of items.entries_refused) refusedFor(() => m.activityEntryRead(str(c.entry)), c.why, c.name);
   eq(items.addresses.length, 15);
   for (const c of items.addresses) {
@@ -3286,6 +3288,123 @@ check("items: work_cancel, work_query, message_query and work_interrupt, answere
   throwsCode(() => conn.sendMessageQuery(message, 1000), "request");
   throwsCode(() => conn.sendWorkInterrupt(task, undefined, 1000), "request");
   throwsCode(() => conn.sendWorkInterrupt(task, rollback[0].message.data.rollback.task_id, 1000), "request");
+});
+
+// --------------------------------------------------------------- schedules
+// Schedules (designs/messages-and-tasks.md §16) over
+// designs/protocol/fixtures/host-work/schedules-v1.json: a schedule and its
+// runs as an app reads them, the four requests (schedule_list, schedule_get,
+// schedule_put and schedule_act) with their results, and schedule_changed.
+// Refusals are the items'.
+const schedules = loadWork("schedules-v1");
+// What was read, written again as the vectors write it. A due run's reason is
+// its name in words.
+const dueRunObject = (r) => ({ due_at: r.dueAt, reason: r.reason.replaceAll("_", " ") });
+const runObject = (r) => {
+  const out = { task_id: r.taskId, due_at: r.dueAt, status: r.status, at: r.at };
+  if (r.reason != null) out.reason = r.reason.text;
+  if (r.answer != null) out.answer = r.answer;
+  return out;
+};
+const scheduleObject = (r) => {
+  const out = {
+    schedule_id: r.scheduleId, rev: r.rev, sender: r.sender, agent: { provider: r.agent.provider, cwd_label: r.agent.cwdLabel }, text: r.text,
+    every_ms: r.everyMs, length_ms: r.lengthMs, run_ms: r.runMs, starts_at: r.startsAt, ends_at: r.endsAt, state: r.state.type,
+    asks_renewal: r.asksRenewal, may_renew: r.mayRenew, done: r.done, failed: r.failed, missed: r.missed, failures: r.failures,
+  };
+  if (r.agent.session != null) out.agent.session = { session_id: r.agent.session.sessionId, process_gen: r.agent.session.processGen };
+  if (r.state.type === "paused") out.reason = r.state.reason.replaceAll("_", " ");
+  if (r.nextAt != null) out.next_at = r.nextAt;
+  if (r.waits != null) out.waits = dueRunObject(r.waits);
+  if (r.last != null) out.last = runObject(r.last);
+  if (r.lastMissed != null) out.last_missed = dueRunObject(r.lastMissed);
+  return out;
+};
+check("schedules: each reads as the vectors say, and what one may hold (§16.6, §16.7)", () => {
+  eq(schedules.schedules.length, 16);
+  for (const c of schedules.schedules) same(scheduleObject(m.scheduleRead(str(c.schedule))), c.schedule, c.name);
+  eq(schedules.schedules_refused.length, 67);
+  for (const c of schedules.schedules_refused) refusedFor(() => m.scheduleRead(str(c.schedule)), c.why, c.name);
+  throwsCode(() => m.scheduleRead('{"rev":1,"rev":2}'), "not_strict_json");
+  const [hour, day] = [3600000, 86400000];
+  same(m.scheduleLimits(), {
+    everyMinMs: hour, everyMaxMs: 30 * day, lengthMinMs: day, lengthMaxMs: 90 * day, runMinMs: 60000, runMaxMs: day,
+    startAheadMaxMs: 30 * day, textBytes: 17408, schedules: 20,
+  }, "limits");
+  for (const text of ["Run the tests.\n\tAll of them.", "x".repeat(17408)]) eq(m.scheduleTextOk(text), true, text.slice(0, 20));
+  for (const text of ["", " \n", "a\rb", "x".repeat(17409)]) eq(m.scheduleTextOk(text), false, text.slice(0, 20));
+});
+check("schedules: the four requests (§16.5)", () => {
+  eq(schedules.requests.length, 13);
+  for (const c of schedules.requests) {
+    m.itemRequestCheck(str(c.message));
+    eq(m.itemRequestAvailable(str(c.message), [c.feature]), true, c.name);
+  }
+  eq(schedules.requests_refused.length, 58);
+  for (const c of schedules.requests_refused) {
+    refusedFor(() => m.itemRequestCheck(str(c.message)), c.why, c.name);
+    eq(m.itemRequestAvailable(str(c.message), ["host.schedules"]), false, c.name);
+  }
+  eq(schedules.gates.length, 8);
+  for (const g of schedules.gates) {
+    const request = schedules.requests.find((c) => c.message.data.op === g.request);
+    eq(m.itemRequestAvailable(str(request.message), g.features), g.available, str(g));
+  }
+  // The typed sends: a connection that isn't attached refuses each
+  // (`request`), its arguments converted first; the bindings' Rust tests
+  // send them to a host.
+  const conn = new m.ClientConnection("host-a", "native", "dev-phone", "dev-phone/auth", undefined, undefined);
+  const put = schedules.requests.find((c) => c.message.data.op === "schedule_put").message.data;
+  const timing = { everyMs: put.timing.every_ms, lengthMs: put.timing.length_ms, firstAt: put.timing.first_at };
+  const session = { sessionId: put.session.session_id, processGen: put.session.process_gen };
+  const sendPut = (rev, t, s) => conn.sendSchedulePut(put.schedule_id, put.request_id, rev, put.text, put.run_ms, t, s, 1000);
+  throwsCode(() => conn.sendScheduleList(1000), "request");
+  throwsCode(() => conn.sendScheduleGet(put.schedule_id, 1000), "request");
+  throwsCode(() => sendPut(0, timing, session), "request");
+  throwsCode(() => sendPut(1, { ...timing, firstAt: undefined }, undefined), "request");
+  throwsCode(() => sendPut(1, undefined, undefined), "request");
+  throwsCode(() => sendPut(-1, undefined, undefined), "malformed");
+  throwsCode(() => sendPut(0, { ...timing, every: 1 }, session), "malformed");
+  throwsCode(() => sendPut(0, timing, { sessionId: session.sessionId }), "malformed");
+  for (const act of ["pause", "resume", "renew", "let_end", "end"]) {
+    throwsCode(() => conn.sendScheduleAct(put.schedule_id, put.request_id, 1, act, 1000), "request");
+  }
+  throwsCode(() => conn.sendScheduleAct(put.schedule_id, put.request_id, 1, "stop", 1000), "malformed");
+});
+check("schedules: the requests' results and schedule_changed (§16.5)", () => {
+  const session = (data) => str({ type: "session", data });
+  eq(schedules.results.length, 8);
+  let details = 0;
+  for (const c of schedules.results) {
+    const read = m.itemResultRead(session(c.result));
+    eq(read.re, c.result.re, c.name);
+    const r = read.result;
+    let body;
+    if (r.type === "schedules") body = { kind: "schedules", schedules: r.schedules.map(scheduleObject) };
+    else {
+      eq(r.type, "schedule", c.name);
+      body = { kind: "schedule", schedule: scheduleObject(r.schedule) };
+      if (r.detail != null) {
+        details++;
+        body.text = r.detail.text;
+        body.runs = r.detail.runs.map(runObject);
+      }
+    }
+    same(body, c.result.result, c.name);
+  }
+  eq(details, 2, "a get's answers");
+  eq(schedules.results_refused.length, 33);
+  for (const c of schedules.results_refused) refusedFor(() => m.itemResultRead(session(c.result)), c.why, c.name);
+  eq(schedules.answers.length, 22);
+  for (const c of schedules.answers) eq(m.itemResultAnswers(str(c.request), session(c.result)), c.answers, c.name);
+  eq(schedules.schedule_changed.length, 4);
+  for (const c of schedules.schedule_changed) {
+    const changed = m.scheduleChangedRead(str(c.message));
+    eq(changed.id, c.message.data.id, c.name);
+    same(scheduleObject(changed.schedule), c.message.data.schedule, c.name);
+  }
+  eq(schedules.schedule_changed_refused.length, 7);
+  for (const c of schedules.schedule_changed_refused) refusedFor(() => m.scheduleChangedRead(str(c.message)), c.why, c.name);
 });
 
 // ------------------------------------------------------ session descriptors

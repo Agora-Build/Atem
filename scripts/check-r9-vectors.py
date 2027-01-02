@@ -109,7 +109,9 @@ whether a host listing a welcome's features takes each of its `gates`
 v0.20.0's items): the statuses' table, every reason beside its status, and
 every item, receipt, address, target, request, activity entry, result,
 correlation and `activity_changed`, each verdict and each refused case's
-`why` derived here from the document's rules; and r9-vectors-push-hint's
+`why` derived here from the document's rules; and host-work/schedules-v1
+(§16 there) in the same way: every schedule, request, result, correlation
+and `schedule_changed`; and r9-vectors-push-hint's
 `astation_message` entries (§4.3), every verdict derived here as for the
 task hints. And
 session/descriptors-v1 (session-v1 §4): each descriptor refused, or its
@@ -11556,11 +11558,12 @@ def activity_entry_why(value):
     (`{astation: true}`, a message only, or `{host_id, sessions?}`: the
     agents reached, each once, at most 32 for a message and one for a task,
     left out while none was), `status`, `n`, `created_at`, `changed_at` and
-    an optional `group_id` and `reason`; no text, context or answer. A
-    `host:` sender follows the host id rule. Any of the eight statuses:
-    `n` 0 with Sent and Relayed, and with a Cancelled the host recorded
-    itself."""
-    why = _item_members(value, ["seq", "id", "kind", "from", "to", "status", "n", "created_at", "changed_at"], ["group_id", "reason"])
+    an optional `group_id`, `reason` and `schedule_id` (the schedule a run
+    was made by, a UUID v4, §16: a member device's task only); no text,
+    context or answer. A `host:` sender follows the host id rule. Any of the
+    eight statuses: `n` 0 with Sent and Relayed, and with a Cancelled the
+    host recorded itself."""
+    why = _item_members(value, ["seq", "id", "kind", "from", "to", "status", "n", "created_at", "changed_at"], ["group_id", "reason", "schedule_id"])
     if why:
         return why
     sender, to = value["from"], value["to"]
@@ -11613,7 +11616,12 @@ def activity_entry_why(value):
         )
     if not to_ok:
         return "to"
-    return item_state_why(value["kind"], status, reason, n, False)
+    why = item_state_why(value["kind"], status, reason, n, False)
+    if why:
+        return why
+    if "schedule_id" in value and not (is_uuid(value["schedule_id"], 4) and value["kind"] == "task" and form == "member"):
+        return "schedule_id"
+    return None
 
 
 def item_result_why(value):
@@ -11647,10 +11655,10 @@ def item_result_why(value):
     return None
 
 
-def item_response_why(data):
+def item_response_why(data, body_why=item_result_why):
     """A `host_work_result` (its data) answering one of the eight requests:
     exactly `v` 1, `op`, `id`, `re`, `host`, `attachment_gen`, `channel_id`
-    and `result`."""
+    and `result`, whose body `body_why` reads."""
     bad = "invalid host work result"
     h = data.get("host") if isinstance(data, dict) else None
     if (
@@ -11660,7 +11668,7 @@ def item_response_why(data):
         or not all(isinstance(data[k], str) for k in ("id", "re", "attachment_gen", "channel_id"))
     ):
         return bad
-    why = item_result_why(data["result"])
+    why = body_why(data["result"])
     if why:
         return why
     if not (
@@ -11860,6 +11868,7 @@ def check_items(file, data, report):
         case.equal({e["n"] == 0 for e in read if e["status"] == "cancelled"}, {True, False}, "a cancelled the host recorded itself (n 0), and one a receipt told")
         case.check(any("astation" in e["to"] for e in read) and any("sessions" not in e["to"] and "astation" not in e["to"] for e in read), "one to the people in Astation; one that reached no agent yet")
         case.equal({e["from"]["sender"].split(":")[0] for e in read}, {"host", "member", "service", "browser"}, "each form of sender")
+        case.check(any("schedule_id" in e for e in read), "a run of a schedule")
     group("results", item_response_why, lambda c: c["result"])
     with report.case(file, "answers") as case:
         for c in data["answers"]:
@@ -11877,6 +11886,330 @@ def check_items(file, data, report):
             "a cancel answered with a message's status",
         )
     group("activity_changed", activity_changed_why, lambda c: c["message"])
+
+
+# -------------------------------------------------- host-work/schedules-v1
+
+# Schedules (messages-and-tasks.md §16), read here from the document: §16.5's
+# requests, §16.6's schedule and its runs, §16.7's limits. Each reader below
+# gives why it refuses a value (the member or rule), or None.
+
+SCHEDULES_FEATURE = "host.schedules"
+MINUTE_MS = 60 * 1000
+HOUR_MS = 60 * MINUTE_MS
+DAY_MS = 24 * HOUR_MS
+MAX_SCHEDULES = 20
+MAX_SCHEDULE_RUNS = 50
+MAX_EXCERPT_BYTES = 256
+MAX_CWD_LABEL_BYTES = 1024
+SCHEDULE_ACTS = ("pause", "resume", "renew", "let_end", "end")
+SCHEDULE_PAUSED_FOR = ("by owner", "sender removed")
+# What a due run waits for, and why one is missed besides.
+SCHEDULE_WAITS_FOR = ("no agent running", "agent not ready", "agent working", "host not ready")
+SCHEDULE_MISSED_FOR = SCHEDULE_WAITS_FOR + ("run not over", "by owner")
+
+
+def excerpt(text):
+    """The first 256 bytes of a text, cut at a character."""
+    return text.encode()[:MAX_EXCERPT_BYTES].decode(errors="ignore")
+
+
+def every_ok(ms):
+    return safe_int(ms) and HOUR_MS <= ms <= 30 * DAY_MS
+
+
+def length_ok(ms, every_ms):
+    """1 day to 90 days, and longer than the interval: two runs at least."""
+    return safe_int(ms) and DAY_MS <= ms <= 90 * DAY_MS and ms > every_ms
+
+
+def run_ms_ok(ms):
+    return safe_int(ms) and MINUTE_MS <= ms <= DAY_MS
+
+
+def schedule_text_ok(text):
+    """A task's text (§16.7): at most 17 KiB, not blank, no control character
+    but a line feed and a tab. Its rendered prompt is then always within
+    32,768 bytes: framing adds one byte to a line that looks like Atem's own,
+    which is five bytes at least, and lines of its own of a fixed length."""
+    return isinstance(text, str) and len(text.encode()) <= MAX_TASK_PROMPT_BYTES and any(c not in WHITE_SPACE for c in text) and _clean(text)
+
+
+def excerpt_ok(text):
+    return isinstance(text, str) and 1 <= len(text.encode()) <= MAX_EXCERPT_BYTES and _clean(text)
+
+
+def live_session_ok(value):
+    return _item_members(value, ["session_id", "process_gen"]) is None and _session_id(value["session_id"]) and is_uuid(value["process_gen"], 4)
+
+
+def schedule_request_why(message):
+    """A whole `schedule_list`, `schedule_get`, `schedule_put` or
+    `schedule_act` request (§16.5): why its `data` is refused, or None. The
+    op's exact members (never null), v 1, a UUID v4 id, the host triple; then
+    UUID v4s, a put's text and run length, `timing` and `session` with `rev`
+    0, no `session` with another `rev`; an act's `rev` from 1."""
+    if not (isinstance(message, dict) and sorted(message) == ["data", "type"] and message["type"] == "session"):
+        return "not a session message"
+    d = message["data"]
+    named = ["v", "op", "id", "host", "schedule_id", "request_id", "rev"]
+    shapes = {
+        "schedule_list": (["v", "op", "id", "host"], []),
+        "schedule_get": (["v", "op", "id", "host", "schedule_id"], []),
+        "schedule_put": (named + ["text", "run_ms"], ["timing", "session"]),
+        "schedule_act": (named + ["act"], []),
+    }
+    op = d.get("op") if isinstance(d, dict) else None
+    if not isinstance(op, str) or op not in shapes:
+        return "op" if isinstance(d, dict) else "not an object"
+    why = _item_members(d, *shapes[op])
+    if why:
+        return why
+    if type(d["v"]) is not int or d["v"] != 1:
+        return "v"
+    if not is_uuid(d["id"], 4):
+        return "id"
+    if not host_target_ok(d["host"]):
+        return "host"
+    for key in ("schedule_id", "request_id"):
+        if key in d and not is_uuid(d[key], 4):
+            return key
+    if "rev" in d and not safe_int(d["rev"], 1 if op == "schedule_act" else 0):
+        return "rev"
+    if op == "schedule_act":
+        return None if d["act"] in SCHEDULE_ACTS else "act"
+    if op != "schedule_put":
+        return None
+    if ("session" in d) != (d["rev"] == 0):
+        return "session"
+    if d["rev"] == 0 and "timing" not in d:
+        return "timing"
+    if not schedule_text_ok(d["text"]):
+        return "text"
+    if not run_ms_ok(d["run_ms"]):
+        return "run_ms"
+    if "timing" in d:
+        timing = d["timing"]
+        if _item_members(timing, ["every_ms", "length_ms"], ["first_at"]):
+            return "timing"
+        if not (every_ok(timing["every_ms"]) and length_ok(timing["length_ms"], timing["every_ms"]) and safe_int(timing.get("first_at", 0))):
+            return "timing"
+    return None if "session" not in d or live_session_ok(d["session"]) else "session"
+
+
+def schedule_run_why(value):
+    """A run (§16.6): `{task_id, due_at, status, reason?, at, answer?}`, the
+    status and reason of a receipt (§7), a part of its answer only when it is
+    Completed."""
+    why = _item_members(value, ["task_id", "due_at", "status", "at"], ["reason", "answer"])
+    if why:
+        return why
+    # A receipt's state; its counter isn't here.
+    state = item_state_read({**value, "n": 1})
+    if isinstance(state, str):
+        return state
+    why = item_state_why("task", state[0], state[1], 1, True)
+    if why:
+        return why
+    if not is_uuid(value["task_id"], 4):
+        return "task_id"
+    for key in ("due_at", "at"):
+        if not safe_int(value[key]):
+            return key
+    if "answer" in value and not (state[0] == "completed" and excerpt_ok(value["answer"])):
+        return "answer"
+    return None
+
+
+def schedule_why(value):
+    """A schedule (§16.6): exactly its members; each within its rule and, as
+    §16.1 to §16.4 have it, `reason` only beside `paused`, `next_at` and
+    `waits` only while `active` (a paused one has no due runs, an ended one
+    none), `asks_renewal` only when `renew` is allowed, and that never once
+    it ended."""
+    why = _item_members(
+        value,
+        [
+            "schedule_id", "rev", "sender", "agent", "text", "every_ms", "length_ms", "run_ms", "starts_at", "ends_at",
+            "state", "asks_renewal", "may_renew", "done", "failed", "missed", "failures",
+        ],
+        ["reason", "next_at", "waits", "last", "last_missed"],
+    )
+    if why:
+        return why
+    agent = value["agent"]
+    if (
+        _item_members(agent, ["provider", "cwd_label"], ["session"])
+        or not _opaque_id(agent["provider"])
+        or not (isinstance(agent["cwd_label"], str) and len(agent["cwd_label"].encode()) <= MAX_CWD_LABEL_BYTES)
+        or not ("session" not in agent or live_session_ok(agent["session"]))
+    ):
+        return "agent"
+    if not is_uuid(value["schedule_id"], 4):
+        return "schedule_id"
+    if not safe_int(value["rev"], 1):
+        return "rev"
+    form, _, device = value["sender"].partition(":") if isinstance(value["sender"], str) else ("", "", "")
+    if form != "member" or not _opaque_id(device):
+        return "sender"
+    if not excerpt_ok(value["text"]):
+        return "text"
+    if not every_ok(value["every_ms"]):
+        return "every_ms"
+    if not length_ok(value["length_ms"], value["every_ms"]):
+        return "length_ms"
+    if not run_ms_ok(value["run_ms"]):
+        return "run_ms"
+    for key in ("starts_at", "ends_at", "next_at", "done", "failed", "missed", "failures"):
+        if key in value and not safe_int(value[key]):
+            return key
+    if value["ends_at"] <= value["starts_at"]:
+        return "ends_at"
+    state = value["state"]
+    if state not in ("active", "paused", "ended"):
+        return "state"
+    if ("reason" in value) != (state == "paused") or value.get("reason", "by owner") not in SCHEDULE_PAUSED_FOR:
+        return "reason"
+    for key in ("asks_renewal", "may_renew"):
+        if type(value[key]) is not bool:
+            return key
+    if value["may_renew"] and state == "ended":
+        return "may_renew"
+    if value["asks_renewal"] and not value["may_renew"]:
+        return "asks_renewal"
+    if "next_at" in value and state != "active":
+        return "next_at"
+    for key, reasons in (("waits", SCHEDULE_WAITS_FOR), ("last_missed", SCHEDULE_MISSED_FOR)):
+        if key in value:
+            due = value[key]
+            if _item_members(due, ["due_at", "reason"]) or not safe_int(due["due_at"]) or due["reason"] not in reasons:
+                return key
+    if "waits" in value and state != "active":
+        return "waits"
+    return "last" if "last" in value and schedule_run_why(value["last"]) else None
+
+
+def schedule_result_why(value):
+    """A result's body: `{kind: "schedules", schedules}`, at most 20, each
+    once; or `{kind: "schedule", schedule}`, with `text` and `runs` together:
+    the whole text, whose start is the one the schedule shows, and at most 50
+    runs, each once."""
+    kind = value.get("kind") if isinstance(value, dict) else None
+    if kind == "schedules":
+        why = _item_members(value, ["kind", "schedules"])
+        if why:
+            return why
+        listed = value["schedules"]
+        if not isinstance(listed, list) or len(listed) > MAX_SCHEDULES:
+            return "schedules"
+        why = next(filter(None, map(schedule_why, listed)), None)
+        return why or ("schedules" if len({v["schedule_id"] for v in listed}) < len(listed) else None)
+    if kind != "schedule":
+        return "kind"
+    why = _item_members(value, ["kind", "schedule"], ["text", "runs"]) or schedule_why(value["schedule"])
+    if why:
+        return why
+    if ("text" in value) != ("runs" in value):
+        return "members"
+    if "text" not in value:
+        return None
+    runs = value["runs"]
+    if not isinstance(runs, list) or len(runs) > MAX_SCHEDULE_RUNS:
+        return "runs"
+    why = next(filter(None, map(schedule_run_why, runs)), None)
+    if why:
+        return why
+    if not schedule_text_ok(value["text"]) or excerpt(value["text"]) != value["schedule"]["text"]:
+        return "text"
+    return "runs" if len({v["task_id"] for v in runs}) < len(runs) else None
+
+
+def schedule_result_answers(request, result):
+    """Whether a result (its data, read) answers a request (the whole
+    message, read): its `re` and host triple; the list for a
+    `schedule_list`; else the schedule the request names, with its text and
+    runs for a `schedule_get` alone, and past the `rev` a `schedule_put` or a
+    `schedule_act` was accepted with (§16.6: one more with each)."""
+    d, body = request["data"], result["result"]
+    if result["re"] != d["id"] or result["host"] != d["host"]:
+        return False
+    if (d["op"] == "schedule_list") != (body["kind"] == "schedules"):
+        return False
+    if d["op"] == "schedule_list":
+        return True
+    answered = body["schedule"]
+    return (
+        answered["schedule_id"] == d["schedule_id"]
+        and ("text" in body) == (d["op"] == "schedule_get")
+        and ("rev" not in d or answered["rev"] > d["rev"])
+    )
+
+
+def schedule_changed_why(message):
+    """The unsolicited `schedule_changed` (§16.5), a whole `session` message:
+    exactly `v` 1, `op`, a UUID v4 `id` and one `schedule`."""
+    data = message["data"] if isinstance(message, dict) and sorted(message) == ["data", "type"] and message["type"] == "session" else None
+    if (
+        _item_members(data, ["v", "op", "id", "schedule"])
+        or type(data["v"]) is not int or data["v"] != 1 or data["op"] != "schedule_changed" or not is_uuid(data["id"], 4)
+    ):
+        return "invalid schedule_changed"
+    return schedule_why(data["schedule"])
+
+
+def check_schedules(file, data, report):
+    """host-work/schedules-v1 (designs/messages-and-tasks.md §16): every
+    schedule, request, gate, result, correlation and `schedule_changed`: each
+    verdict, and each refused case's `why`, recomputed here from the rules
+    above."""
+    readers = {
+        "schedules": ("schedule", schedule_why),
+        "requests": ("message", schedule_request_why),
+        "results": ("result", lambda d: item_response_why(d, schedule_result_why)),
+        "schedule_changed": ("message", schedule_changed_why),
+    }
+    with report.case(file, "file") as case:
+        case.equal(data.get("name"), "schedules-v1", "name")
+        sections = [name + twin for name in readers for twin in ("", "_refused")] + ["gates", "answers"]
+        case.equal(sorted(data), sorted(sections + ["name", "note"]), "exactly its sections")
+    for name, (key, why_of) in readers.items():
+        with report.case(file, name) as case:
+            for c in data[name]:
+                case.equal(why_of(c[key]), None, f"{c['name']}: read")
+        with report.case(file, f"{name}_refused") as case:
+            for c in data[f"{name}_refused"]:
+                case.equal(why_of(c[key]), c["why"], f"{c['name']!r}")
+
+    with report.case(file, "schedules: coverage") as case:
+        read = [c["schedule"] for c in data["schedules"]]
+        case.equal({(v["state"], v.get("reason")) for v in read}, {("active", None), ("paused", "by owner"), ("paused", "sender removed"), ("ended", None)}, "each state")
+        case.equal({(v["asks_renewal"], v["may_renew"]) for v in read}, {(False, False), (False, True), (True, True)}, "asking, let end, and neither")
+        for key in ("every_ms", "length_ms", "run_ms"):
+            want = {"every_ms": {HOUR_MS, 30 * DAY_MS}, "length_ms": {DAY_MS, 90 * DAY_MS}, "run_ms": {MINUTE_MS, DAY_MS}}[key]
+            case.check(want <= {v[key] for v in read}, f"{key}: both limits")
+        case.check(any("session" not in v["agent"] for v in read), "one no live session matches")
+        case.check(any("last" not in v for v in read), "one with no run yet")
+        case.check(any(0 < MAX_EXCERPT_BYTES - len(v["text"].encode()) < 4 for v in read), "a text cut before its 256th byte")
+        refused = {c["why"] for c in data["schedules_refused"]}
+        members = {key for v in read for key in v}
+        case.check(members <= refused, "each member refused for its own rule", f"not {sorted(members - refused)}")
+    with report.case(file, "requests: coverage") as case:
+        asked = [c["message"]["data"] for c in data["requests"]]
+        case.equal({c["feature"] for c in data["requests"]}, {SCHEDULES_FEATURE}, "the one feature")
+        case.equal({d["op"] for d in asked}, {"schedule_list", "schedule_get", "schedule_put", "schedule_act"}, "each of the four")
+        case.equal({d["act"] for d in asked if "act" in d}, set(SCHEDULE_ACTS), "each act")
+        puts = [d for d in asked if d["op"] == "schedule_put"]
+        case.equal({(d["rev"] == 0, "timing" in d, "session" in d) for d in puts}, {(True, True, True), (False, False, False), (False, True, False)}, "each form of a put")
+    with report.case(file, "gates") as case:
+        for g in data["gates"]:
+            case.equal(sorted(g), ["available", "features", "request"], f"{g.get('request')}: exactly its fields")
+            case.equal(SCHEDULES_FEATURE in g["features"], g["available"], f"{g['request']} with {g['features']}")
+        case.equal({(g["request"], g["available"]) for g in data["gates"]}, {(d["op"], v) for d in asked for v in (True, False)}, "each of the four, both verdicts")
+    with report.case(file, "answers") as case:
+        for c in data["answers"]:
+            case.check(schedule_request_why(c["request"]) is None and item_response_why(c["result"], schedule_result_why) is None, f"{c['name']}: a request and a result that read")
+            case.equal(schedule_result_answers(c["request"], c["result"]), c["answers"], f"{c['name']}: answers")
+        case.equal({(c["request"]["data"]["op"], c["answers"]) for c in data["answers"]}, {(d["op"], v) for d in asked for v in (True, False)}, "each of the four, both verdicts")
 
 
 # ------------------------------------------------- session/descriptors-v1
@@ -13404,6 +13737,8 @@ def main(argv):
     check_session_groups(requests, requests_data, report)
     items = "host-work/items-v1"
     check_items(items, load_strict(fixtures / f"{items}.json"), report)
+    schedules = "host-work/schedules-v1"
+    check_schedules(schedules, load_strict(fixtures / f"{schedules}.json"), report)
     descriptors = "session/descriptors-v1"
     check_session_descriptors(descriptors, load_strict(fixtures / f"{descriptors}.json"), report)
     submits = "session/submit-v1"

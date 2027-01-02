@@ -22,9 +22,11 @@
 //!   requests (§4.2, §9, §12); their answers arrive as `session` `Family` events with `op` `host_work_result`, read
 //!   by [`item_result_read`], and after an answered `activity_list` each
 //!   `activity_changed` arrives the same way, read by
-//!   [`activity_changed_read`]. [`item_request_check`],
-//!   [`item_request_available`] and [`item_result_answers`] are the checks
-//!   the connection applies, for a message an app holds;
+//!   [`activity_changed_read`]. The four requests of schedules (§16,
+//!   [`crate::schedules`]) are answered the same way.
+//!   [`item_request_check`], [`item_request_available`] and
+//!   [`item_result_answers`] are the checks the connection applies to all
+//!   twelve, for a message an app holds;
 //!   [`activity_entry_read`] reads one entry an app kept.
 //!
 //! A refused value is `Invalid{malformed}` with the core's reason as its
@@ -40,6 +42,7 @@ use atem_client::session::items::{
 
 use crate::encoding::{canonical, canonical_lossy, strict};
 use crate::error::{AtemError, Result};
+use crate::schedules::{ScheduleDetail, ScheduleInfo, detail_info, schedule_info};
 
 io_unit_enum! {
     /// What an item is (§1): a task asks for a result, a message doesn't.
@@ -218,6 +221,9 @@ record! {
         pub id: String,
         pub kind: ItemKind,
         pub group_id: Option<String>,
+        /// The schedule this task is a run of (§16); none for any other
+        /// item.
+        pub schedule_id: Option<String>,
         pub from: ActivityFrom,
         pub to: ActivityTo,
         /// Any of the eight: the sender's own `Sent` and `Relayed` too.
@@ -244,20 +250,30 @@ record! {
 }
 
 data_enum! {
-    /// What a `host_work_result` answers one of the eight requests with.
+    /// What a `host_work_result` answers one of the twelve requests with.
+    // A schedule has many fields (a record for the foreign languages, never
+    // boxed).
+    #[allow(clippy::large_enum_variant)]
     pub enum ItemResult {
-        /// Every request but `activity_list`: the status of the item it
-        /// named. A `message_query`'s may carry the message's content.
+        /// A request that names an item: its status. A `message_query`'s may
+        /// carry the message's content.
         Item { item: ItemInfo },
         /// `activity_list`: a page.
         Activity { page: ActivityPage },
+        /// `schedule_list`: every schedule of the host, at most 20, in the
+        /// order they were made.
+        Schedules { schedules: Vec<ScheduleInfo> },
+        /// `schedule_get`, `schedule_put`, `schedule_act`: the schedule it
+        /// named, with `detail` for a `schedule_get` alone.
+        Schedule { schedule: ScheduleInfo, detail: Option<ScheduleDetail> },
     }
 }
 
 record! {
     /// A `host_work_result` answering `work_resume`, `work_done`,
     /// `message_publish`, `work_cancel`, `work_query`, `message_query`,
-    /// `work_interrupt` or `activity_list`.
+    /// `work_interrupt`, `activity_list`, `schedule_list`, `schedule_get`,
+    /// `schedule_put` or `schedule_act`.
     pub struct ItemResultMessage {
         pub id: String,
         /// The request's `id`.
@@ -402,6 +418,7 @@ fn entry_info(entry: &Entry) -> ActivityEntry {
         id: entry.id().to_owned(),
         kind: kind_info(entry.kind()),
         group_id: entry.group_id().map(str::to_owned),
+        schedule_id: entry.schedule_id().map(str::to_owned),
         from: ActivityFrom {
             sender: entry.from().sender.clone(),
             session: entry.from().session.clone(),
@@ -503,7 +520,8 @@ pub fn item_replaces(n: u64, held_n: u64) -> bool {
 
 /// Checks `message_json`, a whole `work_resume`, `work_done`,
 /// `message_publish`, `work_cancel`, `work_query`, `message_query`,
-/// `work_interrupt` or `activity_list` request
+/// `work_interrupt`, `activity_list`, `schedule_list`, `schedule_get`,
+/// `schedule_put` or `schedule_act` request
 /// (`{"type":"session","data":{…}}`), by the shared core's strict reader:
 /// what the connection sends. One the reader refuses is `Invalid{malformed}` with why as its `detail` (a host
 /// answers every such request `invalid_request`).
@@ -515,13 +533,14 @@ pub fn item_request_check(message_json: String) -> Result<()> {
 }
 
 /// Whether a host whose welcome lists `features` is sent `message_json`,
-/// one of the eight requests: false when the reader refuses it
+/// one of the twelve requests: false when the reader refuses it
 /// ([`item_request_check`]), else whether its feature is listed:
 /// `host.work` for `work_resume`, `work_done`, `work_cancel`, `work_query`
 /// and `work_interrupt`, `host.messages` for `message_publish` and
-/// `message_query`, `host.activity` for `activity_list`; a `work_interrupt`
-/// with `rollback` needs `host.interrupt_rollback` too. The connection
-/// refuses it otherwise (`Request` "host feature not available").
+/// `message_query`, `host.activity` for `activity_list`, `host.schedules`
+/// for the four of schedules; a `work_interrupt` with `rollback` needs
+/// `host.interrupt_rollback` too. The connection refuses it otherwise
+/// (`Request` "host feature not available").
 #[cfg_attr(feature = "uniffi", uniffi::export)]
 pub fn item_request_available(message_json: String, features: Vec<String>) -> bool {
     request_of(&message_json).is_some_and(|request| request.available_in(&features))
@@ -532,10 +551,11 @@ fn request_of(message_json: &str) -> Option<Request> {
     Request::from_data(&data).ok()
 }
 
-/// Reads the answer to one of the eight requests from
+/// Reads the answer to one of the twelve requests from
 /// the message a `ClientEvent::Family` carries (`op` `host_work_result`):
-/// the named item's status, or a page of the activity list (at most 64
-/// entries in ascending `seq`). The connection already took it only as
+/// the named item's status, a page of the activity list (at most 64
+/// entries in ascending `seq`), the host's schedules or the named one. The
+/// connection already took it only as
 /// the answer to its request on this channel. Their refusals arrive as
 /// `ClientEvent::Error` with `re` the request's `id`.
 #[cfg_attr(feature = "uniffi", uniffi::export)]
@@ -551,6 +571,13 @@ pub fn item_result_read(message_json: String) -> Result<ItemResultMessage> {
             ResultBody::Activity(page) => ItemResult::Activity {
                 page: page_info(page),
             },
+            ResultBody::Schedules(schedules) => ItemResult::Schedules {
+                schedules: schedules.iter().map(schedule_info).collect(),
+            },
+            ResultBody::Schedule(answer) => ItemResult::Schedule {
+                schedule: schedule_info(answer.schedule()),
+                detail: detail_info(answer),
+            },
         },
     })
 }
@@ -561,7 +588,7 @@ fn response_of(message_json: &str) -> Result<Response> {
 }
 
 /// Whether `result_json`, a `host_work_result` message, reads and answers
-/// `request_json`, one of the eight requests (both whole messages). What
+/// `request_json`, one of the twelve requests (both whole messages). What
 /// it checks beyond [`item_result_read`]: the result's `re` is the
 /// request's `id` and its `host` the request's; a decision, a `work_query`
 /// and a `work_interrupt` are answered by the status of the task they
@@ -571,8 +598,11 @@ fn response_of(message_json: &str) -> Result<Response> {
 /// alone perhaps with the message's content; an `activity_list` by a page whose
 /// entries all come after the cursor asked with and belong to the group
 /// asked for, its `next` never behind that cursor and ahead of it when
-/// `more`. Not checked: the channel binding, which only the connection
-/// has.
+/// `more`; a `schedule_list` by the schedules; a `schedule_get` by the
+/// schedule it named with its `detail`, a `schedule_put` and a
+/// `schedule_act` by that schedule without it, its `rev` past the one they
+/// were sent with. Not checked: the channel binding, which only the
+/// connection has.
 #[cfg_attr(feature = "uniffi", uniffi::export)]
 pub fn item_result_answers(request_json: String, result_json: String) -> bool {
     let Some(request) = request_of(&request_json) else {
@@ -581,8 +611,8 @@ pub fn item_result_answers(request_json: String, result_json: String) -> bool {
     response_of(&result_json).is_ok_and(|response| response.answers(&request))
 }
 
-/// Reads one activity entry (§12; `{seq, id, kind, group_id?, from, to,
-/// status, reason?, n, created_at, changed_at}`), as a page and an
+/// Reads one activity entry (§12; `{seq, id, kind, group_id?, schedule_id?,
+/// from, to, status, reason?, n, created_at, changed_at}`), as a page and an
 /// `activity_changed` carry it.
 #[cfg_attr(feature = "uniffi", uniffi::export)]
 pub fn activity_entry_read(entry_json: String) -> Result<ActivityEntry> {

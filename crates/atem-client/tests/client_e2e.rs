@@ -4406,7 +4406,9 @@ mod item_ops {
     use atem_client::session::host_work::{HostTarget, INTERRUPT_ROLLBACK_FEATURE, WORK_FEATURE};
     use atem_client::session::items::{
         ACTIVITY_FEATURE, Activity, ActivityChanged, Aim, Content, Entry, EntryFrom, EntryTo, Item,
-        Kind, MESSAGES_FEATURE, Message, Reason, Request, Response, ResultBody, Status, Target,
+        Kind, LiveSession, MESSAGES_FEATURE, Message, Reason, Request, Response, ResultBody,
+        SCHEDULES_FEATURE, Schedule, ScheduleAct, ScheduleAgent, ScheduleAnswer, ScheduleChanged,
+        ScheduleFields, ScheduleState, Status, Target, Timing,
     };
 
     const MINE: &str = "aaaaaaaa-0000-4000-8000-0000000000a0";
@@ -4429,6 +4431,7 @@ mod item_ops {
                     ACTIVITY_FEATURE,
                     MESSAGES_FEATURE,
                     INTERRUPT_ROLLBACK_FEATURE,
+                    SCHEDULES_FEATURE,
                 ]
                 .map(String::from),
             )
@@ -5090,6 +5093,342 @@ mod item_ops {
         assert_eq!(
             attached.on_frame(&reply, now()).err(),
             Some(ConnectError::Malformed("seq"))
+        );
+    }
+
+    const SCHEDULE: &str = "aaaaaaaa-0000-4000-8000-0000000000a8";
+    const SCHEDULE_TEXT: &str = "Run the tests and say what failed.";
+    const DAY: u64 = 86_400_000;
+    const TIMING: Timing = Timing {
+        every_ms: DAY,
+        length_ms: 14 * DAY,
+        first_at: None,
+    };
+
+    fn live_session() -> LiveSession {
+        LiveSession {
+            session_id: SES_A.into(),
+            process_gen: GROUP.into(),
+        }
+    }
+
+    fn schedule(schedule_id: &str, rev: u64, state: ScheduleState) -> Schedule {
+        Schedule::new(ScheduleFields {
+            schedule_id: schedule_id.into(),
+            rev,
+            sender: "dev-phone".into(),
+            agent: ScheduleAgent {
+                provider: "claude".into(),
+                cwd_label: "Atem".into(),
+                session: Some(live_session()),
+            },
+            text: SCHEDULE_TEXT.into(),
+            every_ms: DAY,
+            length_ms: 14 * DAY,
+            run_ms: DAY,
+            starts_at: AT,
+            ends_at: AT + 14 * DAY,
+            state,
+            asks_renewal: false,
+            may_renew: false,
+            next_at: (state == ScheduleState::Active).then_some(AT + DAY),
+            waits: None,
+            done: 0,
+            failed: 0,
+            missed: 0,
+            failures: 0,
+            last: None,
+            last_missed: None,
+        })
+        .unwrap()
+    }
+
+    fn schedule_changed(rev: u64) -> Value {
+        ScheduleChanged {
+            id: ANSWER.into(),
+            schedule: schedule(SCHEDULE, rev, ScheduleState::Active),
+        }
+        .to_json()
+    }
+
+    /// One schedule at `rev` 1, and the change after the list; the schedule
+    /// a get, a put or an act names, with the next `rev`.
+    fn scheduler(data: &Value, attachment_gen: &str, channel_id: &str) -> Vec<Value> {
+        let named = |rev, state| schedule(data["schedule_id"].as_str().unwrap(), rev, state);
+        let next = data["rev"].as_u64().unwrap_or_default() + 1;
+        let result = match data["op"].as_str() {
+            Some("schedule_get") => ResultBody::Schedule(Box::new(
+                ScheduleAnswer::whole(named(1, ScheduleState::Active), SCHEDULE_TEXT, Vec::new())
+                    .unwrap(),
+            )),
+            Some("schedule_put") => ResultBody::Schedule(Box::new(ScheduleAnswer::new(named(
+                next,
+                ScheduleState::Active,
+            )))),
+            Some("schedule_act") => ResultBody::Schedule(Box::new(ScheduleAnswer::new(named(
+                next,
+                ScheduleState::Ended,
+            )))),
+            _ => {
+                let all = vec![schedule(SCHEDULE, 1, ScheduleState::Active)];
+                return vec![
+                    answer(data, attachment_gen, channel_id, ResultBody::Schedules(all)),
+                    schedule_changed(2),
+                ];
+            }
+        };
+        vec![answer(data, attachment_gen, channel_id, result)]
+    }
+
+    /// The four requests of schedules go only to a host that lists
+    /// `host.schedules`, checked as the host reads them.
+    #[test]
+    fn the_schedule_requests_need_their_feature_and_their_fields() {
+        let world = World::new(&L);
+        world.core.lock().unwrap().welcome_override = Some(|w| {
+            w.features
+                .extend([WORK_FEATURE, ACTIVITY_FEATURE].map(String::from))
+        });
+        let now = || world.mono();
+        let phone = Device::native(&world, "dev-phone", world.log(&L));
+        let mut wire = world.tcp();
+        let mut attached = phone.connect(&mut wire).unwrap();
+        let refused = |a: &mut Attached, schedule_id: &str, why: &'static str| {
+            let why = Some(ConnectError::Request(why));
+            let (text, run_ms) = (SCHEDULE_TEXT, TIMING.every_ms);
+            let make = (Some(TIMING), Some(live_session()));
+            assert_eq!(a.send_schedule_get(schedule_id, now()).err(), why);
+            assert_eq!(
+                a.send_schedule_put(schedule_id, MINE, 0, text, run_ms, make.0, make.1, now())
+                    .err(),
+                why
+            );
+            assert_eq!(
+                a.send_schedule_act(schedule_id, MINE, 1, ScheduleAct::End, now())
+                    .err(),
+                why
+            );
+        };
+        refused(&mut attached, SCHEDULE, "host feature not available");
+        assert_eq!(
+            attached.send_schedule_list(now()).err(),
+            Some(ConnectError::Request("host feature not available"))
+        );
+        let built = Request::schedule_list(MINE, &host_of(&attached));
+        assert_eq!(
+            attached.send(&built.to_json(), now()).err(),
+            Some(ConnectError::Request("host feature not available"))
+        );
+
+        serve(&world, scheduler);
+        let mut wire = world.tcp();
+        let mut attached = phone.connect(&mut wire).unwrap();
+        refused(&mut attached, "schedule-1", "invalid_request");
+        let invalid = Some(ConnectError::Request("invalid_request"));
+        // A new schedule without its session, and a change with one.
+        for (rev, session) in [(0, None), (1, Some(live_session()))] {
+            assert_eq!(
+                attached
+                    .send_schedule_put(
+                        SCHEDULE,
+                        MINE,
+                        rev,
+                        SCHEDULE_TEXT,
+                        DAY,
+                        Some(TIMING),
+                        session,
+                        now()
+                    )
+                    .err(),
+                invalid,
+                "rev {rev}"
+            );
+        }
+    }
+
+    /// The list, then the host's `schedule_changed`: both `session` family
+    /// events. A get, a put and an act are answered with their schedule.
+    #[test]
+    fn the_schedules_then_their_changes() {
+        let world = World::new(&L);
+        serve(&world, scheduler);
+        let now = || world.mono();
+        let phone = Device::native(&world, "dev-phone", world.log(&L));
+        let mut wire = world.tcp();
+        let mut attached = phone.connect(&mut wire).unwrap();
+        let (id, frame) = attached.send_schedule_list(now()).unwrap();
+        let events = exchange(&mut attached, &mut wire, &frame, now(), |e| {
+            family(e, "schedule_changed").is_some()
+        });
+        let response = Response::from_data(&family(&events, "host_work_result").unwrap()).unwrap();
+        assert_eq!(response.re, id);
+        assert_eq!(
+            response.result,
+            ResultBody::Schedules(vec![schedule(SCHEDULE, 1, ScheduleState::Active)])
+        );
+        let changed =
+            ScheduleChanged::from_data(&family(&events, "schedule_changed").unwrap()).unwrap();
+        assert_eq!(changed.schedule.rev, 2);
+
+        let mut answered = |(id, frame): (String, Vec<u8>), attached: &mut Attached| {
+            let events = exchange(attached, &mut wire, &frame, world.mono(), |e| {
+                family(e, "host_work_result").is_some()
+            });
+            let response =
+                Response::from_data(&family(&events, "host_work_result").unwrap()).unwrap();
+            assert_eq!(response.re, id);
+            match response.result {
+                ResultBody::Schedule(answer) => *answer,
+                other => panic!("a schedule: {other:?}"),
+            }
+        };
+        let sent = attached.send_schedule_get(SCHEDULE, now()).unwrap();
+        let one = answered(sent, &mut attached);
+        assert_eq!(
+            (one.text(), one.runs()),
+            (Some(SCHEDULE_TEXT), Some(&[][..]))
+        );
+        let sent = attached
+            .send_schedule_put(
+                SCHEDULE,
+                MINE,
+                0,
+                SCHEDULE_TEXT,
+                DAY,
+                Some(TIMING),
+                Some(live_session()),
+                now(),
+            )
+            .unwrap();
+        let made = answered(sent, &mut attached);
+        assert_eq!((made.schedule().rev, made.text()), (1, None));
+        let sent = attached
+            .send_schedule_act(SCHEDULE, DECISION, 2, ScheduleAct::End, now())
+            .unwrap();
+        let ended = answered(sent, &mut attached);
+        assert_eq!(
+            (ended.schedule().rev, ended.schedule().state),
+            (3, ScheduleState::Ended)
+        );
+    }
+
+    /// An answer that isn't its request's fails the record: another
+    /// schedule, one whose `rev` a change didn't move, one without its text
+    /// for a get, and a list for one.
+    #[test]
+    fn an_answer_for_another_schedule_is_refused() {
+        type Serve = fn(&Value, &str, &str) -> Vec<Value>;
+        type Send = fn(&mut Attached, u64) -> (String, Vec<u8>);
+        let another: Serve = |data, gen_, channel| {
+            let mut data = data.clone();
+            data["schedule_id"] = json!(OTHER);
+            scheduler(&data, gen_, channel)
+        };
+        let not_moved: Serve = |data, gen_, channel| {
+            let mut data = data.clone();
+            data["rev"] = json!(data["rev"].as_u64().unwrap() - 1);
+            scheduler(&data, gen_, channel)
+        };
+        let no_text: Serve = |data, gen_, channel| {
+            let mut data = data.clone();
+            data["op"] = json!("schedule_act");
+            scheduler(&data, gen_, channel)
+        };
+        let list: Serve = |data, gen_, channel| {
+            let mut data = data.clone();
+            data["op"] = json!("schedule_list");
+            scheduler(&data, gen_, channel)
+        };
+        let get: Send = |a, now| a.send_schedule_get(SCHEDULE, now).unwrap();
+        let put: Send = |a, now| {
+            a.send_schedule_put(SCHEDULE, MINE, 3, SCHEDULE_TEXT, DAY, None, None, now)
+                .unwrap()
+        };
+        let act: Send = |a, now| {
+            a.send_schedule_act(SCHEDULE, MINE, 3, ScheduleAct::Pause, now)
+                .unwrap()
+        };
+        for (what, items, send) in [
+            ("another schedule for a get", another, get),
+            ("another schedule for a put", another, put),
+            ("another schedule for an act", another, act),
+            ("the rev a put was sent with", not_moved, put),
+            ("the rev an act was sent with", not_moved, act),
+            ("no text for a get", no_text, get),
+            ("a list for a get", list, get),
+        ] {
+            let world = World::new(&L);
+            serve(&world, items);
+            let phone = Device::native(&world, "dev-phone", world.log(&L));
+            let mut wire = world.tcp();
+            let mut attached = phone.connect(&mut wire).unwrap();
+            let (_, frame) = send(&mut attached, world.mono());
+            wire.send(&frame);
+            let reply = wire.recv().expect("a reply");
+            assert_eq!(
+                attached.on_frame(&reply, world.mono()).err(),
+                Some(ConnectError::Malformed("unbound host work result")),
+                "{what}"
+            );
+        }
+    }
+
+    /// Before a list was answered on the attachment no `schedule_changed` is
+    /// read, not even after an activity list: it is a message the client
+    /// doesn't know. After one, a change that doesn't read fails the record
+    /// with why.
+    #[test]
+    fn a_schedules_change_is_read_only_after_a_list() {
+        let early: fn(&Value, &str, &str) -> Vec<Value> = |data, gen_, channel| {
+            let mut sent = match data["op"].as_str() {
+                Some("activity_list") => honest(data, gen_, channel),
+                _ => scheduler(data, gen_, channel),
+            };
+            sent.truncate(1);
+            sent.push(schedule_changed(2));
+            sent
+        };
+        type Send = fn(&mut Attached, u64) -> (String, Vec<u8>);
+        let activity: Send = |a, now| a.send_activity_list(None, 0, now).unwrap();
+        let get: Send = |a, now| a.send_schedule_get(SCHEDULE, now).unwrap();
+        for (what, send) in [("an activity list", activity), ("a get", get)] {
+            let world = World::new(&L);
+            serve(&world, early);
+            let phone = Device::native(&world, "dev-phone", world.log(&L));
+            let mut wire = world.tcp();
+            let mut attached = phone.connect(&mut wire).unwrap();
+            let (_, frame) = send(&mut attached, world.mono());
+            wire.send(&frame);
+            let reply = wire.recv().expect("the answer");
+            let events = attached.on_frame(&reply, world.mono()).unwrap();
+            assert!(family(&events, "host_work_result").is_some(), "{what}");
+            let reply = wire.recv().expect("the change");
+            assert_eq!(
+                attached.on_frame(&reply, world.mono()).err(),
+                Some(ConnectError::Malformed("not a session-family message")),
+                "{what}"
+            );
+        }
+
+        let bad: fn(&Value, &str, &str) -> Vec<Value> = |data, gen_, channel| {
+            let mut sent = scheduler(data, gen_, channel);
+            sent[1]["data"]["schedule"]["rev"] = json!(0);
+            sent
+        };
+        let world = World::new(&L);
+        serve(&world, bad);
+        let phone = Device::native(&world, "dev-phone", world.log(&L));
+        let mut wire = world.tcp();
+        let mut attached = phone.connect(&mut wire).unwrap();
+        let (_, frame) = attached.send_schedule_list(world.mono()).unwrap();
+        wire.send(&frame);
+        let reply = wire.recv().expect("the list");
+        let events = attached.on_frame(&reply, world.mono()).unwrap();
+        assert!(family(&events, "host_work_result").is_some());
+        let reply = wire.recv().expect("the change");
+        assert_eq!(
+            attached.on_frame(&reply, world.mono()).err(),
+            Some(ConnectError::Malformed("rev"))
         );
     }
 

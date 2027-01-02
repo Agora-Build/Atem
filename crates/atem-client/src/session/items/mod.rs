@@ -8,7 +8,8 @@
 //! `work_resume`, `work_done`, `message_publish` with its [`Message`],
 //! `work_cancel`, `work_query`, `message_query`, `work_interrupt` and
 //! `activity_list` with their answers and `activity_changed` ([`Request`],
-//! [`Response`], §4.2, §9, §12).
+//! [`Response`], §4.2, §9, §12), and schedules with their four requests
+//! ([`Schedule`], §16).
 //!
 //! Every reader is strict: exactly its members, no `null`, each value
 //! within its rule. A builder makes nothing a reader refuses.
@@ -28,6 +29,7 @@ mod address;
 mod message;
 mod reason;
 mod requests;
+mod schedule;
 mod target;
 
 pub use address::{
@@ -39,6 +41,12 @@ pub use reason::{MAX_REASON_BYTES, Reason};
 pub use requests::{
     ACTIVITY_FEATURE, Activity, ActivityChanged, Entry, EntryFrom, EntryTo, MAX_ACTIVITY_ENTRIES,
     MESSAGES_FEATURE, Request, Response, ResultBody,
+};
+pub use schedule::{
+    EVERY_MS, LENGTH_MS, LiveSession, MAX_CWD_LABEL_BYTES, MAX_EXCERPT_BYTES, MAX_SCHEDULE_RUNS,
+    MAX_SCHEDULES, MAX_START_AHEAD_MS, PauseReason, RUN_MS, Run, RunReason, SCHEDULES_FEATURE,
+    START_LATE_MS, Schedule, ScheduleAct, ScheduleAgent, ScheduleAnswer, ScheduleChanged,
+    ScheduleFields, ScheduleState, Timing, Unmade, cut, excerpt, list_ok, schedule_text_ok,
 };
 pub use target::{Aim, Target};
 
@@ -179,10 +187,16 @@ fn number(o: &Fields, key: &'static str) -> Result<u64, &'static str> {
 }
 
 /// The `status`, `reason` and `n` an item, a receipt or an activity entry
-/// carries, as written: an absent `reason` is none, an empty one or one
-/// outside the hint detail's rules is refused, any other text reads
-/// ([`Reason::parse`]).
+/// carries, as written ([`read_status`]).
 fn read_state(o: &Fields) -> Result<(Status, Option<Reason>, u64), &'static str> {
+    let (status, reason) = read_status(o)?;
+    Ok((status, reason, number(o, "n")?))
+}
+
+/// A `status` and the `reason` beside it, as written: an absent `reason` is
+/// none, an empty one or one outside the hint detail's rules is refused, any
+/// other text reads ([`Reason::parse`]).
+fn read_status(o: &Fields) -> Result<(Status, Option<Reason>), &'static str> {
     let status = Status::parse(text(o, "status")?).ok_or("status")?;
     let reason = match o.get("reason") {
         None => None,
@@ -193,7 +207,7 @@ fn read_state(o: &Fields) -> Result<(Status, Option<Reason>, u64), &'static str>
                 .ok_or("reason")?,
         ),
     };
-    Ok((status, reason, number(o, "n")?))
+    Ok((status, reason))
 }
 
 /// What holds of a status, its reason and its counter wherever they stand.
@@ -262,16 +276,14 @@ impl Content {
     /// within 32,768 bytes, as a task's is checked (§13,
     /// [`framing::checked_len`]).
     pub fn valid(&self) -> bool {
-        let clean = |text: &str| {
-            !text
-                .chars()
-                .any(|c| c.is_control() && c != '\n' && c != '\t')
-        };
         self.text.len() <= MAX_MESSAGE_TEXT_BYTES
             && (!self.text.trim().is_empty() || !self.context.is_empty())
-            && clean(&self.text)
+            && !framing::has_control(&self.text)
             && self.context.len() <= 8
-            && self.context.iter().all(|c| c.valid() && clean(&c.text))
+            && self
+                .context
+                .iter()
+                .all(|c| c.valid() && !framing::has_control(&c.text))
             && self.from_session.as_deref().is_none_or(is_session_id)
             && framing::checked_len(&self.text, None, &self.context) <= MAX_PROMPT_BYTES
     }

@@ -25,13 +25,14 @@ use base64::Engine;
 use base64::engine::general_purpose::STANDARD;
 use serde_json::{Map, Value, json};
 
+use super::framing::has_control;
 use super::keys::{exact, read_data, session, uuid};
 use super::wire::{COMMAND_FIELD, FILES_FIELD, is_session_id, is_uuid_v4};
 use crate::account_key::SignedStatement;
 use crate::canonical::MAX_SAFE_INTEGER;
 use crate::commands::{
     CHAT_NEEDS_CONFIRMATION, CHAT_NEVER_WAITS, CHAT_NO_FILES, Command, CommandKind,
-    MAX_STATEMENT_BYTES, check_chat_text, check_text, has_control,
+    MAX_STATEMENT_BYTES, check_chat_text, check_text,
 };
 use crate::membership::entry::id_ok;
 

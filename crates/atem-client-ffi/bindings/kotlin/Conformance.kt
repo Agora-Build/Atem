@@ -3,7 +3,8 @@
 // framing-size-v1.json), the host-work request, result_id, answers, reply
 // result and workspace result vectors
 // (fixtures/host-work/requests-v1.json), the item vectors
-// (fixtures/host-work/items-v1.json) and the session descriptor vectors
+// (fixtures/host-work/items-v1.json), the schedule vectors
+// (fixtures/host-work/schedules-v1.json), the session descriptor vectors
 // (fixtures/session/descriptors-v1.json), the files-in-chat vectors
 // (fixtures/session/files-v1.json), questions and plans
 // (fixtures/session/approvals-v1.json), the machine's numbers
@@ -3627,6 +3628,7 @@ fun main(args: Array<String>) {
         out["created_at"] = e.createdAt.toLong()
         out["changed_at"] = e.changedAt.toLong()
         e.groupId?.let { out["group_id"] = it }
+        e.scheduleId?.let { out["schedule_id"] = it }
         val from = LinkedHashMap<String, Any?>()
         from["sender"] = e.from.sender
         e.from.session?.let { from["session"] = it }
@@ -3717,10 +3719,10 @@ fun main(args: Array<String>) {
         eq(itemReplaces(1uL, 1uL), false)
         eq(itemReplaces(1uL, 2uL), false)
         val entries = items["entries"].arr()
-        eq(entries.size, 11)
+        eq(entries.size, 12)
         for (c in entries) eq(entryObject(activityEntryRead(Json.write(c["entry"]))), c["entry"], c["name"].s())
         val entriesRefused = items["entries_refused"].arr()
-        eq(entriesRefused.size, 40)
+        eq(entriesRefused.size, 44)
         for (c in entriesRefused) refusedFor(c["why"].s(), c["name"].s()) { activityEntryRead(Json.write(c["entry"])) }
         val addresses = items["addresses"].arr()
         eq(addresses.size, 15)
@@ -3808,6 +3810,8 @@ fun main(args: Array<String>) {
                     body["next"] = result.page.next.toLong()
                     body["more"] = result.page.more
                 }
+                // The schedules' are in schedules-v1.json.
+                else -> throw AssertionError("${c["name"]}: no item's result")
             }
             eq(body, data["result"], c["name"].s())
             refusedFor("not a session message", c["name"].s()) { itemResultRead(Json.write(data)) }
@@ -3881,6 +3885,169 @@ fun main(args: Array<String>) {
         throwsCode("request") { conn.sendMessageQuery(message, 1000uL) }
         throwsCode("request") { conn.sendWorkInterrupt(task, null, 1000uL) }
         throwsCode("request") { conn.sendWorkInterrupt(task, rollback[0]["message"]["data"]["rollback"]["task_id"].s(), 1000uL) }
+    }
+
+    // ------------------------------------------------------------- schedules
+    // Schedules (designs/messages-and-tasks.md §16) over
+    // designs/protocol/fixtures/host-work/schedules-v1.json: a schedule and
+    // its runs as an app reads them, the four requests (schedule_list,
+    // schedule_get, schedule_put and schedule_act) with their results, and
+    // schedule_changed. Refusals are the items'.
+    val schedules = loadWork("schedules-v1")
+    // What was read, written again as the vectors write it. A due run's
+    // reason is its name in words.
+    fun words(name: String) = name.lowercase().replace('_', ' ')
+    fun dueRunObject(r: ScheduleDueRun): Map<String, Any?> = mapOf("due_at" to r.dueAt.toLong(), "reason" to words(r.reason.name))
+    fun runObject(r: ScheduleRun): Map<String, Any?> {
+        val out = LinkedHashMap<String, Any?>()
+        out["task_id"] = r.taskId
+        out["due_at"] = r.dueAt.toLong()
+        out["status"] = itemStatusInfo(r.status).name
+        out["at"] = r.at.toLong()
+        r.reason?.let { out["reason"] = it.text }
+        r.answer?.let { out["answer"] = it }
+        return out
+    }
+    fun scheduleObject(r: ScheduleInfo): Map<String, Any?> {
+        val out = LinkedHashMap<String, Any?>()
+        out["schedule_id"] = r.scheduleId
+        out["rev"] = r.rev.toLong()
+        out["sender"] = r.sender
+        val agent = LinkedHashMap<String, Any?>()
+        agent["provider"] = r.agent.provider
+        agent["cwd_label"] = r.agent.cwdLabel
+        r.agent.session?.let { agent["session"] = mapOf("session_id" to it.sessionId, "process_gen" to it.processGen) }
+        out["agent"] = agent
+        out["text"] = r.text
+        out["every_ms"] = r.everyMs.toLong()
+        out["length_ms"] = r.lengthMs.toLong()
+        out["run_ms"] = r.runMs.toLong()
+        out["starts_at"] = r.startsAt.toLong()
+        out["ends_at"] = r.endsAt.toLong()
+        when (val state = r.state) {
+            is ScheduleState.Active -> out["state"] = "active"
+            is ScheduleState.Paused -> {
+                out["state"] = "paused"
+                out["reason"] = words(state.reason.name)
+            }
+            is ScheduleState.Ended -> out["state"] = "ended"
+        }
+        out["asks_renewal"] = r.asksRenewal
+        out["may_renew"] = r.mayRenew
+        r.nextAt?.let { out["next_at"] = it.toLong() }
+        r.waits?.let { out["waits"] = dueRunObject(it) }
+        out["done"] = r.done.toLong()
+        out["failed"] = r.failed.toLong()
+        out["missed"] = r.missed.toLong()
+        out["failures"] = r.failures.toLong()
+        r.last?.let { out["last"] = runObject(it) }
+        r.lastMissed?.let { out["last_missed"] = dueRunObject(it) }
+        return out
+    }
+    check("schedules: each reads as the vectors say, and what one may hold (§16.6, §16.7)") {
+        val read = schedules["schedules"].arr()
+        eq(read.size, 16)
+        for (c in read) eq(scheduleObject(scheduleRead(Json.write(c["schedule"]))), c["schedule"], c["name"].s())
+        val refused = schedules["schedules_refused"].arr()
+        eq(refused.size, 67)
+        for (c in refused) refusedFor(c["why"].s(), c["name"].s()) { scheduleRead(Json.write(c["schedule"])) }
+        throwsCode("not_strict_json") { scheduleRead("{\"rev\":1,\"rev\":2}") }
+        val hour = 3_600_000uL
+        val day = 86_400_000uL
+        eq(
+            scheduleLimits(),
+            ScheduleLimits(
+                everyMinMs = hour, everyMaxMs = 30uL * day, lengthMinMs = day, lengthMaxMs = 90uL * day, runMinMs = 60_000uL, runMaxMs = day,
+                startAheadMaxMs = 30uL * day, textBytes = 17_408u, schedules = 20u,
+            ),
+            "limits",
+        )
+        for (text in listOf("Run the tests.\n\tAll of them.", "x".repeat(17_408))) eq(scheduleTextOk(text), true, text.take(20))
+        for (text in listOf("", " \n", "a\rb", "x".repeat(17_409))) eq(scheduleTextOk(text), false, text.take(20))
+    }
+    check("schedules: the four requests (§16.5)") {
+        val asked = schedules["requests"].arr()
+        eq(asked.size, 13)
+        for (c in asked) {
+            val message = Json.write(c["message"])
+            itemRequestCheck(message)
+            eq(itemRequestAvailable(message, listOf(c["feature"].s())), true, c["name"].s())
+        }
+        val askedRefused = schedules["requests_refused"].arr()
+        eq(askedRefused.size, 58)
+        for (c in askedRefused) {
+            val message = Json.write(c["message"])
+            refusedFor(c["why"].s(), c["name"].s()) { itemRequestCheck(message) }
+            eq(itemRequestAvailable(message, listOf("host.schedules")), false, c["name"].s())
+        }
+        val gates = schedules["gates"].arr()
+        eq(gates.size, 8)
+        for (g in gates) {
+            val request = asked.first { it["message"]["data"]["op"] == g["request"] }
+            eq(itemRequestAvailable(Json.write(request["message"]), g["features"].arr().map { it.s() }), g["available"] as Boolean, Json.write(g))
+        }
+        // The typed sends: a connection that isn't attached refuses each
+        // (`request`); the bindings' Rust tests send them to a host.
+        val conn = ClientConnection("host-a", ClientIdentity(PrincipalKind.NATIVE, "dev-phone", "dev-phone/auth", null), null)
+        val put = asked.first { it["message"]["data"]["op"] == "schedule_put" }["message"]["data"]
+        val id = put["schedule_id"].s()
+        val requestId = put["request_id"].s()
+        val timing = ScheduleTiming(put["timing"]["every_ms"].l().toULong(), put["timing"]["length_ms"].l().toULong(), put["timing"]["first_at"].l().toULong())
+        val session = ScheduleSession(put["session"]["session_id"].s(), put["session"]["process_gen"].s())
+        fun sendPut(rev: ULong, t: ScheduleTiming?, on: ScheduleSession?) =
+            conn.sendSchedulePut(id, requestId, rev, put["text"].s(), put["run_ms"].l().toULong(), t, on, 1000uL)
+        throwsCode("request") { conn.sendScheduleList(1000uL) }
+        throwsCode("request") { conn.sendScheduleGet(id, 1000uL) }
+        throwsCode("request") { sendPut(0uL, timing, session) }
+        throwsCode("request") { sendPut(1uL, null, null) }
+        for (act in ScheduleAct.entries) throwsCode("request") { conn.sendScheduleAct(id, requestId, 1uL, act, 1000uL) }
+        eq(ScheduleAct.entries.map { it.name }, listOf("PAUSE", "RESUME", "RENEW", "LET_END", "END"))
+    }
+    check("schedules: the requests' results and schedule_changed (§16.5)") {
+        fun session(data: Any?) = Json.write(mapOf("type" to "session", "data" to data))
+        val results = schedules["results"].arr()
+        eq(results.size, 8)
+        var details = 0
+        for (c in results) {
+            val data = c["result"]
+            val read = itemResultRead(session(data))
+            eq(read.re, data["re"], c["name"].s())
+            val body = LinkedHashMap<String, Any?>()
+            when (val result = read.result) {
+                is ItemResult.Schedules -> {
+                    body["kind"] = "schedules"
+                    body["schedules"] = result.schedules.map { scheduleObject(it) }
+                }
+                is ItemResult.Schedule -> {
+                    body["kind"] = "schedule"
+                    body["schedule"] = scheduleObject(result.schedule)
+                    result.detail?.let { detail ->
+                        details++
+                        body["text"] = detail.text
+                        body["runs"] = detail.runs.map { runObject(it) }
+                    }
+                }
+                else -> throw AssertionError("${c["name"]}: no schedule's result")
+            }
+            eq(body, data["result"], c["name"].s())
+        }
+        eq(details, 2, "a get's answers")
+        val resultsRefused = schedules["results_refused"].arr()
+        eq(resultsRefused.size, 33)
+        for (c in resultsRefused) refusedFor(c["why"].s(), c["name"].s()) { itemResultRead(session(c["result"])) }
+        val answers = schedules["answers"].arr()
+        eq(answers.size, 22)
+        for (c in answers) eq(itemResultAnswers(Json.write(c["request"]), session(c["result"])), c["answers"] as Boolean, c["name"].s())
+        val changes = schedules["schedule_changed"].arr()
+        eq(changes.size, 4)
+        for (c in changes) {
+            val changed = scheduleChangedRead(Json.write(c["message"]))
+            eq(changed.id, c["message"]["data"]["id"], c["name"].s())
+            eq(scheduleObject(changed.schedule), c["message"]["data"]["schedule"], c["name"].s())
+        }
+        val changesRefused = schedules["schedule_changed_refused"].arr()
+        eq(changesRefused.size, 7)
+        for (c in changesRefused) refusedFor(c["why"].s(), c["name"].s()) { scheduleChangedRead(Json.write(c["message"])) }
     }
 
     // --------------------------------------------------- session descriptors

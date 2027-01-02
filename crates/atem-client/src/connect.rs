@@ -480,6 +480,7 @@ impl AwaitWelcome {
             keys: HashMap::new(),
             items: HashMap::new(),
             activity: false,
+            schedules: false,
             channel: self.channel,
             attached_ms: now_ms,
             authorization_deadline: now_ms + lifetime,
@@ -633,6 +634,9 @@ pub struct Attached {
     /// An `activity_list` was answered on this attachment: the host may
     /// send `activity_changed`.
     activity: bool,
+    /// A `schedule_list` was answered on this attachment: the host may send
+    /// `schedule_changed`.
+    schedules: bool,
     channel: Channel,
     welcome: Welcome,
     host_head: HostHead,
@@ -825,19 +829,9 @@ impl Attached {
             return self.send_host_enc_key_new_message(message, now_ms);
         }
         if message["type"] == "session"
-            && matches!(
-                data["op"].as_str(),
-                Some(
-                    "work_resume"
-                        | "work_done"
-                        | "activity_list"
-                        | "message_publish"
-                        | "work_cancel"
-                        | "work_query"
-                        | "message_query"
-                        | "work_interrupt"
-                )
-            )
+            && data["op"]
+                .as_str()
+                .is_some_and(crate::session::items::Request::is_op)
         {
             let request = crate::session::items::Request::from_data(data)
                 .map_err(|_| ConnectError::Request("invalid_request"))?;
@@ -2087,6 +2081,91 @@ impl Attached {
         Ok((id, self.send_item_request(request, now_ms)?))
     }
 
+    /// `schedule_list`: every schedule of the host
+    /// ([`crate::session::items::Request::ScheduleList`];
+    /// designs/messages-and-tasks.md §16). Only to a host that advertised
+    /// `host.schedules`. The answer (`{"kind":"schedules","schedules"}`)
+    /// arrives as a `session` [`Event::Family`] message (read it with
+    /// [`crate::session::items::Response::from_data`]); after it the host's
+    /// `schedule_changed` messages arrive the same way (read each with
+    /// [`crate::session::items::ScheduleChanged::from_data`]), each the
+    /// schedule's new state, whatever its `rev`.
+    pub fn send_schedule_list(&mut self, now_ms: u64) -> Result<(String, Vec<u8>), ConnectError> {
+        use crate::session::items::Request;
+        let id = new_id();
+        let request = Request::schedule_list(&id, &self.host_target());
+        Ok((id, self.send_item_request(request, now_ms)?))
+    }
+
+    /// `schedule_get`: one schedule with its whole text and its last runs
+    /// ([`crate::session::items::Request::ScheduleGet`]). As
+    /// [`Attached::send_schedule_list`], with no changes after it. Refused
+    /// `forbidden` for a schedule the host doesn't have any more: no message
+    /// says that one is gone.
+    pub fn send_schedule_get(
+        &mut self,
+        schedule_id: &str,
+        now_ms: u64,
+    ) -> Result<(String, Vec<u8>), ConnectError> {
+        use crate::session::items::Request;
+        let id = new_id();
+        let request = Request::schedule_get(&id, &self.host_target(), schedule_id);
+        Ok((id, self.send_item_request(request, now_ms)?))
+    }
+
+    /// `schedule_put`: makes a schedule (`rev` 0, with `timing` and
+    /// `session`) or changes one
+    /// ([`crate::session::items::Request::SchedulePut`]). `request_id` is a
+    /// UUID v4: the same one again (after a lost answer) changes nothing
+    /// more. The answer is the schedule.
+    #[allow(clippy::too_many_arguments)]
+    pub fn send_schedule_put(
+        &mut self,
+        schedule_id: &str,
+        request_id: &str,
+        rev: u64,
+        text: &str,
+        run_ms: u64,
+        timing: Option<crate::session::items::Timing>,
+        session: Option<crate::session::items::LiveSession>,
+        now_ms: u64,
+    ) -> Result<(String, Vec<u8>), ConnectError> {
+        use crate::session::items::Request;
+        let id = new_id();
+        let host = self.host_target();
+        let request = Request::schedule_put(
+            &id,
+            &host,
+            schedule_id,
+            request_id,
+            rev,
+            text,
+            run_ms,
+            timing,
+            session,
+        );
+        Ok((id, self.send_item_request(request, now_ms)?))
+    }
+
+    /// `schedule_act`: pauses, resumes, renews or ends a schedule, or lets
+    /// it end ([`crate::session::items::Request::ScheduleAct`]), each in its
+    /// state alone ([`crate::session::items::ScheduleAct`]).
+    /// `request_id` and the answer as [`Attached::send_schedule_put`]'s.
+    pub fn send_schedule_act(
+        &mut self,
+        schedule_id: &str,
+        request_id: &str,
+        rev: u64,
+        act: crate::session::items::ScheduleAct,
+        now_ms: u64,
+    ) -> Result<(String, Vec<u8>), ConnectError> {
+        use crate::session::items::Request;
+        let id = new_id();
+        let request =
+            Request::schedule_act(&id, &self.host_target(), schedule_id, request_id, rev, act);
+        Ok((id, self.send_item_request(request, now_ms)?))
+    }
+
     /// The host triple the welcome named: what a request to this host
     /// carries.
     fn host_target(&self) -> crate::session::host_work::HostTarget {
@@ -2128,15 +2207,15 @@ impl Attached {
 
     /// The answer to a pending request of
     /// [`crate::session::items::Request`] (bound to its request as a host
-    /// work result is), or
-    /// an `activity_changed` once an `activity_list` was answered here: a
+    /// work result is), an `activity_changed` once an `activity_list` was
+    /// answered here, or a `schedule_changed` once a `schedule_list` was: a
     /// `session` [`Event::Family`] message. None for any other record,
     /// which the machines below take. Only a record whose `data.op` names one
-    /// of the two that may come is parsed here: its op is read first, the
-    /// rest skipped, so the terminal and chat frames of a channel that listed
-    /// its activity are not parsed once more.
+    /// that may come is parsed here: its op is read first, the rest skipped,
+    /// so the terminal and chat frames of a channel that listed its activity
+    /// are not parsed once more.
     fn item_message(&mut self, plain: &[u8]) -> Result<Option<Event>, ConnectError> {
-        use crate::session::items::{ActivityChanged, Request, Response};
+        use crate::session::items::{ActivityChanged, Request, Response, ScheduleChanged};
         #[derive(serde::Deserialize)]
         struct Record {
             data: Data,
@@ -2145,13 +2224,14 @@ impl Attached {
         struct Data {
             op: String,
         }
-        if self.items.is_empty() && !self.activity {
+        if self.items.is_empty() && !self.activity && !self.schedules {
             return Ok(None);
         }
         let may_come = match serde_json::from_slice(plain) {
             Ok(Record { data }) => match data.op.as_str() {
                 "host_work_result" => !self.items.is_empty(),
                 "activity_changed" => self.activity,
+                "schedule_changed" => self.schedules,
                 _ => false,
             },
             Err(_) => false,
@@ -2185,12 +2265,17 @@ impl Attached {
                 if !bound {
                     return Err(ConnectError::Malformed("unbound host work result"));
                 }
-                if let Some(Request::ActivityList { .. }) = self.items.remove(&response.re) {
-                    self.activity = true;
+                match self.items.remove(&response.re) {
+                    Some(Request::ActivityList { .. }) => self.activity = true,
+                    Some(Request::ScheduleList { .. }) => self.schedules = true,
+                    _ => {}
                 }
             }
             Some("activity_changed") if self.activity => {
                 ActivityChanged::from_data(data).map_err(ConnectError::Malformed)?;
+            }
+            Some("schedule_changed") if self.schedules => {
+                ScheduleChanged::from_data(data).map_err(ConnectError::Malformed)?;
             }
             _ => return Ok(None),
         }

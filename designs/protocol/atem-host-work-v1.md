@@ -29,6 +29,7 @@ shapes and the host's side.
 | `host.reply` | `reply_query` |
 | `host.messages` | `message_publish`, `message_query` ([../messages-and-tasks.md](../messages-and-tasks.md) §4.2) |
 | `host.activity` | `activity_list`, and the host's `activity_changed` after it ([../messages-and-tasks.md](../messages-and-tasks.md) §12) |
+| `host.schedules` | `schedule_list`, and the host's `schedule_changed` after it, `schedule_get`, `schedule_put` and `schedule_act` ([../messages-and-tasks.md](../messages-and-tasks.md) §16) |
 | `host.attachments` | `attachment_put` |
 | `host.workspaces` | `workspace_list`, `workspace_browse`, `workspace_delete`, and `host_launch`'s required `workspace` (§3, "Workspaces") |
 | `host.agent_options` | `host_agent_options`, `host_launch_report`, `host_launch_sign_in`, and `host_launch`'s optional `auth` and `model` (§3, "Sign-in modes and models") |
@@ -75,7 +76,9 @@ A native member needs the `control` role for the `launch` and `notify`
 requests; the channel opens the `message` requests to every native member,
 and the host checks who may send or read a message ("Work", below).
 `activity_list` is under no op: only a member device holding `manage` asks
-it, which the host checks at its head. `workspace_delete` is under the `view` op
+it, which the host checks at its head. The four requests of schedules are
+under no op either: only a member device holding `control` sends them, which
+the channel checks. `workspace_delete` is under the `view` op
 ([../agent-workspaces.md](../agent-workspaces.md) §4). The channel checks the op
 before decoding (`forbidden`).
 
@@ -684,8 +687,8 @@ behaviours).
 | `task_id`, `workflow_id` | UUID v4; `task_id` is the task's identity |
 | `target` | the request's host triple with either `session_id` and a UUID v4 `process_gen` (one session, named directly, as above) or `group_id` (UUID v4) with optional `repo` and `session` (an address: [../messages-and-tasks.md](../messages-and-tasks.md) §3 and §4.2). Never both, never neither |
 | `expires_at` | later than now and at most 24 h ahead at enqueue (else `invalid_request`) |
-| `prompt` | not blank (it may be with a `mark`), at most 17 KiB, no NUL |
-| `context` | 0–8 context snapshots |
+| `prompt` | not blank (it may be with a `mark`), at most 17 KiB, no control character but a newline and a tab |
+| `context` | 0–8 context snapshots, no other control character in their texts either |
 | `attachments` | optional: 1–4 distinct screenshot descriptors (§6); omitted when none |
 | `mark` | optional (§6 "Mark"); omitted when none |
 
@@ -1153,7 +1156,7 @@ Every success is a `host_work_result`:
 ```json
 {"type":"session","data":{"v":1,"op":"host_work_result","id":"<fresh UUID v4>","re":"<request id>",
   "host":{…},"attachment_gen":"<the channel's>","channel_id":"<the channel's>",
-  "result":{"kind":"profiles|launch|agent_options|launch_report|item|reply|attachment",…}}}
+  "result":{"kind":"profiles|launch|agent_options|launch_report|item|activity|schedules|schedule|reply|attachment",…}}}
 ```
 
 A failure is the ordinary encrypted session `error` with `re` set to the
@@ -1183,7 +1186,10 @@ exchange it answers (same host and ids; for a `reply_query` a `reply` result,
 bounded as above; for
 `host_launch_report` and `host_launch_sign_in` a `launch_report` of the
 `request_id` asked; for an upload the descriptor and progress
-past the chunk; for an `item` the task asked about), and is emitted as
+past the chunk; for an `item` the task asked about; for a `schedule_list`
+`schedules`, and for the other three of schedules the `schedule` asked about,
+with its `text` and `runs` for a `schedule_get` alone and a `rev` past the one
+a `schedule_put` or a `schedule_act` was sent with), and is emitted as
 `Event::Family` (family `session`). A session `error` with `re` ends the
 exchange. The Swift, Kotlin and WASM bindings use the existing Family JSON
 event.

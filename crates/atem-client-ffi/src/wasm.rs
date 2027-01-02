@@ -2290,8 +2290,9 @@ pub fn item_replaces(n: f64, held_n: f64) -> JsResult<bool> {
 }
 
 /// Checks a whole `work_resume`, `work_done`, `message_publish`,
-/// `work_cancel`, `work_query`, `message_query`, `work_interrupt` or
-/// `activity_list` request by the shared core's reader: throws `malformed`,
+/// `work_cancel`, `work_query`, `message_query`, `work_interrupt`,
+/// `activity_list`, `schedule_list`, `schedule_get`, `schedule_put` or
+/// `schedule_act` request by the shared core's reader: throws `malformed`,
 /// its `detail` why, for one the reader refuses.
 #[wasm_bindgen(js_name = itemRequestCheck)]
 pub fn item_request_check(message_json: String) -> JsResult<()> {
@@ -2299,27 +2300,31 @@ pub fn item_request_check(message_json: String) -> JsResult<()> {
 }
 
 /// Whether a host listing `features` is sent that request, one of the
-/// eight: false when the reader refuses it, else whether its feature is
+/// twelve: false when the reader refuses it, else whether its feature is
 /// listed: `host.work` for `work_resume`, `work_done`, `work_cancel`,
 /// `work_query` and `work_interrupt`, `host.messages` for `message_publish`
-/// and `message_query`, `host.activity` for `activity_list`; a `work_interrupt` with `rollback`
-/// needs `host.interrupt_rollback` too.
+/// and `message_query`, `host.activity` for `activity_list`,
+/// `host.schedules` for the four of schedules; a `work_interrupt` with
+/// `rollback` needs `host.interrupt_rollback` too.
 #[wasm_bindgen(js_name = itemRequestAvailable)]
 pub fn item_request_available(message_json: String, features: Vec<String>) -> bool {
     crate::items::item_request_available(message_json, features)
 }
 
-/// The answer to one of the eight requests, from a `Family` event's
-/// message: `{id, re, result}`, `result` `{type: "item", item}` (every
-/// request but `activity_list`: the status of the item it named, a
-/// `message_query`'s with the message's content when the host sends it) or
-/// `{type: "activity", page: {entries, next, more}}` (`activity_list`).
+/// The answer to one of the twelve requests, from a `Family` event's
+/// message: `{id, re, result}`, `result` `{type: "item", item}` (a request
+/// that names an item: its status, a `message_query`'s with the message's
+/// content when the host sends it), `{type: "activity", page: {entries,
+/// next, more}}` (`activity_list`), `{type: "schedules", schedules}`
+/// (`schedule_list`) or `{type: "schedule", schedule, detail?: {text,
+/// runs}}` (`schedule_put`, `schedule_act`; with `detail` a
+/// `schedule_get`).
 #[wasm_bindgen(js_name = itemResultRead)]
 pub fn item_result_read(message_json: String) -> JsResult<JsValue> {
     ok(crate::items::item_result_read(message_json))
 }
 
-/// Whether a `host_work_result` message reads and answers one of the eight
+/// Whether a `host_work_result` message reads and answers one of the twelve
 /// requests (both whole messages): the connection's reader and request
 /// correlation, not its channel binding.
 #[wasm_bindgen(js_name = itemResultAnswers)]
@@ -2327,9 +2332,9 @@ pub fn item_result_answers(request_json: String, result_json: String) -> bool {
     crate::items::item_result_answers(request_json, result_json)
 }
 
-/// One activity entry read strictly: `{seq, id, kind, groupId?, from,
-/// to, status, reason?, n, createdAt, changedAt}`, `to` `{type: "host",
-/// hostId, sessions}` or `{type: "astation"}`.
+/// One activity entry read strictly: `{seq, id, kind, groupId?,
+/// scheduleId?, from, to, status, reason?, n, createdAt, changedAt}`, `to`
+/// `{type: "host", hostId, sessions}` or `{type: "astation"}`.
 #[wasm_bindgen(js_name = activityEntryRead)]
 pub fn activity_entry_read(entry_json: String) -> JsResult<JsValue> {
     ok(crate::items::activity_entry_read(entry_json))
@@ -2339,6 +2344,37 @@ pub fn activity_entry_read(entry_json: String) -> JsResult<JsValue> {
 #[wasm_bindgen(js_name = activityChangedRead)]
 pub fn activity_changed_read(message_json: String) -> JsResult<JsValue> {
     ok(crate::items::activity_changed_read(message_json))
+}
+
+/// A `schedule` object read strictly: `{scheduleId, rev, sender, agent:
+/// {provider, cwdLabel, session?}, text, everyMs, lengthMs, runMs, startsAt,
+/// endsAt, state, asksRenewal, mayRenew, nextAt?, waits?: {dueAt, reason},
+/// done, failed, missed, failures, last?: {taskId, dueAt, status, reason?,
+/// at, answer?}, lastMissed?: {dueAt, reason}}`, `state` `{type: "active"}`,
+/// `{type: "paused", reason}` or `{type: "ended"}`.
+#[wasm_bindgen(js_name = scheduleRead)]
+pub fn schedule_read(schedule_json: String) -> JsResult<JsValue> {
+    ok(crate::schedules::schedule_read(schedule_json))
+}
+
+/// A `schedule_changed` from a `Family` event's message: `{id, schedule}`,
+/// the schedule's new state, whatever its `rev`.
+#[wasm_bindgen(js_name = scheduleChangedRead)]
+pub fn schedule_changed_read(message_json: String) -> JsResult<JsValue> {
+    ok(crate::schedules::schedule_changed_read(message_json))
+}
+
+/// Whether a schedule may have `text`.
+#[wasm_bindgen(js_name = scheduleTextOk)]
+pub fn schedule_text_ok(text: String) -> bool {
+    crate::schedules::schedule_text_ok(text)
+}
+
+/// The limits of a schedule: `{everyMinMs, everyMaxMs, lengthMinMs,
+/// lengthMaxMs, runMinMs, runMaxMs, startAheadMaxMs, textBytes, schedules}`.
+#[wasm_bindgen(js_name = scheduleLimits)]
+pub fn schedule_limits() -> JsResult<JsValue> {
+    to_js(&crate::schedules::schedule_limits())
 }
 
 /// An address read by the splitting rule: `{type: "astation"}` or `{type:
@@ -5342,6 +5378,65 @@ impl ClientConnection {
             .0
             .send_activity_list(group_id, count(after, "after")?, ms(now_ms)?))
     }
+    /// `schedule_list`, every schedule of the host: `{id, frame}`; only to a
+    /// host listing `host.schedules`, as the three below.
+    #[wasm_bindgen(js_name = sendScheduleList)]
+    pub fn send_schedule_list(&self, now_ms: f64) -> JsResult<JsValue> {
+        ok(self.0.send_schedule_list(ms(now_ms)?))
+    }
+    /// `schedule_get`, one schedule with its whole text and its last runs:
+    /// `{id, frame}`.
+    #[wasm_bindgen(js_name = sendScheduleGet)]
+    pub fn send_schedule_get(&self, schedule_id: String, now_ms: f64) -> JsResult<JsValue> {
+        ok(self.0.send_schedule_get(schedule_id, ms(now_ms)?))
+    }
+    /// `schedule_put`: makes a schedule (`rev` 0, with `timing` `{everyMs,
+    /// lengthMs, firstAt?}` and `session` `{sessionId, processGen}`) or
+    /// changes one (its `rev`, `timing` or `undefined`, no `session`): `{id,
+    /// frame}`.
+    #[wasm_bindgen(js_name = sendSchedulePut)]
+    #[allow(clippy::too_many_arguments)]
+    pub fn send_schedule_put(
+        &self,
+        schedule_id: String,
+        request_id: String,
+        rev: f64,
+        text: String,
+        run_ms: f64,
+        timing: JsValue,
+        session: JsValue,
+        now_ms: f64,
+    ) -> JsResult<JsValue> {
+        ok(self.0.send_schedule_put(
+            schedule_id,
+            request_id,
+            count(rev, "rev")?,
+            text,
+            ms(run_ms)?,
+            io_js_opt(timing, TIMING, "timing")?,
+            io_js_opt(session, LIVE_SESSION, "session")?,
+            ms(now_ms)?,
+        ))
+    }
+    /// `schedule_act` (`pause`, `resume`, `renew`, `let_end`, `end`): `{id,
+    /// frame}`.
+    #[wasm_bindgen(js_name = sendScheduleAct)]
+    pub fn send_schedule_act(
+        &self,
+        schedule_id: String,
+        request_id: String,
+        rev: f64,
+        act: &str,
+        now_ms: f64,
+    ) -> JsResult<JsValue> {
+        ok(self.0.send_schedule_act(
+            schedule_id,
+            request_id,
+            count(rev, "rev")?,
+            io_name(act, "act")?,
+            ms(now_ms)?,
+        ))
+    }
 }
 
 // ------------------------------------------------ software keys (bots)
@@ -6052,6 +6147,8 @@ const ROTATION: &[&str] = &[
 const DENIED: &[&str] = &["code", "reason", "revoked", "held"];
 const GRANT: &[&str] = &["statement", "signature", "encappedKey", "ciphertext"];
 const SIGNED: &[&str] = &["statement", "signature"];
+const TIMING: &[&str] = &["everyMs", "lengthMs", "firstAt"];
+const LIVE_SESSION: &[&str] = &["sessionId", "processGen"];
 
 fn rotation(v: JsValue) -> JsResult<crate::custody::CustodyRotation> {
     io_js(v, ROTATION, "rotation")
