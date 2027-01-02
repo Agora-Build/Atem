@@ -375,9 +375,8 @@ pub enum Request {
         task_id: String,
     },
     /// `work_query`, `work_cancel`, `work_interrupt` and the other requests
-    /// answered with an item's status, the activity list or a schedule: each of
-    /// them is
-    /// [`items::Request`]'s, read and written by it.
+    /// answered with an item's status, the activity list or a schedule: each
+    /// of them is [`items::Request`]'s, read and written by it.
     #[serde(untagged, skip_deserializing)]
     Item(items::Request),
 }

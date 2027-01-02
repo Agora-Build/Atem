@@ -1169,7 +1169,8 @@ impl ResultBody {
     }
 }
 
-/// A `host_work_result` that answers one of the requests: host work's result message (host-work-v1 §7) with a [`ResultBody`].
+/// A `host_work_result` that answers one of the requests: host work's result
+/// message (host-work-v1 §7) with a [`ResultBody`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Response {
     pub id: String,
