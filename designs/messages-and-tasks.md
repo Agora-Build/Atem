@@ -686,5 +686,6 @@ schedule was paused for `sender removed` or came to its end.
 - A run is one of the host's unfinished items (section 13). The two limits on
   what an agent sends don't count it.
 - A host that pairs again with the same account keeps its schedules and their
-  counts; the runs made before are no longer listed, and one that wasn't
-  finished counts as failed. With another account they are gone.
+  counts; the runs made before are no longer listed. One that wasn't finished
+  counts as `failed`, and `failures` stays as it was. With another account
+  they are gone.

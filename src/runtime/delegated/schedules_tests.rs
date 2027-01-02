@@ -513,30 +513,35 @@ fn an_older_run_than_the_last_50_goes() {
     assert_eq!(rows, 0);
 }
 
-/// Carried to the next store of the account: the counts, the runs not, and
-/// one that isn't finished failed.
+/// Carried to the next store of the account: the counts, the runs not. One
+/// that isn't finished failed, and `failures` stays as it was.
 #[test]
 fn a_schedule_goes_on_without_its_runs_in_the_next_store() {
-    for (reason, failures) in [
-        (None, 3),
-        (Some(Reason::NeedsADecision), 3),
-        (Some(Reason::Interrupted), 2),
-    ] {
-        let mut rig = Rig::new();
-        rig.completes();
-        rig.ends(Reason::Failed);
-        rig.ends(Reason::Failed);
-        let mut r = rig.run();
-        if let Some(reason) = reason {
-            rig.becomes(&mut r, |s| s.set(reason));
+    for failed in [0, 2] {
+        for (reason, over) in [
+            (None, 0),
+            (Some(Reason::Interrupted), 0),
+            // It was counted before.
+            (Some(Reason::Failed), 1),
+        ] {
+            let mut rig = Rig::new();
+            rig.completes();
+            for _ in 0..failed {
+                rig.ends(Reason::Failed);
+            }
+            let mut r = rig.run();
+            if let Some(reason) = reason {
+                rig.becomes(&mut r, |s| s.set(reason));
+            }
+            assert_eq!(rig.counts(), (1, failed, failed + over));
+            let next = Scheduled {
+                record: rig.s.without_runs(),
+                runs: vec![],
+            };
+            let counts = (next.record.done, next.record.failed, next.failures());
+            assert_eq!(counts, (1, failed + 1, failed + over));
+            assert_eq!(next.record.next, failed + 2);
         }
-        let next = Scheduled {
-            record: rig.s.without_runs(),
-            runs: vec![],
-        };
-        let counts = (next.record.done, next.record.failed, next.failures());
-        assert_eq!(counts, (1, 3, failures));
-        assert_eq!(next.record.next, 4);
     }
 }
 
@@ -545,8 +550,9 @@ fn damage(store: &Store, sql: &str, id: &str) {
     assert_eq!(store.db.execute(sql, [id]).unwrap(), 1, "{sql}");
 }
 
-/// A run that doesn't read goes, once: failed when it wasn't counted yet. The
-/// schedule's next run doesn't wait for it.
+/// A run that doesn't read goes, once: failed when it wasn't counted yet,
+/// with nothing added to `failures`. The schedule's next run doesn't wait for
+/// it.
 #[test]
 fn a_run_that_doesnt_read_counts_as_failed() {
     for change in [
@@ -568,7 +574,7 @@ fn a_run_that_doesnt_read_counts_as_failed() {
             let all = rig.store.schedules().unwrap();
             rig.s = all.into_iter().next().unwrap();
             assert_eq!(rig.s.runs.len(), 1, "{sql}");
-            assert_eq!((rig.s.record.done, rig.s.record.failed), (1, 1));
+            assert_eq!(rig.counts(), (1, 1, 0));
             rig.kept();
             let all = std::slice::from_mut(&mut rig.s);
             rig.store.observe_runs(all).unwrap();
@@ -579,7 +585,7 @@ fn a_run_that_doesnt_read_counts_as_failed() {
 }
 
 /// A run whose task doesn't read, or is gone, failed: in the pass that looks
-/// at it, or when the next run is made.
+/// at it, or when the next run is made. `failures` stays as it was.
 #[test]
 fn a_run_without_its_task_counts_as_failed() {
     for sql in [
@@ -587,16 +593,28 @@ fn a_run_without_its_task_counts_as_failed() {
         "UPDATE work SET status='paused',reason=NULL WHERE id=?1",
         "DELETE FROM work WHERE id=?1",
     ] {
-        let mut rig = Rig::new();
-        let r = rig.run();
-        damage(&rig.store, sql, &r.task.task_id);
-        let all = std::slice::from_mut(&mut rig.s);
-        rig.store.observe_runs(all).unwrap();
-        rig.kept();
-        assert_eq!(rig.s.runs[0].run.reason(), Some(&Reason::NotAccepted));
-        assert_eq!(rig.counts(), (0, 1, 1), "{sql}");
-        rig.completes();
-        assert_eq!(rig.counts(), (1, 1, 0));
+        // Not over yet; stopped by a person; over, and counted in `failures`.
+        for (reason, failures) in [
+            (None, 1),
+            (Some(Reason::Interrupted), 1),
+            (Some(Reason::Failed), 2),
+        ] {
+            let mut rig = Rig::new();
+            rig.ends(Reason::Failed);
+            let mut r = rig.run();
+            if let Some(reason) = reason {
+                rig.becomes(&mut r, |s| s.set(reason));
+            }
+            assert_eq!(rig.counts(), (0, 1, failures));
+            damage(&rig.store, sql, &r.task.task_id);
+            let all = std::slice::from_mut(&mut rig.s);
+            rig.store.observe_runs(all).unwrap();
+            rig.kept();
+            assert_eq!(rig.s.runs[0].run.reason(), Some(&Reason::NotAccepted));
+            assert_eq!(rig.counts(), (0, 2, failures), "{sql}");
+            rig.completes();
+            assert_eq!(rig.counts(), (1, 2, 0));
+        }
     }
     let mut rig = Rig::new();
     let mut r = rig.run();
@@ -658,7 +676,8 @@ fn a_fault_of_the_runs_keeps_no_schedule_from_the_next_store() {
         let sql = "UPDATE schedules SET record=?2 WHERE id=?1";
         let id = &rig.s.record.id;
         rig.store.db.execute(sql, [id, &record]).unwrap();
-        assert_eq!(rig.store.carried_schedules(), [other.clone()]);
+        let carried = rig.store.carried_schedules();
+        assert_eq!(carried, std::slice::from_ref(&other));
     }
 }
 

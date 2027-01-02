@@ -302,7 +302,8 @@ impl ScheduleRecord {
 }
 
 /// A run made: as it is told, and whether a person stopped it, as last seen
-/// while it was over.
+/// while it was over, or its task couldn't be read before it was
+/// ([`Scheduled::lose`]). `failures` passes over such a run.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct MadeRun {
     pub run: Run,
@@ -370,7 +371,7 @@ impl Scheduled {
     }
 
     /// How many runs in a row, the latest first, are over and not Completed,
-    /// without those a person stopped (§16.6).
+    /// without the `stopped` ones (§16.6).
     pub fn failures(&self) -> u64 {
         let before = self.record.failures_before;
         let oldest_first = self.runs.iter().rev();
@@ -393,16 +394,32 @@ impl Scheduled {
         Ok(())
     }
 
+    /// Run `task_id` isn't finished and its task can't be read. It is
+    /// Cancelled, `not accepted`, as such a task itself is
+    /// (`Store::fail_unreadable`), and so counts as failed; `failures` stays
+    /// as it was.
+    fn lose(&mut self, task_id: &str) -> Result<()> {
+        let mut runs = self.runs.iter_mut();
+        let made = runs.find(|m| m.run.task_id() == task_id && !m.finished());
+        let Some(made) = made else {
+            return Ok(());
+        };
+        let passed_over = made.stopped || !made.run.over();
+        let mut lost = State::new(Kind::Task);
+        lost.set(Reason::NotAccepted);
+        made.follow(&lost, None)?;
+        made.stopped = passed_over;
+        self.record.failed += 1;
+        Ok(())
+    }
+
     /// As this account's next store has it, when the host pairs again
-    /// (§16.7): its counts without its runs, one that isn't finished failed.
+    /// (§16.7): its counts without its runs. One that isn't finished failed;
+    /// `failures` stays as it was.
     pub fn without_runs(&self) -> ScheduleRecord {
         let mut record = self.record.clone();
         record.failures_before = self.failures();
-        if let Some(open) = self.runs.iter().find(|made| !made.finished()) {
-            record.failed += 1;
-            // Counted by the walk already when it is over.
-            record.failures_before += u64::from(!open.run.over());
-        }
+        record.failed += self.runs.iter().filter(|made| !made.finished()).count() as u64;
         record
     }
 }
@@ -569,9 +586,8 @@ impl Store {
     }
 
     /// `s`'s run `task_id` is in `state` now, written in the caller's
-    /// transaction. With a task that can't be read (no `state`, or none a run
-    /// can have) it is Cancelled, `not accepted`, as such a task itself is
-    /// (`Store::fail_unreadable`), and so counts as failed.
+    /// transaction; no `state`, or none a run can have: its task can't be read
+    /// ([`Scheduled::lose`]).
     fn follow_run(&self, s: &mut Scheduled, task_id: &str, state: Option<&State>) -> Result<()> {
         let answer = match state {
             Some(state) if state.status == Status::Completed => self.answer_of(task_id)?,
@@ -579,9 +595,7 @@ impl Store {
         };
         let followed = state.map(|state| s.follow(task_id, state, answer.as_deref()));
         if !matches!(followed, Some(Ok(()))) {
-            let mut lost = State::new(Kind::Task);
-            lost.set(Reason::NotAccepted);
-            s.follow(task_id, &lost, None)?;
+            s.lose(task_id)?;
             let id = &s.record.id;
             eprintln!("atem runtime: schedule {id}: run {task_id}'s task doesn't read: failed");
         }

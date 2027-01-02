@@ -728,10 +728,9 @@ fn sc_a_host_that_pairs_again_keeps_its_schedules() {
             let [s] = &carried[..] else {
                 panic!("one: {carried:?}")
             };
-            assert_eq!((s.runs.len(), s.record.failed, s.failures()), (0, 1, 1));
+            assert_eq!((s.runs.len(), s.record.failed, s.failures()), (0, 1, 0));
             let record = ScheduleRecord {
                 failed: 0,
-                failures_before: 0,
                 ..s.record.clone()
             };
             assert_eq!(record, before.record);
