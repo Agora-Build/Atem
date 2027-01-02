@@ -142,6 +142,7 @@ by a `host_work_result` or an error (host-work-v1 §1, §7).
 | `work_interrupt` | `task_id`, `rollback`? | status | host-work-v1 §11.2; section 10 |
 | `work_resume`, `work_done` | `task_id`, `request_id` | status | Section 9 |
 | `activity_list` | `group_id`?, `after` | `activity` | Section 12 |
+| `schedule_list`, `schedule_get`, `schedule_put`, `schedule_act` | Section 16.5 | `schedules`, `schedule` | Section 16 |
 
 - **`target`** in a task and in a message is the host triple with either
   `session_id` and `process_gen` (one session, named directly) or
@@ -181,10 +182,10 @@ by a `host_work_result` or an error (host-work-v1 §1, §7).
   `task` plaintext (no `route_id` or `route_revision`) and its `complete`
   plaintext (gone). The device records Sent and Relayed itself.
 - **Features.** `work_interrupt`, `work_resume` and `work_done` belong to
-  `host.work`, `activity_list` to `host.activity`. Every paired host lists
-  both, with `host.reply`, `host.messages`, `host.attachments`,
-  `host.interrupt_rollback`, `host.native_mail`, `host.task_hints` and
-  `host.senders`.
+  `host.work`, `activity_list` to `host.activity`, the requests of section 16
+  to `host.schedules`. Every paired host lists all three, with `host.reply`,
+  `host.messages`, `host.attachments`, `host.interrupt_rollback`,
+  `host.native_mail`, `host.task_hints` and `host.senders`.
 
 ### 4.3 To the people in Astation
 
@@ -421,6 +422,7 @@ the whole picture of an item. Station keeps nothing.
 | `from` | `{sender, session?}`: the sender as a principal (`host:<host_id>`, `member:<device_id>`, `service:<id>`, `browser:<grant_id>`), and the sending session's id when a session sent it |
 | `to` | `{host_id, sessions?}`: the target host and, on that host, the agents the item reached; or `{"astation": true}` |
 | `status`, `reason`, `n` | The newest this host has; `n` is 0 before the target's first receipt (Sent, Relayed, or a Cancelled this host recorded itself) |
+| `schedule_id` | For a run only: the schedule that made it (section 16) |
 | `created_at`, `changed_at` | The item's created time and the time of its latest change on this host, in ms |
 
 - An entry holds no text, context or answer. An item sent to several hosts
@@ -454,7 +456,8 @@ quotas of the objects and mailboxes are unchanged (host-work-v1 §4, §11.5).
 
 The first two count what an agent sends with `atem message send`. A reply
 and an answer count nothing; nor do items from the owner's terminal, a
-member device, a service or a browser grant.
+member device, a service or a browser grant. Section 16.7 has the limits of
+schedules.
 
 ## 14. Commands on a host
 
@@ -466,6 +469,7 @@ member device, a service or a browser grant.
 | `atem message reply ID` | From the agent that got the item: a task's answer, or a message back |
 | `atem message cancel ID` | Cancels an item |
 | `atem message resume ID`, `atem message done ID` | Decide a task that is Paused with its turn over |
+| `atem schedule list`, `atem schedule end ID` | The host's schedules, and the end of one (section 16). From the owner's terminal only |
 | `atem message directory` | The hosts and repos of the sender's groups (from the device list and the repos documents, a repo as Git spells it) and the agents on this host; no other host's agents |
 
 `ID` is an item's id, or its first 8 or more characters when they match
@@ -506,4 +510,176 @@ found". A request on the wire always carries the whole id.
 **New**
 
 - `work_resume`, `work_done`; `activity_list`, `activity_changed`, feature `host.activity`; the `astation_message` hint.
+- Schedules (section 16): `schedule_list`, `schedule_get`, `schedule_put`, `schedule_act`, `schedule_changed`, feature `host.schedules`, an activity entry's `schedule_id`.
 - The eight statuses, the reasons of section 6, the receipt; the address and the `astation` target.
+
+## 16. Schedules
+
+A **schedule** makes the same task again and again: one in each interval,
+until its end. The host that runs the agent keeps it, so it goes on while
+every device of the owner is off. Each task it makes is a **run**: a task
+like any other (sections 1 to 13), but for what this section says. Agreed on
+2027-01-02; a host serves it once it lists `host.schedules`.
+
+### 16.1 Who, and for which agent
+
+- Only a member device holding `control` reads, makes or changes a schedule.
+  The owner's terminal on the host lists and ends them. Everyone else, an
+  agent, a service and a browser grant among them, is `forbidden`.
+- **The sender** of a schedule's runs is the member device whose
+  `schedule_put`, `resume` or `renew` the host accepted last. When the
+  committed device list no longer holds it with `control`, the schedule is
+  paused, `sender removed`. Any other member device may resume it, and is
+  the sender from then on.
+- **The agent.** A schedule is made for one live session. The host keeps
+  that session's folder and provider. A run goes to that session while it
+  lives, else to the live session of the same provider in the same folder
+  that started last. The folder's path never leaves the host.
+- A schedule never starts an agent.
+
+### 16.2 When a run is due
+
+- A schedule has a **start**, an interval (`every_ms`) and a length
+  (`length_ms`). It ends at its start plus its length. A run is due at the
+  start and after each interval from there, as long as that is before the end.
+- All times are the host's wall clock, and an interval is a fixed length: a
+  daily run moves by an hour when the clocks change. A due time that has come
+  doesn't come again when the clock is set back.
+- **A due run waits** until its agent could take a task now: a session
+  matches, none of section 6's reasons holds it back, and no other item waits
+  for that agent. Only then does the host make the task. Until then there is
+  no item, and the schedule says what it waits for.
+- **One at a time.** A run that is due while an earlier run of the schedule
+  isn't over (Delivered, Consumed, Working, or Paused with its turn alive) is
+  missed at once. So is a waiting run when the next one is due. A missed run
+  is not made up for: it is only counted.
+- After the host was off or started nothing, the latest due run waits as
+  above and the ones before it are missed.
+- **A paused schedule** has no due runs, and its end stays. Its waiting run
+  is missed. Once resumed, its next run is the next one due.
+
+### 16.3 A run
+
+- Its `task_id` and `workflow_id` are fresh UUID v4s the host makes; its
+  target is the session, named directly; its expiry is `run_ms` after it was
+  made. It carries no context, screenshot or mark.
+- It is over when it is finished, or Paused with its turn over. A person may
+  then Resume it or mark it Done as any task (section 9), but a resumed
+  run's expiry is `run_ms` after the resume. **When the schedule's next run is
+  made,** an earlier one still Paused is Cancelled, `no decision`.
+- No `task_status` hint goes for a run: the sender's devices follow the
+  schedule (16.5). The hints of an approval or a question are unchanged.
+- The schedule counts a run as **done** when it is Completed and as
+  **failed** when it is Cancelled, whatever the reason. Done, failed, missed,
+  and the one that isn't finished or still waits add up to the runs that were
+  due.
+
+### 16.4 Renewal and the end
+
+- A schedule **asks to be renewed** from some time before its end. It is part
+  of its state (`asks_renewal`): a device sees it whenever it next reads the
+  schedule. A paused schedule asks too.
+
+  | Length | Asks from |
+  |---|---|
+  | 14 days or more | 3 days before the end |
+  | 3 days or more | 1 day before the end |
+  | Less | When its last run would be due |
+
+- **`renew`** moves the end by the schedule's length. The due times go on as
+  they were, and a paused schedule stays paused. **`let_end`** only stops the
+  question: `renew` is allowed from the time above until the end, also after
+  `let_end` (`may_renew`).
+- **The end**, by its time or by `end`: no further run is due, and a waiting
+  one is missed. A run already made goes on. An ended schedule takes no
+  change; "start again" is a new schedule.
+
+### 16.5 Requests
+
+`session` messages as those of section 4.2, feature `host.schedules`.
+
+| Request | Fields | Answer |
+|---|---|---|
+| `schedule_list` | none | `{"kind":"schedules","schedules":[…]}`: every schedule the host has, in the order they were made |
+| `schedule_get` | `schedule_id` | `{"kind":"schedule","schedule":{…},"text":"…","runs":[…]}`: with its whole text and its last 50 runs, newest first |
+| `schedule_put` | `schedule_id`, `request_id`, `rev`, `text`, `run_ms`, `timing`?, `session`? | `{"kind":"schedule","schedule":{…}}` |
+| `schedule_act` | `schedule_id`, `request_id`, `rev`, `act` | The same |
+
+- **`schedule_put`** with `rev` 0 makes a schedule: `schedule_id` is a fresh
+  UUID v4, `session` (`{session_id, process_gen}`) the live session it is
+  for, and `timing` is there. With a schedule's `rev` it changes that one:
+  `session` is absent. Without `timing` its times stay; with it, the schedule
+  starts anew at the new start, and a waiting run is missed.
+- **`timing`** is `{every_ms, length_ms, first_at?}`. The start is `first_at`,
+  or the host's now without it. A change leaves a paused schedule paused.
+- **`act`** is `pause`, `resume`, `renew`, `let_end` or `end`.
+- **`rev`** is the one the device last read. Another one is `stale_target`:
+  the device reads the schedule again. So of two devices that answer one
+  question, the first counts.
+- **`request_id`** is a UUID v4. The one a schedule accepted last, sent again,
+  answers the schedule as it is and changes nothing.
+- Refusals: an unknown `schedule_id` is `forbidden`; a field outside 16.7, an
+  `act` its state doesn't allow (`renew` without `may_renew`, anything once
+  it ended) and a `session` that isn't live are `invalid_request`; no room is
+  `busy`.
+- **While attached:** after a `schedule_list`, the host sends that channel
+  `schedule_changed` for every later change of a schedule, as
+  `{"v":1,"op":"schedule_changed","id":<UUID v4>,"schedule":{…}}`. Any field
+  of 16.6 counts, the status, reason and answer of its `last` run included.
+  One that changed several times in one pass of the host comes once, as it
+  is. Nothing follows once the device no longer holds `control`.
+
+### 16.6 The schedule
+
+| Field | Rule |
+|---|---|
+| `schedule_id` | Its id |
+| `rev` | 1 at first; one more with each accepted change, and when the host itself pauses or ends it |
+| `sender` | `member:<device_id>` (16.1) |
+| `agent` | `{provider, cwd_label, session?}`: the first two as the session it was made for had them (session-v1 §4), and `{session_id, process_gen}` of the session a run would go to now; no `session` when none matches |
+| `text` | The first 256 bytes of its text, cut at a character |
+| `every_ms`, `length_ms`, `run_ms` | As set |
+| `starts_at`, `ends_at` | 16.2; `ends_at` moves with `renew` |
+| `state`, `reason`? | `active`, `paused` with `by owner` or `sender removed`, or `ended` |
+| `asks_renewal`, `may_renew` | `true` or `false` (16.4): it asks; `renew` is allowed |
+| `next_at`? | When the next run is due; absent when none is |
+| `waits`? | `{due_at, reason}` of a waiting run: a reason below but the last two |
+| `done`, `failed`, `missed` | 16.3, since it was made |
+| `failures` | How many runs in a row, the latest first, are over and not Completed. 0 once one is Completed. Missed runs don't count. A run that a person stopped (`interrupted`, `by sender`, `by owner`) neither counts nor sets it back to 0, also when it is Cancelled, `no decision`, later |
+| `last`? | The latest run made (below) |
+| `last_missed`? | `{due_at, reason}` of the latest missed run |
+
+**A run** in `last` and `runs` is `{task_id, due_at, status, reason?, at,
+answer?}`: the status, reason and time of its receipt (section 7), and the
+first 256 bytes of its answer's text. The whole answer is `reply_query`'s, by
+its `task_id`, for any member device holding `control`.
+
+| Reason a run waits or was missed | When |
+|---|---|
+| `no agent running` | No live session matches (16.1) |
+| `agent not ready`, `agent working` | As in section 6; `agent working` also while another item waits for that agent |
+| `host not ready` | The host was off, starts nothing yet, or is at a limit of section 13 |
+| `run not over` | An earlier run of the schedule wasn't over |
+| `by owner` | It waited when a person paused the schedule, ended it or started it anew |
+
+Otherwise a missed run has the reason it waited for last, also when the
+schedule was paused for `sender removed` or came to its end.
+
+### 16.7 Limits
+
+| Limit | Value |
+|---|---|
+| `text` | A task's: at most 17 KiB, not blank, no NUL; its rendered prompt at most 32,768 bytes |
+| `every_ms` | 1 hour to 30 days |
+| `length_ms` | 1 day to 90 days, and longer than `every_ms`, so that there are two runs |
+| `run_ms` | 1 minute to 24 hours |
+| `first_at` | Now to 30 days from now; up to 60 seconds in the past counts as now |
+| Schedules on a host | 20. A new one takes the place of the one that ended first; with 20 that haven't ended it is `busy` |
+| An ended schedule | Kept for 30 days |
+| Runs | The last 50 of a schedule. An older one leaves the activity list, and its answer goes |
+
+- A run is one of the host's unfinished items (section 13). The two limits on
+  what an agent sends don't count it.
+- A host that pairs again with the same account keeps its schedules and their
+  counts; the runs made before are no longer listed. With another account they
+  are gone.
