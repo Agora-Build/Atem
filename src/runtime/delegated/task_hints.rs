@@ -69,12 +69,14 @@ fn settled(state: &State) -> bool {
 }
 
 /// The sender device of a native's task: a native member's (`member:<id>`).
-/// None of a message: no hint tells of one.
+/// None of a message, nor of a schedule's run, which its sender's devices
+/// follow with the schedule (designs/messages-and-tasks.md §16.3): no hint
+/// tells of one.
 pub fn native_sender(record: &WorkRecord) -> Option<&str> {
     record
         .principal
         .strip_prefix("member:")
-        .filter(|_| record.state.kind == Kind::Task)
+        .filter(|_| record.state.kind == Kind::Task && record.run_of.is_none())
 }
 
 /// The `hint_id` a task being admitted gets: a fresh UUID v4 for a native's

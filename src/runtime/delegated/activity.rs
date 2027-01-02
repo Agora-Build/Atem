@@ -146,28 +146,30 @@ impl Store {
             .prepare_cached(REACHED)?
             .query_map([id], |r| r.get(0))?
             .collect::<rusqlite::Result<_>>()?;
-        Ok(built(
+        let entry = Entry::new(
+            seq,
             id,
-            Entry::new(
-                seq,
-                id,
-                r.state.kind,
-                r.group_id.as_deref(),
-                EntryFrom {
-                    sender: wire_sender(&r.principal, me),
-                    session: r.from_session.clone(),
-                },
-                EntryTo::Host {
-                    host_id: me.to_owned(),
-                    sessions,
-                },
-                r.state.status,
-                r.state.reason.clone(),
-                r.state.n,
-                r.created_at,
-                changed_ms,
-            ),
-        ))
+            r.state.kind,
+            r.group_id.as_deref(),
+            EntryFrom {
+                sender: wire_sender(&r.principal, me),
+                session: r.from_session.clone(),
+            },
+            EntryTo::Host {
+                host_id: me.to_owned(),
+                sessions,
+            },
+            r.state.status,
+            r.state.reason.clone(),
+            r.state.n,
+            r.created_at,
+            changed_ms,
+        );
+        let entry = entry.and_then(|entry| match &r.run_of {
+            Some(run) => entry.of_schedule(&run.schedule_id),
+            None => Ok(entry),
+        });
+        Ok(built(id, entry))
     }
 
     /// The entry of the item `id` this host sent, on `host` (`""`: the people

@@ -927,10 +927,17 @@ fn a_device_that_loses_control_leaves_its_command_to_the_others() {
             assert_eq!(error(&refused), NEEDS_CONTROL);
         }
 
+        // Time for the phone's stop to end it, had it counted.
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        let now = rig.bridge.commands.runs.get(&sid, &run).unwrap();
+        assert_eq!(now.state.as_str(), "running");
         let answer = a.stop(&mut rig, "tablet", &sid, &run);
-        assert_eq!(answer["run"]["state"], "running", "{answer}");
-        assert_eq!(answer["run"]["device_id"], "dev-phone");
-        let mut events = a.until(&mut rig, "tablet", &run, "stopped").await;
+        assert_eq!(answer["run"]["device_id"], "dev-phone", "{answer}");
+        // Over by the time of the answer, that tells it and no event does.
+        let mut events = match answer["run"]["state"].as_str() {
+            Some("stopped") => a.events(&mut rig),
+            _ => a.until(&mut rig, "tablet", &run, "stopped").await,
+        };
         a.set(&mut rig, "mac", false);
         events.extend(a.events(&mut rig));
         assert_eq!(switches(&events), [("tablet", false)]);
@@ -948,7 +955,8 @@ fn a_lost_connection_stops_nothing() {
         a.set(&mut rig, "mac", true);
         let sid = rig.sid.to_string();
         a.open(&mut rig, "phone", Some(&sid));
-        let command = a.command(&rig, "phone", "echo before; sleep 0.4; echo after");
+        let text = "echo before; until [ -e go ]; do sleep 0.05; done; echo after";
+        let command = a.command(&rig, "phone", text);
         let run = command.run_id.clone();
         let signed = a.sign_as("dev-phone", &command);
         a.send(&mut rig, "phone", &signed);
@@ -962,6 +970,7 @@ fn a_lost_connection_stops_nothing() {
         let runs = a.open(&mut rig, "phone-2", Some(&sid))["runs"].clone();
         assert_eq!(runs[0]["run_id"], *run);
         assert_eq!(runs[0]["state"], "running");
+        std::fs::write(rig.sessions[&rig.sid].cwd.join("go"), "").unwrap();
         a.until(&mut rig, "phone-2", &run, "exited").await;
         let read = a.output(&mut rig, "phone-2", &run, 0);
         assert_eq!(read["text"], "before\nafter\n");

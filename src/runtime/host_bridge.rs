@@ -4195,11 +4195,7 @@ impl HostBridge {
             session_id: sid.clone(),
             process_gen: session.process_gen.clone(),
             provider: session.provider.clone(),
-            cwd_label: session
-                .cwd
-                .file_name()
-                .map(|n| n.to_string_lossy().into_owned())
-                .unwrap_or_default(),
+            cwd_label: session.cwd_label(),
             // Claude (its chat adapter, or why it is off, says the rest);
             // Codex only with a chat adapter (Atem's Codex hooks on).
             chat: session.provider == Provider::Claude.as_str() || session.chat_offered,

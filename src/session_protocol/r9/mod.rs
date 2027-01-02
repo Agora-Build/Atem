@@ -1030,6 +1030,8 @@ impl R9Host {
                 // For a native member holding `manage`, asked on each request
                 // (designs/messages-and-tasks.md §12).
                 atem_client::session::items::ACTIVITY_FEATURE.to_owned(),
+                // For a native member holding `control` (§16 there).
+                atem_client::session::items::SCHEDULES_FEATURE.to_owned(),
                 atem_client::session::attachments::FEATURE.to_owned(),
                 // `host_launch`'s required `workspace`
                 // (designs/agent-workspaces.md §4): a client sends a launch
@@ -1156,6 +1158,22 @@ impl R9Host {
         let changed = atem_client::session::items::ActivityChanged {
             id: new_id(),
             entry,
+        };
+        self.seal_to(attachment, changed.to_json().to_string().as_bytes(), now);
+    }
+
+    /// `schedule_changed` on `attachment` (§16.5 there): what the runtime
+    /// sends there after an answered `schedule_list`. Nothing when the
+    /// attachment is gone.
+    pub fn schedule_changed(
+        &mut self,
+        attachment: &str,
+        schedule: atem_client::session::items::Schedule,
+        now: u64,
+    ) {
+        let changed = atem_client::session::items::ScheduleChanged {
+            id: new_id(),
+            schedule,
         };
         self.seal_to(attachment, changed.to_json().to_string().as_bytes(), now);
     }
@@ -2597,31 +2615,27 @@ impl R9Host {
             return Vec::new();
         }
         if family == "session" {
-            if matches!(
-                data.get("op").and_then(Value::as_str),
-                Some(
-                    "host_profiles"
-                        | "host_launch"
-                        | "host_launch_query"
-                        | "host_agent_options"
-                        | "host_launch_report"
-                        | "host_launch_sign_in"
-                        | "work_enqueue"
-                        | "message_publish"
-                        | "work_query"
-                        | "message_query"
-                        | "reply_query"
-                        | "work_cancel"
-                        | "work_interrupt"
-                        | "work_resume"
-                        | "work_done"
-                        | "activity_list"
-                        | "attachment_put"
-                        | "workspace_list"
-                        | "workspace_browse"
-                        | "workspace_delete"
+            let op = data.get("op").and_then(Value::as_str);
+            let item = op.is_some_and(atem_client::session::items::Request::is_op);
+            if item
+                || matches!(
+                    op,
+                    Some(
+                        "host_profiles"
+                            | "host_launch"
+                            | "host_launch_query"
+                            | "host_agent_options"
+                            | "host_launch_report"
+                            | "host_launch_sign_in"
+                            | "work_enqueue"
+                            | "reply_query"
+                            | "attachment_put"
+                            | "workspace_list"
+                            | "workspace_browse"
+                            | "workspace_delete"
+                    )
                 )
-            ) {
+            {
                 // Queued for the runtime; one the host can't take is `busy`
                 // (host-work v1 §7), never decoded or queued.
                 if !self.host_work_enabled || self.host_work_requests.len() >= 64 {
