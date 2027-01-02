@@ -556,6 +556,8 @@ fn needs_sessions(incoming: &Incoming) -> bool {
                 | ClientMsg::MessageStatus { .. }
                 | ClientMsg::MessageDecide { .. }
                 | ClientMsg::MessageDirectory
+                | ClientMsg::ScheduleList
+                | ClientMsg::ScheduleEnd { .. }
                 | ClientMsg::Caller
                 | ClientMsg::CredRequest { .. }
                 | ClientMsg::AstationOp {
@@ -808,6 +810,19 @@ impl Server {
                 Err(())
             }
         }
+    }
+
+    /// Whether the peer is the owner outside any session; another is refused.
+    fn owner_only(&self, client: u64, op: &str) -> bool {
+        let caller = self.session_or_owner(client, op);
+        if let Ok(Some(_)) = caller {
+            self.error(
+                client,
+                "only the owner does this, at a terminal outside any agent's session",
+                op,
+            );
+        }
+        matches!(caller, Ok(None))
     }
 
     fn detach(&mut self, sid: &SessionId) {
@@ -1706,6 +1721,34 @@ impl Server {
                 match result {
                     Ok(directory) => self.send(id, &RuntimeMsg::MessageDirectory { directory }),
                     Err(e) => self.error(id, e.to_string(), "message_directory"),
+                }
+            }
+            ClientMsg::ScheduleList => {
+                if !self.owner_only(id, "schedule_list") {
+                    return;
+                }
+                let result = self
+                    .bridge
+                    .as_mut()
+                    .ok_or_else(|| anyhow::anyhow!("session host unavailable"))
+                    .and_then(|b| b.schedules_here(&self.sessions));
+                match result {
+                    Ok(schedules) => self.send(id, &RuntimeMsg::Schedules { schedules }),
+                    Err(e) => self.error(id, e.to_string(), "schedule_list"),
+                }
+            }
+            ClientMsg::ScheduleEnd { id: schedule } => {
+                if !self.owner_only(id, "schedule_end") {
+                    return;
+                }
+                let result = self
+                    .bridge
+                    .as_mut()
+                    .ok_or_else(|| anyhow::anyhow!("session host unavailable"))
+                    .and_then(|b| b.end_schedule(&schedule));
+                match result {
+                    Ok(schedule_id) => self.send(id, &RuntimeMsg::ScheduleEnded { schedule_id }),
+                    Err(e) => self.error(id, e.to_string(), "schedule_end"),
                 }
             }
             ClientMsg::Stop { session_id } => {

@@ -91,6 +91,7 @@ when `AGORA_APP_ID` and `AGORA_APP_CERTIFICATE` are set. See
 | `atem repl` | A prompt that turns plain words into Atem commands (needs `ANTHROPIC_API_KEY`) |
 | `atem agent` | Start, open, list and stop agent sessions |
 | `atem message` | Send messages and tasks to agents |
+| `atem schedule` | List the tasks that repeat on this host, and end one |
 | `atem memory`, `atem skill`, `atem vault` | Facts, skills and notes that agents share. `atem memory list` also shows the rules from Astation |
 | `atem sync` | Sync memory and skills now |
 | `atem token` | Create and decode Agora RTC and RTM tokens |
@@ -207,6 +208,14 @@ people in Astation.
 A task completes when its agent's turn ends. A message or task never starts an
 agent. It waits for one, 24 hours at most, and a task still running then is
 stopped. More: [messages and tasks](designs/messages-and-tasks.md).
+
+A task can repeat: make a schedule for it in Astation. The host then gives its
+agent the task each time, also while your devices are off.
+
+```bash
+atem schedule list                   # this host's schedules
+atem schedule end <id>
+```
 
 ## Credentials
 

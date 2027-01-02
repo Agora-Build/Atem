@@ -112,6 +112,11 @@ pub enum Commands {
         #[command(subcommand)]
         command: MessageCommands,
     },
+    /// See and end this host's schedules, the tasks that repeat (made in Astation)
+    Schedule {
+        #[command(subcommand)]
+        command: ScheduleCommands,
+    },
     /// Manage Agora dev servers
     Serv {
         #[command(subcommand)]
@@ -339,6 +344,14 @@ pub enum MessageCommands {
     Done { id: String },
     /// Show this host's groups with their hosts and repos, and the agents on this host
     Directory,
+}
+
+#[derive(Subcommand)]
+pub enum ScheduleCommands {
+    /// List this host's schedules
+    List,
+    /// End a schedule (ID: its id, or the first 8 or more characters of it); a run already made goes on
+    End { id: String },
 }
 
 #[derive(Subcommand)]
@@ -1064,6 +1077,7 @@ pub async fn handle_cli_command(command: Commands) -> Result<()> {
             Ok(())
         }
         Commands::Message { command } => crate::runtime::commands::message(command).await,
+        Commands::Schedule { command } => crate::runtime::commands::schedule(command).await,
         Commands::Agent { agent_command } => match agent_command {
             AgentCommands::Launch {
                 group,

@@ -1,6 +1,6 @@
 //! `atem agent launch|attach|list|stop`: clients of the runtime (started on
 //! demand). Launch and attach open the frontend (src/tui/frontend.rs);
-//! list and stop print and exit.
+//! list and stop print and exit. So do `atem message` and `atem schedule`.
 
 use super::client::RuntimeClient;
 use super::collab::results::ReplyState;
@@ -8,7 +8,7 @@ use super::delegated::decisions::Decision;
 use super::protocol::{ClientMsg, LaunchEnv, RuntimeMsg, SessionSummary};
 use super::session_group::Caller;
 use anyhow::{Context, Result, anyhow, bail};
-use atem_client::session::items::{Entry, EntryTo, Kind, Reason};
+use atem_client::session::items::{Entry, EntryTo, Kind, Reason, Schedule, ScheduleState};
 use std::collections::BTreeMap;
 use std::io::IsTerminal;
 use std::path::Path;
@@ -272,6 +272,82 @@ fn host_lines(host: &super::collab::HostView) -> Vec<String> {
     let mut lines = vec![format!("  {place}: {}", host.state())];
     lines.extend(host.sessions.iter().map(|s| format!("    {s}")));
     lines
+}
+
+/// `atem schedule`: this host's schedules (designs/messages-and-tasks.md
+/// §16), at the owner's terminal.
+pub async fn schedule(command: crate::cli::ScheduleCommands) -> Result<()> {
+    use crate::cli::ScheduleCommands;
+    crate::auth::require_pairing("schedules")?;
+    let mut client = RuntimeClient::connect_existing().await?;
+    let request = match command {
+        ScheduleCommands::List => ClientMsg::ScheduleList,
+        ScheduleCommands::End { id } => ClientMsg::ScheduleEnd { id },
+    };
+    client.send(&request).await?;
+    let lines = reply(&mut client, request.op(), |m| match m {
+        RuntimeMsg::Schedules { schedules } if schedules.is_empty() => {
+            Some(vec!["No schedules on this host.".into()])
+        }
+        RuntimeMsg::Schedules { schedules } => {
+            Some(schedules.iter().flat_map(schedule_lines).collect())
+        }
+        RuntimeMsg::ScheduleEnded { schedule_id } => Some(vec![format!("{schedule_id}: ended")]),
+        _ => None,
+    })
+    .await?;
+    for line in lines {
+        println!("{line}");
+    }
+    Ok(())
+}
+
+/// What `atem schedule list` prints for `s`. Its text and its folder's name
+/// reach the terminal with their controls escaped.
+fn schedule_lines(s: &Schedule) -> Vec<String> {
+    let state = match s.state {
+        ScheduleState::Paused(why) => format!("paused ({})", why.as_text()),
+        state => state.as_str().to_owned(),
+    };
+    let asks = if s.asks_renewal {
+        ", asks to be renewed"
+    } else {
+        ""
+    };
+    let time = |ms: u64| crate::token::format_local_timestamp(ms / 1000).unwrap_or_default();
+    let mut lines = vec![
+        format!("{}  {state}{asks}", s.schedule_id),
+        format!(
+            "  {}",
+            escaped(s.text.trim().lines().next().unwrap_or_default())
+        ),
+        format!(
+            "  {} in {}, every {} until {}",
+            s.agent.provider,
+            escaped(&s.agent.cwd_label),
+            interval(s.every_ms),
+            time(s.ends_at)
+        ),
+    ];
+    if let Some(run) = s.waits {
+        let due = time(run.due_at);
+        lines.push(format!("  run due {due} waits: {}", run.reason.as_text()));
+    }
+    if let Some(at) = s.next_at {
+        lines.push(format!("  next run {}", time(at)));
+    }
+    let (done, failed, missed) = (s.done, s.failed, s.missed);
+    lines.push(format!("  {done} done, {failed} failed, {missed} missed"));
+    lines
+}
+
+/// A schedule's interval, an hour or more: `6h`, `1d 12h`.
+fn interval(ms: u64) -> String {
+    let (days, hours, minutes) = (ms / 86_400_000, ms / 3_600_000 % 24, ms / 60_000 % 60);
+    let parts = [(days, "d"), (hours, "h"), (minutes, "m")];
+    let parts = parts.iter().filter(|(n, _)| *n > 0);
+    let parts: Vec<String> = parts.map(|(n, unit)| format!("{n}{unit}")).collect();
+    parts.join(" ")
 }
 
 /// What `atem message directory` prints: each group with its hosts and

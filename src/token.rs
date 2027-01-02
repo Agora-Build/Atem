@@ -455,7 +455,7 @@ fn format_timestamp_impl(secs: u64) -> String {
 
 /// Format a unix timestamp in the system's local timezone.
 /// Returns `None` if libc's localtime_r fails (shouldn't happen).
-fn format_local_timestamp(secs: u64) -> Option<String> {
+pub(crate) fn format_local_timestamp(secs: u64) -> Option<String> {
     use std::ffi::CStr;
     let t: libc::time_t = secs as libc::time_t;
     let mut tm: libc::tm = unsafe { std::mem::zeroed() };

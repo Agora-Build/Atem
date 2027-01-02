@@ -140,6 +140,13 @@ pub enum ClientMsg {
         decision: super::delegated::decisions::Decision,
     },
     MessageDirectory,
+    /// This host's schedules, for the owner's terminal → `schedules`
+    ScheduleList,
+    /// Ends one, from the owner's terminal. `id`: a schedule's id, or a start
+    /// of it. → `schedule_ended`
+    ScheduleEnd {
+        id: String,
+    },
     Stop {
         session_id: String,
     },
@@ -248,6 +255,8 @@ impl ClientMsg {
             ClientMsg::MessageStatus { .. } => "message_status",
             ClientMsg::MessageDecide { .. } => "message_decide",
             ClientMsg::MessageDirectory => "message_directory",
+            ClientMsg::ScheduleList => "schedule_list",
+            ClientMsg::ScheduleEnd { .. } => "schedule_end",
             ClientMsg::Stop { .. } => "stop",
             ClientMsg::Reload => "reload",
             ClientMsg::CredLock => "cred_lock",
@@ -623,6 +632,12 @@ pub enum RuntimeMsg {
     },
     MessageDirectory {
         directory: super::collab::Directory,
+    },
+    Schedules {
+        schedules: Vec<atem_client::session::items::Schedule>,
+    },
+    ScheduleEnded {
+        schedule_id: String,
     },
     Detached {
         session_id: String,
