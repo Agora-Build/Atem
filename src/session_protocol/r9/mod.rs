@@ -2615,35 +2615,27 @@ impl R9Host {
             return Vec::new();
         }
         if family == "session" {
-            if matches!(
-                data.get("op").and_then(Value::as_str),
-                Some(
-                    "host_profiles"
-                        | "host_launch"
-                        | "host_launch_query"
-                        | "host_agent_options"
-                        | "host_launch_report"
-                        | "host_launch_sign_in"
-                        | "work_enqueue"
-                        | "message_publish"
-                        | "work_query"
-                        | "message_query"
-                        | "reply_query"
-                        | "work_cancel"
-                        | "work_interrupt"
-                        | "work_resume"
-                        | "work_done"
-                        | "activity_list"
-                        | "schedule_list"
-                        | "schedule_get"
-                        | "schedule_put"
-                        | "schedule_act"
-                        | "attachment_put"
-                        | "workspace_list"
-                        | "workspace_browse"
-                        | "workspace_delete"
+            let op = data.get("op").and_then(Value::as_str);
+            let item = op.is_some_and(atem_client::session::items::Request::is_op);
+            if item
+                || matches!(
+                    op,
+                    Some(
+                        "host_profiles"
+                            | "host_launch"
+                            | "host_launch_query"
+                            | "host_agent_options"
+                            | "host_launch_report"
+                            | "host_launch_sign_in"
+                            | "work_enqueue"
+                            | "reply_query"
+                            | "attachment_put"
+                            | "workspace_list"
+                            | "workspace_browse"
+                            | "workspace_delete"
+                    )
                 )
-            ) {
+            {
                 // Queued for the runtime; one the host can't take is `busy`
                 // (host-work v1 §7), never decoded or queued.
                 if !self.host_work_enabled || self.host_work_requests.len() >= 64 {

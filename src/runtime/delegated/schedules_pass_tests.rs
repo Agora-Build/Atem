@@ -176,7 +176,7 @@ fn sc_a_due_run_goes_to_its_agent_and_its_answer_is_told() {
         assert_ne!(r.task.task_id, r.task.workflow_id);
         run(&mut rig, &task, "SC_CHECK").await;
         passes(&mut rig, 1);
-        let answer = reply_text(ask(&mut rig, &s.phone, Q::Reply(&task)));
+        let answer = reply_text(ask(&mut rig, &s.mac, Q::Reply(&task)));
         let told = std::mem::take(&mut rig.bridge.work.schedules_sent);
         assert!(told.iter().all(|(attachment, _)| attachment == "att-asker"));
         for (at, (_, schedule)) in told.iter().enumerate().skip(1) {
@@ -194,7 +194,8 @@ fn sc_a_due_run_goes_to_its_agent_and_its_answer_is_told() {
         );
         assert_eq!(shown.answer(), Some(items::excerpt(&answer)));
         assert_eq!(last.next_at, Some(made.starts_at + 6 * HOUR));
-        assert_eq!(sc_list(&mut rig, &s.phone).unwrap(), [last.clone()]);
+        let listed = sc_list(&mut rig, &s.phone).unwrap();
+        assert_eq!(listed, std::slice::from_ref(last));
         assert_eq!(pd_store(&rig).task_hint_id(&task).unwrap(), None);
         // The whole of it, its runs newest first.
         let host = rig.bridge.work_host();
@@ -343,6 +344,49 @@ fn sc_the_first_of_two_answers_counts() {
     });
 }
 
+/// §16.5, §16.6: each accepted put and act is answered with a `rev` past the
+/// one it was sent with, also a put that changes nothing, and so is the last
+/// one sent again. What the time brings leaves the `rev` but for an end.
+#[test]
+fn sc_rev_rises_with_each_change() {
+    local_test(async |root| {
+        let (mut rig, s, _, _) = sc_rig(root).await;
+        let mut at = sc_new(&mut rig, &s.phone, "SC_REV");
+        let host = rig.bridge.work_host();
+        let id = at.schedule_id.clone();
+        let mut changes = |rig: &mut LocalRig, act: Option<ScheduleAct>| {
+            let request = match act {
+                Some(act) => {
+                    items::Request::schedule_act(&pd_id(), &host, &id, &pd_id(), at.rev, act)
+                }
+                None => sc_put(rig, &id, at.rev, "SC_REV", None, None),
+            };
+            let answer = sc_ask(rig, &s.phone, request.clone()).unwrap();
+            assert_eq!(answer.rev, at.rev + 1, "{act:?}");
+            assert_eq!(sc_ask(rig, &s.phone, request).unwrap().rev, answer.rev);
+            at = answer;
+        };
+        changes(&mut rig, None);
+        changes(&mut rig, None);
+        changes(&mut rig, Some(ScheduleAct::Pause));
+        changes(&mut rig, Some(ScheduleAct::Resume));
+        sc_hours(&mut rig, 54);
+        passes(&mut rig, 2);
+        assert_eq!(sc_kept(&rig).runs.len(), 1);
+        changes(&mut rig, Some(ScheduleAct::LetEnd));
+        changes(&mut rig, Some(ScheduleAct::Renew));
+        changes(&mut rig, None);
+        sc_hours(&mut rig, 72);
+        passes(&mut rig, 2);
+        let active = sc_list(&mut rig, &s.phone).unwrap().remove(0);
+        assert_eq!((active.state, active.rev), (ScheduleState::Active, 8));
+        sc_hours(&mut rig, 72);
+        passes(&mut rig, 2);
+        let ended = sc_list(&mut rig, &s.phone).unwrap().remove(0);
+        assert_eq!((ended.state, ended.rev), (ScheduleState::Ended, 9));
+    });
+}
+
 /// §16.2: a due run waits while its agent couldn't take a task, and nothing
 /// is made of it until then; the next one due takes its place.
 #[test]
@@ -488,6 +532,35 @@ fn sc_a_resumed_run_has_its_own_time_again() {
     });
 }
 
+/// §16.3: a person marks a run Done or cancels it as any task, and the
+/// schedule counts it so. A change of its text leaves its times.
+#[test]
+fn sc_a_person_decides_a_run() {
+    local_test(async |root| {
+        let (mut rig, s, _, _) = sc_rig(root).await;
+        let made = sc_new(&mut rig, &s.phone, "SC_DONE");
+        passes(&mut rig, 1);
+        let task = sc_task(&rig);
+        pd_interrupted(&mut rig, &task, "SC_DONE").await;
+        let done = pd_ask(&mut rig, &s.mac, &task, Decision::Done, &pd_id());
+        assert_eq!(status(done).to_string(), "completed");
+        let put = sc_put(&rig, &made.schedule_id, 1, "SC_CANCEL", None, None);
+        let changed = sc_ask(&mut rig, &s.mac, put).unwrap();
+        assert_eq!((changed.done, changed.rev), (1, 2));
+        assert_eq!(changed.sender, MAC);
+        assert_eq!(changed.next_at, Some(made.starts_at + 6 * HOUR));
+        sc_hours(&mut rig, 6);
+        passes(&mut rig, 1);
+        let task = sc_task(&rig);
+        pd_interrupted(&mut rig, &task, "SC_CANCEL").await;
+        let cancelled = pd_ask(&mut rig, &s.mac, &task, Decision::Cancel, &pd_id());
+        assert_eq!(status(cancelled).to_string(), "cancelled (by sender)");
+        passes(&mut rig, 1);
+        let s = sc_kept(&rig);
+        assert_eq!((s.record.done, s.record.failed, s.failures()), (1, 1, 0));
+    });
+}
+
 /// §16.1 "The agent": the session it was made for while it lives, else the
 /// one of its provider in its folder that started last, else none.
 #[test]
@@ -627,7 +700,7 @@ fn sc_a_host_that_pairs_again_keeps_its_schedules() {
             assert!(!rig.bridge.work_store_ready(&next));
             fail_replace_at(None);
             let old = Store::open(&root.join("runtime")).unwrap();
-            assert_eq!(old.schedules().unwrap(), [before.clone()]);
+            assert_eq!(old.schedules().unwrap(), std::slice::from_ref(&before));
             rig.bridge.work.store = Some(old);
             assert!(rig.bridge.work_store_ready(&next));
             let carried = pd_store(&rig).schedules().unwrap();
