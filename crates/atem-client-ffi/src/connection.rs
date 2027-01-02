@@ -47,6 +47,7 @@ use crate::error::{AtemError, Result};
 use crate::files::ChatFile;
 use crate::log::{MembershipLog, objects_of};
 use crate::provider::sign_request;
+use crate::schedules::{ScheduleAct, ScheduleSession, ScheduleTiming};
 use crate::types::{
     ApprovalChoice, ClientEvent, ClientIdentity, ConnectionState, Deliver, LastMessageInfo,
     LeaseInfo, LogHead, NextStep, Outgoing, PendingRecoveryInfo, PrincipalKind, SessionInfo,
@@ -1345,6 +1346,79 @@ impl ClientConnection {
         now_ms: u64,
     ) -> Result<Outgoing> {
         self.request(|a| a.send_activity_list(group_id.as_deref(), after, now_ms))
+    }
+
+    /// `schedule_list` (feature `host.schedules`;
+    /// designs/messages-and-tasks.md §16.5): every schedule of the host. It
+    /// and the three below need a native member holding `control`. Refused
+    /// (`Request` "host feature not available", nothing sealed) to a host
+    /// that doesn't list `host.schedules`. The answer, a `host_work_result`
+    /// with this request's `id` as `re`, arrives as a `session` `Family`
+    /// event (`item_result_read`: `ItemResult::Schedules`). Once one is
+    /// answered, the host's `schedule_changed` messages arrive on this
+    /// channel as `session` `Family` events too (`schedule_changed_read`).
+    /// Refusals arrive as `ClientEvent::Error` with `re` this `id`.
+    pub fn send_schedule_list(&self, now_ms: u64) -> Result<Outgoing> {
+        self.request(|a| a.send_schedule_list(now_ms))
+    }
+
+    /// `schedule_get` (§16.5): one schedule with its whole text and its last
+    /// runs. Sent and answered as `send_schedule_list`
+    /// (`ItemResult::Schedule` with its `detail`); an answer for another
+    /// schedule fails `on_frame` `malformed` and closes the channel.
+    pub fn send_schedule_get(&self, schedule_id: String, now_ms: u64) -> Result<Outgoing> {
+        self.request(|a| a.send_schedule_get(&schedule_id, now_ms))
+    }
+
+    /// `schedule_put` (§16.5). With `rev` 0 it makes a schedule:
+    /// `schedule_id` is a fresh UUID v4, `session` the live session it is
+    /// for, and `timing` is there. With the `rev` last read it changes that
+    /// schedule: without `session`, and its times stay without `timing`; with
+    /// it the schedule starts anew. `request_id` is a UUID v4 made once per
+    /// change: the same one sent again, on a new channel too, changes
+    /// nothing more. A field outside its limits (`schedule_limits`,
+    /// `schedule_text_ok`) is refused here, `Request` "invalid_request".
+    /// The answer is the schedule (`ItemResult::Schedule`); a `rev` that
+    /// isn't the schedule's any more is refused `stale_target`: read it
+    /// again.
+    #[allow(clippy::too_many_arguments)]
+    pub fn send_schedule_put(
+        &self,
+        schedule_id: String,
+        request_id: String,
+        rev: u64,
+        text: String,
+        run_ms: u64,
+        timing: Option<ScheduleTiming>,
+        session: Option<ScheduleSession>,
+        now_ms: u64,
+    ) -> Result<Outgoing> {
+        self.request(|a| {
+            a.send_schedule_put(
+                &schedule_id,
+                &request_id,
+                rev,
+                &text,
+                run_ms,
+                timing.map(Into::into),
+                session.map(Into::into),
+                now_ms,
+            )
+        })
+    }
+
+    /// `schedule_act` (§16.5): pauses, resumes, renews or ends the schedule,
+    /// or lets it end. `request_id`, `rev` and the answer are as
+    /// `send_schedule_put`'s.
+    pub fn send_schedule_act(
+        &self,
+        schedule_id: String,
+        request_id: String,
+        rev: u64,
+        act: ScheduleAct,
+        now_ms: u64,
+    ) -> Result<Outgoing> {
+        self.request(|a| a.send_schedule_act(&schedule_id, &request_id, rev, act.into(), now_ms))
     }
 
     /// `membership{entries}`: entries carried on the open channel (a new

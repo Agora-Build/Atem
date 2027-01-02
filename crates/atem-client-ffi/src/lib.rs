@@ -120,6 +120,11 @@
 //!   `send_work_cancel`, `send_work_query`, `send_message_query`,
 //!   `send_work_interrupt` and `send_activity_list` the others); the
 //!   `astation_message` hint is [`push`]'s;
+//! - [`schedules`]: schedules (designs/messages-and-tasks.md §16): a
+//!   schedule and its runs, and what a new one may hold
+//!   (`ClientConnection::send_schedule_list`, `send_schedule_get`,
+//!   `send_schedule_put` and `send_schedule_act` send the requests,
+//!   [`items`] reads their answers);
 //! - [`files`]: files in chat (session-v1 §6 "Files"): a file as its sender
 //!   describes it, its rules, a disk name made valid, and the limits
 //!   (`ClientConnection::send_file_open`, `send_file_put` and
@@ -192,6 +197,7 @@ pub mod provider;
 pub mod publish;
 pub mod push;
 pub mod rows;
+pub mod schedules;
 pub mod service;
 pub mod session_group;
 pub mod station;

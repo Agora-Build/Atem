@@ -145,6 +145,9 @@ fn entry_json(entry: &ActivityEntry) -> Value {
     if let Some(group) = &entry.group_id {
         out["group_id"] = json!(group);
     }
+    if let Some(schedule) = &entry.schedule_id {
+        out["schedule_id"] = json!(schedule);
+    }
     if let Some(session) = &entry.from.session {
         out["from"]["session"] = json!(session);
     }
@@ -531,7 +534,7 @@ fn every_request_reads_as_the_vectors_say() {
 #[test]
 fn every_entry_reads_as_the_vectors_say() {
     let file = vectors();
-    for case in cases(&file, "entries", 11) {
+    for case in cases(&file, "entries", 12) {
         let entry = activity_entry_read(case["entry"].to_string())
             .unwrap_or_else(|e| panic!("{}: {e:?}", case["name"]));
         assert_eq!(entry_json(&entry), case["entry"], "{}", case["name"]);
@@ -542,7 +545,7 @@ fn every_entry_reads_as_the_vectors_say() {
             );
         }
     }
-    for case in cases(&file, "entries_refused", 40) {
+    for case in cases(&file, "entries_refused", 44) {
         assert_eq!(
             refusal(activity_entry_read(case["entry"].to_string())),
             malformed(&case["why"]),
@@ -581,6 +584,8 @@ fn every_result_reads_as_the_vectors_say() {
                     case["name"]
                 );
             }
+            // Theirs are in `schedules-v1.json` (tests/schedules.rs).
+            other => panic!("{}: {other:?}", case["name"]),
         }
         // The message's `data` alone is no session message.
         assert_eq!(

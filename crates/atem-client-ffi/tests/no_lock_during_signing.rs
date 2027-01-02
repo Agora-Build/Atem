@@ -2044,6 +2044,277 @@ fn send_item_ops_through_the_binding() {
     assert!(!conn.is_closed());
 }
 
+/// `ClientConnection::send_schedule_list`, `send_schedule_get`,
+/// `send_schedule_put` and `send_schedule_act` (designs/messages-and-tasks.md
+/// §16; `host.schedules`) through the binding, the test host answering with
+/// what it was asked: refused without the feature, nothing sealed; checked
+/// as the host reads them before sealing; each answer a `host_work_result`
+/// read with `item_result_read`, and the `schedule_changed` after the list
+/// with `schedule_changed_read`; an answer for another schedule closes the
+/// channel.
+#[test]
+fn send_schedule_ops_through_the_binding() {
+    use atem_client::session::items::{
+        LiveSession, Response, ResultBody, SCHEDULES_FEATURE, Schedule, ScheduleAgent,
+        ScheduleAnswer, ScheduleChanged, ScheduleFields, ScheduleState as CoreState,
+    };
+    use atem_client_ffi::AtemError;
+    use atem_client_ffi::items::{ItemResult, item_result_read};
+    use atem_client_ffi::schedules::{
+        ScheduleAct, ScheduleDetail, ScheduleSession, ScheduleState, ScheduleTiming,
+        schedule_changed_read,
+    };
+    use atem_client_ffi::types::ClientEvent;
+    use serde_json::Value;
+    const SCHEDULE: &str = "aaaaaaaa-0000-4000-8000-0000000000a8";
+    const REQUEST: &str = "aaaaaaaa-0000-4000-8000-0000000000a3";
+    const ANSWER: &str = "aaaaaaaa-0000-4000-8000-0000000000a4";
+    const GENERATION: &str = "aaaaaaaa-0000-4000-8000-0000000000a5";
+    const TEXT: &str = "Run the tests and say what failed.";
+    const AT: u64 = 1_793_264_005_000;
+    const HOUR: u64 = 3_600_000;
+    const DAY: u64 = 24 * HOUR;
+    /// The schedule as a put asks for it, or as it stands.
+    fn schedule(data: &Value) -> Schedule {
+        let timing = &data["timing"];
+        let number = |v: &Value, or: u64| v.as_u64().unwrap_or(or);
+        let every_ms = number(&timing["every_ms"], DAY);
+        let length_ms = number(&timing["length_ms"], 14 * DAY);
+        let starts_at = number(&timing["first_at"], AT);
+        let ended = data["act"] == "end";
+        Schedule::new(ScheduleFields {
+            schedule_id: data["schedule_id"].as_str().unwrap_or(SCHEDULE).into(),
+            rev: number(&data["rev"], 0) + 1,
+            sender: "dev-phone".into(),
+            agent: ScheduleAgent {
+                provider: "claude".into(),
+                cwd_label: "Atem".into(),
+                session: data.get("session").map(|s| LiveSession {
+                    session_id: s["session_id"].as_str().unwrap().into(),
+                    process_gen: s["process_gen"].as_str().unwrap().into(),
+                }),
+            },
+            text: data["text"].as_str().unwrap_or(TEXT).into(),
+            every_ms,
+            length_ms,
+            run_ms: number(&data["run_ms"], HOUR),
+            starts_at,
+            ends_at: starts_at + length_ms,
+            state: if ended {
+                CoreState::Ended
+            } else {
+                CoreState::Active
+            },
+            asks_renewal: false,
+            may_renew: false,
+            next_at: (!ended).then_some(starts_at),
+            waits: None,
+            done: 0,
+            failed: 0,
+            missed: 0,
+            failures: 0,
+            last: None,
+            last_missed: None,
+        })
+        .unwrap()
+    }
+    fn serve(data: &Value, attachment_gen: &str, channel_id: &str) -> Vec<Value> {
+        let schedule = schedule(data);
+        let changed = ScheduleChanged {
+            id: ANSWER.into(),
+            schedule: schedule.clone(),
+        };
+        let listed = data["op"] == "schedule_list";
+        let result = match data["op"].as_str() {
+            Some("schedule_list") => ResultBody::Schedules(vec![schedule]),
+            Some("schedule_get") => {
+                let answer = ScheduleAnswer::whole(schedule, TEXT, Vec::new());
+                ResultBody::Schedule(Box::new(answer.unwrap()))
+            }
+            _ => ResultBody::Schedule(Box::new(ScheduleAnswer::new(schedule))),
+        };
+        let answer = Response {
+            id: ANSWER.into(),
+            re: data["id"].as_str().unwrap().into(),
+            host: serde_json::from_value(data["host"].clone()).unwrap(),
+            attachment_gen: attachment_gen.into(),
+            channel_id: channel_id.into(),
+            result,
+        };
+        let mut sent = vec![answer.to_json()];
+        sent.extend(listed.then(|| changed.to_json()));
+        sent
+    }
+    let attach = |listed: bool| {
+        let log = log_l();
+        let mut core = host_core();
+        if listed {
+            core.welcome_override = Some(|w| w.features.push(SCHEDULES_FEATURE.into()));
+            core.items = Some(serve);
+        }
+        let mut host = HostConn::new(&mut core);
+        let conn = phone();
+        let init = conn.start(log.clone(), 1_000).unwrap();
+        let accept = host.on_frame(&mut core, &init).frames.remove(0);
+        let finish = conn
+            .on_accept(accept, log.clone(), Prompting::new(), 1_000)
+            .unwrap();
+        let first = host.on_frame(&mut core, &finish).frames.remove(0);
+        conn.on_welcome(first, log, 1_000).unwrap();
+        (core, host, conn)
+    };
+    let request_refused = |e: AtemError| match e {
+        AtemError::Request { detail } => detail,
+        other => panic!("not a request refusal: {other:?}"),
+    };
+    let timing = ScheduleTiming {
+        every_ms: HOUR,
+        length_ms: DAY,
+        first_at: Some(AT + HOUR),
+    };
+    let session = ScheduleSession {
+        session_id: "ses-aaaaaaaaaaaa".into(),
+        process_gen: GENERATION.into(),
+    };
+
+    let (_, _, conn) = attach(false);
+    let put = |conn: &ClientConnection, id: &str, rev, timing, session| {
+        conn.send_schedule_put(
+            id.into(),
+            REQUEST.into(),
+            rev,
+            "Say hello.".into(),
+            2 * HOUR,
+            timing,
+            session,
+            1_000,
+        )
+    };
+    let act = |conn: &ClientConnection, rev, act| {
+        conn.send_schedule_act(SCHEDULE.into(), REQUEST.into(), rev, act, 1_000)
+    };
+    for refused in [
+        conn.send_schedule_list(1_000),
+        conn.send_schedule_get(SCHEDULE.into(), 1_000),
+        put(
+            &conn,
+            SCHEDULE,
+            0,
+            Some(timing.clone()),
+            Some(session.clone()),
+        ),
+        act(&conn, 1, ScheduleAct::Pause),
+    ] {
+        assert_eq!(
+            request_refused(refused.unwrap_err()),
+            "host feature not available"
+        );
+    }
+    assert!(!conn.is_closed());
+
+    let (mut core, mut host, conn) = attach(true);
+    // What the host's reader would refuse is refused before sealing.
+    let too_often = ScheduleTiming {
+        every_ms: HOUR - 1,
+        ..timing.clone()
+    };
+    for refused in [
+        conn.send_schedule_get("schedule-1".into(), 1_000),
+        put(&conn, SCHEDULE, 0, None, Some(session.clone())),
+        put(&conn, SCHEDULE, 0, Some(timing.clone()), None),
+        put(&conn, SCHEDULE, 0, Some(too_often), Some(session.clone())),
+        put(&conn, SCHEDULE, 1, None, Some(session.clone())),
+        act(&conn, 0, ScheduleAct::Pause),
+    ] {
+        assert_eq!(request_refused(refused.unwrap_err()), "invalid_request");
+    }
+    let mut exchange = |frame: Vec<u8>| -> Vec<(String, String)> {
+        host.on_frame(&mut core, &frame)
+            .frames
+            .into_iter()
+            .flat_map(|reply| conn.on_frame(reply, 1_000).unwrap())
+            .map(|event| match event {
+                ClientEvent::Family { op, json, .. } => (op.unwrap(), json),
+                other => panic!("a family event: {other:?}"),
+            })
+            .collect()
+    };
+    // The list, and the change the host sends after its answer.
+    let out = conn.send_schedule_list(1_000).unwrap();
+    let events = exchange(out.frame);
+    assert_eq!(events.len(), 2, "{events:?}");
+    assert_eq!(events[0].0, "host_work_result");
+    let answer = item_result_read(events[0].1.clone()).unwrap();
+    assert_eq!(answer.re, out.id);
+    let ItemResult::Schedules { schedules } = answer.result else {
+        panic!("the list's answer is the schedules");
+    };
+    assert_eq!(schedules.len(), 1);
+    assert_eq!(
+        (schedules[0].sender.as_str(), schedules[0].text.as_str()),
+        ("member:dev-phone", TEXT)
+    );
+    assert_eq!(events[1].0, "schedule_changed");
+    let changed = schedule_changed_read(events[1].1.clone()).unwrap();
+    assert_eq!(changed.schedule, schedules[0]);
+
+    let mut one = |out: atem_client_ffi::types::Outgoing| {
+        let events = exchange(out.frame);
+        assert_eq!(events.len(), 1, "{events:?}");
+        let answer = item_result_read(events[0].1.clone()).unwrap();
+        assert_eq!(answer.re, out.id);
+        match answer.result {
+            ItemResult::Schedule { schedule, detail } => (schedule, detail),
+            other => panic!("a schedule: {other:?}"),
+        }
+    };
+    let (got, detail) = one(conn.send_schedule_get(SCHEDULE.into(), 1_000).unwrap());
+    assert_eq!(got.schedule_id, SCHEDULE);
+    assert_eq!(
+        detail,
+        Some(ScheduleDetail {
+            text: TEXT.into(),
+            runs: Vec::new()
+        })
+    );
+    // A put as it was built: every argument reached the host.
+    let sent = put(
+        &conn,
+        SCHEDULE,
+        0,
+        Some(timing.clone()),
+        Some(session.clone()),
+    );
+    let (made, detail) = one(sent.unwrap());
+    assert_eq!((made.rev, made.text.as_str()), (1, "Say hello."));
+    assert_eq!(
+        (made.every_ms, made.length_ms, made.starts_at, made.run_ms),
+        (HOUR, DAY, AT + HOUR, 2 * HOUR)
+    );
+    assert_eq!((made.agent.session, detail), (Some(session), None));
+    let (changed, _) = one(put(&conn, SCHEDULE, 4, None, None).unwrap());
+    assert_eq!((changed.rev, changed.every_ms), (5, DAY));
+    for (name, state) in [
+        (ScheduleAct::Renew, ScheduleState::Active),
+        (ScheduleAct::End, ScheduleState::Ended),
+    ] {
+        let (now, _) = one(act(&conn, 5, name).unwrap());
+        assert_eq!((now.rev, now.state), (6, state));
+    }
+
+    let another: fn(&Value, &str, &str) -> Vec<Value> = |data, attachment_gen, channel_id| {
+        let mut data = data.clone();
+        data["schedule_id"] = Value::from(REQUEST);
+        serve(&data, attachment_gen, channel_id)
+    };
+    core.items = Some(another);
+    let out = conn.send_schedule_get(SCHEDULE.into(), 1_000).unwrap();
+    let reply = host.on_frame(&mut core, &out.frame).frames.remove(0);
+    let refused = conn.on_frame(reply, 1_000).unwrap_err();
+    assert_eq!(refused.to_string(), "malformed: unbound host work result");
+    assert!(conn.is_closed());
+}
+
 /// `ClientConnection::send_work_cancel`, `send_work_query`,
 /// `send_message_query` and `send_work_interrupt` (designs/messages-and-tasks.md
 /// §4.2, §9, §10; host-work-v1 §11.2) through the binding, the test host
