@@ -81,6 +81,7 @@ The repository is a Cargo workspace: the `atem` binary at the root and four libr
 | Hosting: `runtime.toml`, remote launch, tasks, messages, attachments | `src/runtime/host_work*.rs`, `host_attachments.rs`, `task_turns_bridge.rs` | `agent-hosting.md`, `protocol/atem-host-work-v1.md`, `task-results.md`, `task-delete.md` |
 | The owner's shell commands in a session's folder, from Astation | `src/runtime/command_{runs,session,switch,pass}.rs` | `agent-hosting.md` section 15, session-v1 R9.19 |
 | Delegated work, messages between hosts, mailboxes, control feeds | `src/runtime/delegated/`, `host_clock/` | `messages-and-tasks.md`, `offline-tasks.md`, `protocol/atem-host-work-v1.md` |
+| Schedules: a task that repeats (`atem schedule`) | `src/runtime/delegated/schedules*.rs` | `messages-and-tasks.md` section 16 |
 | Agent workspaces | `src/runtime/workspaces/`, `workspace_*.rs` | `agent-workspaces.md` |
 | Sign-in modes, models, the `credentials` launch mode | `src/runtime/{agent_auth*,sign_in,session_model*,cred_launch,worker_creds,key_proxy}.rs` | `agent-auth.md` |
 | Messages and tasks between agents (`atem message`) | `src/runtime/collab*.rs`, `delegated/{target,message_agents,send_plan,remote_*}.rs` | `messages-and-tasks.md` |
