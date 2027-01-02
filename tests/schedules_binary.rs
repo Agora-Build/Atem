@@ -234,13 +234,14 @@ fn a_schedule_gives_its_agent_a_run_in_each_interval() {
 
     // The next one, whose runtime crashes in its turn.
     rig.clock.advance(HOUR);
-    mac.close(&mut r);
-    let mut mac = rig.device(&mut r, MAC);
+    let made = told(&mut mac, &mut r, |s| s["last"]["task_id"] != first);
+    let second = made["last"]["task_id"].clone();
     let whole = mac.a.send_schedule_get(&id, client_ms()).unwrap();
     let whole = asked(&mut mac, &mut r, whole);
     let runs = whole["result"]["runs"].as_array().unwrap();
-    assert_eq!((runs.len(), &runs[1]["task_id"]), (2, &first), "{whole}");
-    let second = runs[0]["task_id"].clone();
+    let runs: Vec<_> = runs.iter().map(|run| &run["task_id"]).collect();
+    assert_eq!(runs, [&second, &first], "{whole}");
+    assert_eq!(whole["result"]["text"], text);
     support::within("the second prompt", || {
         input(&rig).matches(text).count() == 2
     });
