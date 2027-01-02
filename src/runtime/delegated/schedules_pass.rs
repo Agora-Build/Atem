@@ -9,6 +9,9 @@
 //! - **The requests** (§16.5) see every schedule as of their own time, and a
 //!   channel that had a `schedule_list` answered is told each later change
 //!   ([`HostBridge::tell_schedules`]).
+//! - **runtime.log** says each change a person or the host made of a schedule,
+//!   once it is stored: its id, what, and the device or why. Never its text,
+//!   its folder or an answer.
 //! - The schedules are held in memory and written through; after an error
 //!   they are read from the store again ([`HostBridge::with_schedules`]).
 use super::delegated_dispatch::Waits;
@@ -20,7 +23,7 @@ use crate::runtime::store_busy::store_busy;
 use atem_client::channel::Principal;
 use atem_client::session::items::{
     Aim, LiveSession, MAX_CWD_LABEL_BYTES, MAX_SCHEDULES, RunReason, Schedule, ScheduleAct,
-    ScheduleAgent, ScheduleAnswer, ScheduleFields, Target, Timing, cut, excerpt,
+    ScheduleAgent, ScheduleAnswer, ScheduleFields, ScheduleState, Target, Timing, cut, excerpt,
 };
 
 /// What a `schedule_put` or a `schedule_act` is about.
@@ -123,9 +126,17 @@ impl HostBridge {
             let gone = senders
                 .as_ref()
                 .is_some_and(|held| !held.contains(&s.record.principal()));
-            let over = s.over();
+            let (over, before) = (s.over(), s.record.state());
             if s.record.tick(now, over, gone) {
                 store.save_schedule(&s.record)?;
+            }
+            let after = s.record.state();
+            if after != before {
+                let why = match after {
+                    ScheduleState::Ended { .. } => "its time came",
+                    _ => "its sender was removed",
+                };
+                log_change(&s.record.id, after.as_str(), why);
             }
         }
         Ok(())
@@ -396,12 +407,13 @@ impl HostBridge {
                 Change::Again(at) => at,
                 Change::Of(at) => {
                     let record = &mut all[at].record;
-                    if record.ended_at.is_some() {
+                    if record.ended.is_some() {
                         return Ok(Err("invalid_request"));
                     }
                     record.change(by, text, run_ms, starts);
                     record.request_id = request_id.to_owned();
                     store.save_schedule(record)?;
+                    log_change(schedule_id, "changed", &format!("by {by}"));
                     at
                 }
                 Change::New => {
@@ -433,7 +445,7 @@ impl HostBridge {
                         ends_at: 0,
                         next: 0,
                         paused: None,
-                        ended_at: None,
+                        ended: None,
                         let_end: false,
                         waits: None,
                         done: 0,
@@ -446,6 +458,7 @@ impl HostBridge {
                     if !add_schedule(store, all, record)? {
                         return Ok(Err("busy"));
                     }
+                    log_change(schedule_id, "made", &format!("by {by}"));
                     all.len() - 1
                 }
             };
@@ -469,11 +482,19 @@ impl HostBridge {
                 Ok(Change::Again(at)) => at,
                 Ok(Change::Of(at)) => {
                     let record = &mut all[at].record;
-                    if !record.act(act, Some(by), now) {
+                    if !record.act(act, by, now) {
                         return Ok(Err("invalid_request"));
                     }
                     record.request_id = request_id.to_owned();
                     store.save_schedule(record)?;
+                    let what = match act {
+                        ScheduleAct::Pause => "paused",
+                        ScheduleAct::Resume => "resumed",
+                        ScheduleAct::Renew => "renewed",
+                        ScheduleAct::LetEnd => "let end",
+                        ScheduleAct::End => "ended",
+                    };
+                    log_change(schedule_id, what, &format!("by {by}"));
                     at
                 }
                 Ok(Change::New) => return Ok(Err("forbidden")),
@@ -532,8 +553,8 @@ impl HostBridge {
     pub(super) fn drop_ended_schedules(&mut self, now: u64) -> anyhow::Result<()> {
         self.with_schedules(|_, store, all| {
             let gone = |s: &Scheduled| {
-                let ended_at = s.record.ended_at;
-                ended_at.is_some_and(|at| now >= at.saturating_add(ENDED_MS))
+                let ended = s.record.ended.as_ref();
+                ended.is_some_and(|(at, _)| now >= at.saturating_add(ENDED_MS))
             };
             if all.iter().any(gone) {
                 let tx = store.immediate()?;
@@ -547,44 +568,24 @@ impl HostBridge {
         })
     }
 
-    /// `atem schedule list`, for the owner's terminal.
+    /// `atem schedule list`, for the owner's terminal: every schedule as the
+    /// last pass left it.
     pub fn schedules_here(
         &mut self,
         sessions: &BTreeMap<SessionId, BrokerSession>,
     ) -> anyhow::Result<Vec<Schedule>> {
-        self.schedules_at_terminal(|host, _, all, now| Ok(host.schedules_told(all, now, sessions)))
-    }
-
-    /// `atem schedule end`, from the owner's terminal: the schedule whose id
-    /// is `id` or starts with it (at least 8 characters). Its id.
-    pub fn end_schedule(&mut self, id: &str) -> anyhow::Result<String> {
-        self.schedules_at_terminal(|_, store, all, now| {
-            let ids = all.iter().map(|s| s.record.id.clone()).collect();
-            let id = crate::runtime::collab::schedule_id(ids, id)?;
-            let s = all.iter_mut().find(|s| s.record.id == id);
-            let s = s.expect("one of theirs");
-            if !s.record.act(ScheduleAct::End, None, now) {
-                anyhow::bail!("schedule {id} has ended already");
-            }
-            store.save_schedule(&s.record)?;
-            Ok(id)
-        })
-    }
-
-    fn schedules_at_terminal<T>(
-        &mut self,
-        f: impl FnOnce(&Self, &Store, &mut Vec<Scheduled>, u64) -> anyhow::Result<T>,
-    ) -> anyhow::Result<T> {
         self.work_config();
         if !self.work_store_ready(&self.work_host()) {
             anyhow::bail!("the store of this host's schedules is unavailable");
         }
         let now = host_now().wall_ms;
-        self.with_schedules(|host, store, all| {
-            host.settle_schedules(store, all, now)?;
-            f(host, store, all, now)
-        })
+        self.with_schedules(|host, _, all| Ok(host.schedules_told(all, now, sessions)))
     }
+}
+
+/// The runtime.log line of a change of schedule `id`.
+fn log_change(id: &str, what: &str, why: &str) {
+    eprintln!("atem runtime: schedule {id}: {what}, {why}");
 }
 
 /// `record` is the newest of `all`; with 20 there it takes the place of the
@@ -598,7 +599,7 @@ fn add_schedule(
     if all.len() >= MAX_SCHEDULES {
         let ended = all.iter().enumerate();
         let first = ended
-            .filter_map(|(at, s)| Some((s.record.ended_at?, at)))
+            .filter_map(|(at, s)| Some((s.record.ended.as_ref()?.0, at)))
             .min();
         let Some((_, at)) = first else {
             return Ok(false);

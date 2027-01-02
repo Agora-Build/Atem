@@ -21,7 +21,7 @@ use crate::runtime::collab::results;
 use crate::runtime::host_work::{State, Store, WorkRecord};
 use anyhow::{Result, anyhow};
 use atem_client::session::items::{
-    EVERY_MS, Kind, MAX_SCHEDULE_RUNS, PauseReason, Reason, Run, RunReason, ScheduleAct,
+    EVERY_MS, EndedBy, Kind, MAX_SCHEDULE_RUNS, PauseReason, Reason, Run, RunReason, ScheduleAct,
     ScheduleState, Status, Timing, Unmade,
 };
 use rusqlite::params;
@@ -92,6 +92,28 @@ mod paused {
     }
 }
 
+/// When and by what a schedule ended, in a record: the time and the text.
+mod ended {
+    use super::EndedBy;
+    use serde::{Deserialize, Deserializer, Serialize, Serializer, de::Error};
+
+    type Ended = Option<(u64, EndedBy)>;
+
+    pub fn serialize<S: Serializer>(ended: &Ended, s: S) -> Result<S::Ok, S::Error> {
+        let ended = ended.as_ref().map(|(at, by)| (at, by.to_text()));
+        ended.serialize(s)
+    }
+
+    pub fn deserialize<'d, D: Deserializer<'d>>(d: D) -> Result<Ended, D::Error> {
+        Option::<(u64, String)>::deserialize(d)?
+            .map(|(at, text)| {
+                let by = EndedBy::parse(&text).ok_or_else(|| D::Error::custom("ended"))?;
+                Ok((at, by))
+            })
+            .transpose()
+    }
+}
+
 /// A schedule as the host keeps it.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ScheduleRecord {
@@ -119,8 +141,9 @@ pub struct ScheduleRecord {
     pub next: u64,
     #[serde(with = "paused")]
     pub paused: Option<PauseReason>,
-    /// When it ended, by its time or by a person.
-    pub ended_at: Option<u64>,
+    /// When the host ended it, and what did.
+    #[serde(with = "ended")]
+    pub ended: Option<(u64, EndedBy)>,
     /// A person lets it end: it doesn't ask to be renewed.
     pub let_end: bool,
     /// The due run that waits for its agent.
@@ -149,8 +172,11 @@ impl ScheduleRecord {
     }
 
     pub fn state(&self) -> ScheduleState {
-        match (self.ended_at, self.paused) {
-            (Some(_), _) => ScheduleState::Ended,
+        match (&self.ended, self.paused) {
+            (Some((at, by)), _) => ScheduleState::Ended {
+                at: *at,
+                by: by.clone(),
+            },
             (None, Some(why)) => ScheduleState::Paused(why),
             (None, None) => ScheduleState::Active,
         }
@@ -185,7 +211,7 @@ impl ScheduleRecord {
     }
 
     pub fn may_renew(&self, now: u64) -> bool {
-        self.ended_at.is_none() && (self.asks_from()..self.ends_at).contains(&now)
+        self.ended.is_none() && (self.asks_from()..self.ends_at).contains(&now)
     }
 
     pub fn asks_renewal(&self, now: u64) -> bool {
@@ -227,7 +253,7 @@ impl ScheduleRecord {
     /// ([`Self::come_due`]), a pause when its sender may no longer send
     /// (`sender_gone`), its end. Whether it changed.
     pub fn tick(&mut self, now: u64, over: bool, sender_gone: bool) -> bool {
-        if self.ended_at.is_some() {
+        if self.ended.is_some() {
             return false;
         }
         let mut changed = self.come_due(now, over);
@@ -239,22 +265,22 @@ impl ScheduleRecord {
         }
         if now >= self.ends_at {
             self.miss(None);
-            self.ended_at = Some(now);
+            self.ended = Some((now, EndedBy::Time));
             self.rev += 1;
             changed = true;
         }
         changed
     }
 
-    /// A person's `act`, asked by the device `by` or at the host's terminal:
-    /// whether its state allows it. Ticked at `now` before.
-    pub fn act(&mut self, act: ScheduleAct, by: Option<&str>, now: u64) -> bool {
+    /// A person's `act`, from the device `by`: whether its state allows it.
+    /// Ticked at `now` before.
+    pub fn act(&mut self, act: ScheduleAct, by: &str, now: u64) -> bool {
         let allowed = match act {
             ScheduleAct::Pause => self.state() == ScheduleState::Active,
             ScheduleAct::Resume => matches!(self.state(), ScheduleState::Paused(_)),
             ScheduleAct::Renew => self.may_renew(now),
             ScheduleAct::LetEnd => self.asks_renewal(now),
-            ScheduleAct::End => self.ended_at.is_none(),
+            ScheduleAct::End => self.ended.is_none(),
         };
         if !allowed {
             return false;
@@ -277,10 +303,10 @@ impl ScheduleRecord {
             ScheduleAct::LetEnd => self.let_end = true,
             ScheduleAct::End => {
                 self.miss(Some(RunReason::ByOwner));
-                self.ended_at = Some(now);
+                self.ended = Some((now, EndedBy::Member(by.to_owned())));
             }
         }
-        if let (ScheduleAct::Resume | ScheduleAct::Renew, Some(by)) = (act, by) {
+        if matches!(act, ScheduleAct::Resume | ScheduleAct::Renew) {
             self.sender = by.to_owned();
         }
         self.rev += 1;

@@ -108,12 +108,22 @@ unit_enum! {
 }
 
 data_enum! {
+    /// What ended a schedule (§16.4).
+    pub enum ScheduleEndedBy {
+        /// Its end came.
+        Time,
+        /// That member device.
+        Member { device_id: String },
+    }
+}
+
+data_enum! {
     /// A schedule's state.
     pub enum ScheduleState {
         Active,
         Paused { reason: SchedulePauseReason },
-        /// For good.
-        Ended,
+        /// For good: when the host ended it (its clock, ms), and what did.
+        Ended { at: u64, by: ScheduleEndedBy },
     }
 }
 
@@ -329,7 +339,15 @@ pub(crate) fn schedule_info(schedule: &core::Schedule) -> ScheduleInfo {
                     core::PauseReason::SenderRemoved => SchedulePauseReason::SenderRemoved,
                 },
             },
-            core::ScheduleState::Ended => ScheduleState::Ended,
+            core::ScheduleState::Ended { at, by } => ScheduleState::Ended {
+                at: *at,
+                by: match by {
+                    core::EndedBy::Time => ScheduleEndedBy::Time,
+                    core::EndedBy::Member(device_id) => ScheduleEndedBy::Member {
+                        device_id: device_id.clone(),
+                    },
+                },
+            },
         },
         asks_renewal: *asks_renewal,
         may_renew: *may_renew,

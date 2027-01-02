@@ -2055,14 +2055,14 @@ fn send_item_ops_through_the_binding() {
 #[test]
 fn send_schedule_ops_through_the_binding() {
     use atem_client::session::items::{
-        LiveSession, Response, ResultBody, SCHEDULES_FEATURE, Schedule, ScheduleAgent,
+        EndedBy, LiveSession, Response, ResultBody, SCHEDULES_FEATURE, Schedule, ScheduleAgent,
         ScheduleAnswer, ScheduleChanged, ScheduleFields, ScheduleState as CoreState,
     };
     use atem_client_ffi::AtemError;
     use atem_client_ffi::items::{ItemResult, item_result_read};
     use atem_client_ffi::schedules::{
-        ScheduleAct, ScheduleDetail, ScheduleSession, ScheduleState, ScheduleTiming,
-        schedule_changed_read,
+        ScheduleAct, ScheduleDetail, ScheduleEndedBy, ScheduleSession, ScheduleState,
+        ScheduleTiming, schedule_changed_read,
     };
     use atem_client_ffi::types::ClientEvent;
     use serde_json::Value;
@@ -2101,7 +2101,8 @@ fn send_schedule_ops_through_the_binding() {
             starts_at,
             ends_at: starts_at + length_ms,
             state: if ended {
-                CoreState::Ended
+                let by = EndedBy::Member("dev-phone".into());
+                CoreState::Ended { at: AT, by }
             } else {
                 CoreState::Active
             },
@@ -2294,9 +2295,12 @@ fn send_schedule_ops_through_the_binding() {
     assert_eq!((made.agent.session, detail), (Some(session), None));
     let (changed, _) = one(put(&conn, SCHEDULE, 4, None, None).unwrap());
     assert_eq!((changed.rev, changed.every_ms), (5, DAY));
+    let by = ScheduleEndedBy::Member {
+        device_id: "dev-phone".into(),
+    };
     for (name, state) in [
         (ScheduleAct::Renew, ScheduleState::Active),
-        (ScheduleAct::End, ScheduleState::Ended),
+        (ScheduleAct::End, ScheduleState::Ended { at: AT, by }),
     ] {
         let (now, _) = one(act(&conn, 5, name).unwrap());
         assert_eq!((now.rev, now.state), (6, state));

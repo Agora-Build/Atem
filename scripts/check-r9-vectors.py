@@ -11939,6 +11939,12 @@ def excerpt_ok(text):
     return isinstance(text, str) and 1 <= len(text.encode()) <= MAX_EXCERPT_BYTES and _clean(text)
 
 
+def member_ok(principal):
+    """A member device's principal: `member:<device_id>`."""
+    form, _, device = principal.partition(":") if isinstance(principal, str) else ("", "", "")
+    return form == "member" and _opaque_id(device)
+
+
 def live_session_ok(value):
     return _item_members(value, ["session_id", "process_gen"]) is None and _session_id(value["session_id"]) and is_uuid(value["process_gen"], 4)
 
@@ -12026,14 +12032,15 @@ def schedule_why(value):
     §16.1 to §16.4 have it, `reason` only beside `paused`, `next_at` and
     `waits` only while `active` (a paused one has no due runs, an ended one
     none), `asks_renewal` only when `renew` is allowed, and that never once
-    it ended."""
+    it ended; `ended`, `{at, by}`, exactly once it did, `by` `time` or the
+    member device that ended it."""
     why = _item_members(
         value,
         [
             "schedule_id", "rev", "sender", "agent", "text", "every_ms", "length_ms", "run_ms", "starts_at", "ends_at",
             "state", "asks_renewal", "may_renew", "done", "failed", "missed", "failures",
         ],
-        ["reason", "next_at", "waits", "last", "last_missed"],
+        ["reason", "ended", "next_at", "waits", "last", "last_missed"],
     )
     if why:
         return why
@@ -12049,8 +12056,7 @@ def schedule_why(value):
         return "schedule_id"
     if not safe_int(value["rev"], 1):
         return "rev"
-    form, _, device = value["sender"].partition(":") if isinstance(value["sender"], str) else ("", "", "")
-    if form != "member" or not _opaque_id(device):
+    if not member_ok(value["sender"]):
         return "sender"
     if not excerpt_ok(value["text"]):
         return "text"
@@ -12070,6 +12076,12 @@ def schedule_why(value):
         return "state"
     if ("reason" in value) != (state == "paused") or value.get("reason", "by owner") not in SCHEDULE_PAUSED_FOR:
         return "reason"
+    if ("ended" in value) != (state == "ended"):
+        return "ended"
+    if state == "ended":
+        ended = value["ended"]
+        if _item_members(ended, ["at", "by"]) or not safe_int(ended["at"]) or not (ended["by"] == "time" or member_ok(ended["by"])):
+            return "ended"
     for key in ("asks_renewal", "may_renew"):
         if type(value[key]) is not bool:
             return key
@@ -12183,6 +12195,7 @@ def check_schedules(file, data, report):
     with report.case(file, "schedules: coverage") as case:
         read = [c["schedule"] for c in data["schedules"]]
         case.equal({(v["state"], v.get("reason")) for v in read}, {("active", None), ("paused", "by owner"), ("paused", "sender removed"), ("ended", None)}, "each state")
+        case.equal({v["ended"]["by"].partition(":")[0] for v in read if "ended" in v}, {"time", "member"}, "ended by its time and by a member device")
         case.equal({(v["asks_renewal"], v["may_renew"]) for v in read}, {(False, False), (False, True), (True, True)}, "asking, let end, and neither")
         for key in ("every_ms", "length_ms", "run_ms"):
             want = {"every_ms": {HOUR_MS, 30 * DAY_MS}, "length_ms": {DAY_MS, 90 * DAY_MS}, "run_ms": {MINUTE_MS, DAY_MS}}[key]

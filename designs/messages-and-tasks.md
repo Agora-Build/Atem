@@ -469,7 +469,7 @@ schedules.
 | `atem message reply ID` | From the agent that got the item: a task's answer, or a message back |
 | `atem message cancel ID` | Cancels an item |
 | `atem message resume ID`, `atem message done ID` | Decide a task that is Paused with its turn over |
-| `atem schedule list`, `atem schedule end ID` | The host's schedules, and the end of one (section 16). From the owner's terminal only |
+| `atem schedule list` | The host's schedules (section 16). From the owner's terminal only |
 | `atem message directory` | The hosts and repos of the sender's groups (from the device list and the repos documents, a repo as Git spells it) and the agents on this host; no other host's agents |
 
 `ID` is an item's id, or its first 8 or more characters when they match
@@ -523,9 +523,10 @@ like any other (sections 1 to 13), but for what this section says. Agreed on
 
 ### 16.1 Who, and for which agent
 
-- Only a member device holding `control` reads, makes or changes a schedule.
-  The owner's terminal on the host lists and ends them. Everyone else, an
-  agent, a service and a browser grant among them, is `forbidden`.
+- Only a member device holding `control` reads, makes, changes or ends a
+  schedule. The owner's terminal on the host lists them and changes nothing.
+  Everyone else, an agent, a service and a browser grant among them, is
+  `forbidden`.
 - **The sender** of a schedule's runs is the member device whose
   `schedule_put`, `resume` or `renew` the host accepted last. When the
   committed device list no longer holds it with `control`, the schedule is
@@ -591,9 +592,10 @@ like any other (sections 1 to 13), but for what this section says. Agreed on
   they were, and a paused schedule stays paused. **`let_end`** only stops the
   question: `renew` is allowed from the time above until the end, also after
   `let_end` (`may_renew`).
-- **The end**, by its time or by `end`: no further run is due, and a waiting
-  one is missed. A run already made goes on. An ended schedule takes no
-  change; "start again" is a new schedule.
+- **The end**, by its time or by a member device's `end`: no further run is
+  due, and a waiting one is missed. A run already made goes on. An ended
+  schedule takes no change; "start again" is a new schedule. It says when the
+  host ended it and what did (`ended`, 16.6).
 
 ### 16.5 Requests
 
@@ -645,6 +647,7 @@ like any other (sections 1 to 13), but for what this section says. Agreed on
 | `every_ms`, `length_ms`, `run_ms` | As set |
 | `starts_at`, `ends_at` | 16.2; `ends_at` moves with `renew` |
 | `state`, `reason`? | `active`, `paused` with `by owner` or `sender removed`, or `ended` |
+| `ended`? | `{at, by}`, there exactly when `state` is `ended`. `at`: when the host ended it, later than `ends_at` if the host was off then. `by`: `time` (its end came) or `member:<device_id>` (that device's `end`) |
 | `asks_renewal`, `may_renew` | `true` or `false` (16.4): it asks; `renew` is allowed |
 | `next_at`? | When the next run is due; absent when none is |
 | `waits`? | `{due_at, reason}` of a waiting run: a reason below but the last two |

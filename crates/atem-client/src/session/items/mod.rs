@@ -43,10 +43,11 @@ pub use requests::{
     MESSAGES_FEATURE, Request, Response, ResultBody,
 };
 pub use schedule::{
-    EVERY_MS, LENGTH_MS, LiveSession, MAX_CWD_LABEL_BYTES, MAX_EXCERPT_BYTES, MAX_SCHEDULE_RUNS,
-    MAX_SCHEDULES, MAX_START_AHEAD_MS, PauseReason, RUN_MS, Run, RunReason, SCHEDULES_FEATURE,
-    START_LATE_MS, Schedule, ScheduleAct, ScheduleAgent, ScheduleAnswer, ScheduleChanged,
-    ScheduleFields, ScheduleState, Timing, Unmade, cut, excerpt, list_ok, schedule_text_ok,
+    EVERY_MS, EndedBy, LENGTH_MS, LiveSession, MAX_CWD_LABEL_BYTES, MAX_EXCERPT_BYTES,
+    MAX_SCHEDULE_RUNS, MAX_SCHEDULES, MAX_START_AHEAD_MS, PauseReason, RUN_MS, Run, RunReason,
+    SCHEDULES_FEATURE, START_LATE_MS, Schedule, ScheduleAct, ScheduleAgent, ScheduleAnswer,
+    ScheduleChanged, ScheduleFields, ScheduleState, Timing, Unmade, cut, excerpt, list_ok,
+    schedule_text_ok,
 };
 pub use target::{Aim, Target};
 

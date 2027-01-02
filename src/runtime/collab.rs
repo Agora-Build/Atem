@@ -916,42 +916,21 @@ pub(super) fn unfinished(db: &rusqlite::Connection) -> Result<Vec<(Sent, String)
 /// (at least 8 characters; designs/messages-and-tasks.md §14): one it sent,
 /// or one it runs.
 pub(super) fn item_id(db: &rusqlite::Connection, id: &str) -> Result<String> {
-    let start = id_start(id, "an item")?;
+    if id.len() < 8 || !id.bytes().all(|b| b.is_ascii_hexdigit() || b == b'-') {
+        bail!("an ID is an item's id, or its first 8 or more characters");
+    }
+    let start = id.to_ascii_lowercase();
     let mut q = db.prepare(
         "SELECT id FROM outbox WHERE id>=?1 AND id<?2
         UNION SELECT id FROM work WHERE id>=?1 AND id<?2 ORDER BY 1 LIMIT 9",
     )?;
-    let found = q
+    let mut found: Vec<String> = q
         .query_map([&start, &format!("{start}~")], |r| r.get(0))?
         .collect::<rusqlite::Result<_>>()?;
-    the_one(id, "items", found)
-}
-
-/// The id of the one schedule of `ids` that is `id` or starts with it, as an
-/// item's ([`item_id`]).
-pub(super) fn schedule_id(mut ids: Vec<String>, id: &str) -> Result<String> {
-    let start = id_start(id, "a schedule")?;
-    ids.retain(|known| known.starts_with(&start));
-    the_one(id, "schedules", ids)
-}
-
-/// The start of an id that a typed `id` is, `of` what it names.
-fn id_start(id: &str, of: &str) -> Result<String> {
-    if id.len() < 8 || !id.bytes().all(|b| b.is_ascii_hexdigit() || b == b'-') {
-        bail!("an ID is {of}'s id, or its first 8 or more characters");
-    }
-    Ok(id.to_ascii_lowercase())
-}
-
-/// The one id `found` for the typed `id`.
-fn the_one(id: &str, several: &str, mut found: Vec<String>) -> Result<String> {
     match found.len() {
         0 => bail!("not found: {id}"),
         1 => Ok(found.remove(0)),
-        _ => bail!(
-            "{id} is the start of several {several}: {}",
-            found.join(", ")
-        ),
+        _ => bail!("{id} is the start of several items: {}", found.join(", ")),
     }
 }
 

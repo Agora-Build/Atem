@@ -10,9 +10,9 @@ use atem_client_ffi::items::{
     item_status_info,
 };
 use atem_client_ffi::schedules::{
-    ScheduleDueRun, ScheduleInfo, ScheduleLimits, SchedulePauseReason, ScheduleRun,
-    ScheduleRunReason, ScheduleState, schedule_changed_read, schedule_limits, schedule_read,
-    schedule_text_ok,
+    ScheduleDueRun, ScheduleEndedBy, ScheduleInfo, ScheduleLimits, SchedulePauseReason,
+    ScheduleRun, ScheduleRunReason, ScheduleState, schedule_changed_read, schedule_limits,
+    schedule_read, schedule_text_ok,
 };
 use serde_json::{Value, json};
 
@@ -110,7 +110,14 @@ fn schedule_json(s: &ScheduleInfo) -> Value {
             });
             "paused"
         }
-        ScheduleState::Ended => "ended",
+        ScheduleState::Ended { at, by } => {
+            let by = match by {
+                ScheduleEndedBy::Time => "time".to_owned(),
+                ScheduleEndedBy::Member { device_id } => format!("member:{device_id}"),
+            };
+            out["ended"] = json!({"at": at, "by": by});
+            "ended"
+        }
     });
     if let Some(at) = s.next_at {
         out["next_at"] = json!(at);
@@ -130,12 +137,12 @@ fn schedule_json(s: &ScheduleInfo) -> Value {
 #[test]
 fn every_schedule_reads_as_the_vectors_say() {
     let file = vectors();
-    for case in cases(&file, "schedules", 16) {
+    for case in cases(&file, "schedules", 17) {
         let read = schedule_read(case["schedule"].to_string())
             .unwrap_or_else(|e| panic!("{}: {e:?}", case["name"]));
         assert_eq!(schedule_json(&read), case["schedule"], "{}", case["name"]);
     }
-    for case in cases(&file, "schedules_refused", 67) {
+    for case in cases(&file, "schedules_refused", 82) {
         assert_eq!(
             refusal(schedule_read(case["schedule"].to_string())),
             malformed(&case["why"]),
@@ -245,7 +252,7 @@ fn every_result_reads_as_the_vectors_say() {
 #[test]
 fn every_schedule_changed_reads_as_the_vectors_say() {
     let file = vectors();
-    for case in cases(&file, "schedule_changed", 4) {
+    for case in cases(&file, "schedule_changed", 5) {
         let data = &case["message"]["data"];
         let changed = schedule_changed_read(case["message"].to_string())
             .unwrap_or_else(|e| panic!("{}: {e:?}", case["name"]));
