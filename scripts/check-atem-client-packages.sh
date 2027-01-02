@@ -40,6 +40,7 @@ VECTORS="$ROOT/designs/protocol/fixtures/r9-vectors-pairing.json"
 SHIPPED_VECTORS=(
   host-work/requests-v1.json:host-work-requests-v1.json
   host-work/items-v1.json:host-work-items-v1.json
+  host-work/schedules-v1.json:host-work-schedules-v1.json
   groups/group-repos-v1.json:groups-group-repos-v1.json
   rows/rows-v1.json:rows-rows-v1.json
   session/descriptors-v1.json:session-descriptors-v1.json

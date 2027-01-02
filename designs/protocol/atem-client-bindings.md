@@ -71,6 +71,7 @@ session feature `chat.task_turns` (`revision::CHAT_TASK_TURNS`, below).
 | `host.reply` | `reply_query` | [Host work](atem-host-work-v1.md#reply) |
 | `host.messages` | `message_publish`, `message_query` | [Messages and tasks](../messages-and-tasks.md) |
 | `host.activity` | `activity_list`, and the host's `activity_changed` after it | [Messages and tasks §12](../messages-and-tasks.md#12-the-activity-list) |
+| `host.schedules` | `schedule_list`, and the host's `schedule_changed` after it, `schedule_get`, `schedule_put`, `schedule_act` ("Schedules" below): a native member's that holds `control` | [Messages and tasks §16](../messages-and-tasks.md#16-schedules) |
 | `host.workspaces` (listed with hosting on) | `workspace_list`, `workspace_browse`, `workspace_delete`, and `host_launch` (its required `workspace`: the core sends it only with this feature listed) | [Host work §3](atem-host-work-v1.md#workspaces-hostworkspaces) |
 | `host.attachments` | `attachment_put` | [Host work](atem-host-work-v1.md#6-attachments-and-mark) |
 | `host.agent_options` (listed with hosting on) | `host_agent_options`, `host_launch_report`, `host_launch_sign_in`, and `host_launch`'s optional `auth` and `model` (sent only with `host.workspaces` listed too). A `launch_report` answers both the report request and a sign-in action of the same `request_id`. A report's `refusal` is a string the core reads (`host_work_result_answers` refuses an unknown one): `settings_args` (Claude Code's arguments pass `--settings`, any mode: Atem passes it its own settings file; a profile passing one doesn't load, so it comes from the environment's `CLAUDE_CLI_ARGS`) is apart from `settings_key` (a key found in settings), and `codex_args` (Codex's `credentials` mode: its arguments, `CODEX_CLI_ARGS`, would take it past the key proxy) apart from both: match the code, never the detail's text; a Codex profile may list `credentials` (its OpenAI key through the key proxy); conformance: every `launch_report` result of `requests-v1.json` read as the core reads it | [Host work §3](atem-host-work-v1.md#sign-in-modes-and-models-hostagent_options), [agent-auth](../agent-auth.md) |
@@ -122,7 +123,8 @@ A service needs the scoped `launch`, `message` or `notify` ops signed in its gra
 Every production SDK artifact includes these files, each listed in its SHA-256
 manifest (`atem-client-<version>-` before each name):
 `host-work-requests-v1.json`, `host-work-items-v1.json` (the items,
-designs/messages-and-tasks.md), `groups-group-repos-v1.json` (the field seal
+designs/messages-and-tasks.md), `host-work-schedules-v1.json` (schedules,
+§16 there), `groups-group-repos-v1.json` (the field seal
 and a group's repos document, designs/groups.md §3), `rows-rows-v1.json`
 (memory, skill and vault rows, designs/memory-and-vault-scopes.md),
 `session-descriptors-v1.json`, `session-submit-v1.json`,
@@ -414,6 +416,7 @@ approval_seen / revoke_grant / send_membership / terminal_subscribe /
 chat_open / send_host_enc_key_new /
 send_file_open / send_file_put / send_file_drop / send_file_get /
 send_work_resume / send_work_done / send_activity_list /
+send_schedule_list / send_schedule_get / send_schedule_put / send_schedule_act /
 send_cred_requests / send_cred_answer / send_host_lock / send_unlock_begin
                                         → Outgoing{id, frame}   send; replies carry re = id
 send_json(message_json, now)            → frame                 send (other terminal-v1/chat-v1 messages)
@@ -2235,10 +2238,10 @@ way. In every package (UniFFI and WASM). Vectors
 | `ClientConnection::send_work_query(task_id, now)`, `send_message_query(message_id, now)` | → `Outgoing{id, frame}`: a task's status, a message's status (§4.2). Only to a host listing `host.work`; `host.messages` for a message's. Answered as a cancel is; a message to `astation` a member device reads comes with its `content` (§4.3); its id is its activity entry's (`to` `Astation`) or the hint's |
 | `ClientConnection::send_work_interrupt(task_id, rollback_task_id, now)` | → `Outgoing{id, frame}`: interrupt a task's running turn (host-work-v1 §11.2), answered with the task's status. Only to a host listing `host.work`. With `rollback_task_id`, a fresh UUID v4 other than `task_id`, the host also queues a rollback task under that id (follow it with `send_work_query`); that form goes only to a host listing `host.interrupt_rollback` too |
 | `ClientConnection::send_activity_list(group_id, after, now)` | → `Outgoing{id, frame}`: the host's activity entries with `seq` above `after` (0 for the start), of one group with `group_id`, at most 64 a page (§12). Only to a host listing `host.activity` |
-| `item_result_read(message_json)` | the answer to one of the eight, a `session` `Family` event with `op` `host_work_result` (its `json`, the whole session message): `ItemResultMessage{id, re, result}`, `result` an `ItemResult` `Item{item}` or `Activity{page}` (`ActivityPage{entries, next, more}`: ask again with `next` as `after` while `more`) |
+| `item_result_read(message_json)` | the answer to one of the eight, a `session` `Family` event with `op` `host_work_result` (its `json`, the whole session message): `ItemResultMessage{id, re, result}`, `result` an `ItemResult` `Item{item}` or `Activity{page}` (`ActivityPage{entries, next, more}`: ask again with `next` as `after` while `more`). Its other two are a schedule's ("Schedules" below) |
 | `activity_changed_read(message_json)` | after an answered `activity_list`, each change arrives on that channel as a `session` `Family` event with `op` `activity_changed`: `ActivityChangedMessage{id, entry}`. The app gets every `activity_changed` the host sends on that channel: the host decides which changes follow (the channel's latest answered `activity_list`), and the bindings filter none by group |
-| `activity_entry_read(entry_json)` | one entry (§12), `ActivityEntry{seq, id, kind, group_id, from, to, status, reason, n, created_at, changed_at}`: `from` an `ActivityFrom{sender, session}`, `to` an `ActivityTo` `Host{host_id, sessions}` or `Astation`; any of the eight statuses, `n` 0 before the target's first receipt (`sent`, `relayed`, or a `cancelled` the host recorded itself), else from 1; no text, context or answer |
-| `item_request_check(message_json)`, `item_request_available(message_json, features)`, `item_result_answers(request_json, result_json)` | the checks the connection applies, for a message an app holds: the eight requests' strict reader (nothing returned; one it refuses is `Invalid{malformed}` with why as its `detail`), its feature check (a `work_interrupt` with `rollback` needs `host.interrupt_rollback` beside `host.work`), and whether a result answers a request: the status of the item it names, a task's for a decision, a `work_query` and a `work_interrupt` (never the rollback task's), a task's or a message's for a `work_cancel`, a message's for a `message_publish` and a `message_query`, which alone may come with the message's content (not the channel binding, which only the connection has). Each takes the whole session message |
+| `activity_entry_read(entry_json)` | one entry (§12), `ActivityEntry{seq, id, kind, group_id, schedule_id, from, to, status, reason, n, created_at, changed_at}`: `schedule_id` the schedule a task is a run of (§16), `from` an `ActivityFrom{sender, session}`, `to` an `ActivityTo` `Host{host_id, sessions}` or `Astation`; any of the eight statuses, `n` 0 before the target's first receipt (`sent`, `relayed`, or a `cancelled` the host recorded itself), else from 1; no text, context or answer |
+| `item_request_check(message_json)`, `item_request_available(message_json, features)`, `item_result_answers(request_json, result_json)` | the checks the connection applies, for a message an app holds: the eight requests' strict reader (nothing returned; one it refuses is `Invalid{malformed}` with why as its `detail`), its feature check (a `work_interrupt` with `rollback` needs `host.interrupt_rollback` beside `host.work`), and whether a result answers a request: the status of the item it names, a task's for a decision, a `work_query` and a `work_interrupt` (never the rollback task's), a task's or a message's for a `work_cancel`, a message's for a `message_publish` and a `message_query`, which alone may come with the message's content (not the channel binding, which only the connection has). Each takes the whole session message, and the four of schedules too |
 
 The connection tracks each of the eight requests: a result that doesn't
 answer it (another item or kind, a page that doesn't follow the cursor or
@@ -2305,6 +2308,50 @@ core's `tests/client_e2e.rs` and the FFI's
 decision's status read, a page and an `activity_changed` read; a cancel's,
 a query's and an interrupt's status read, a message's query's with its
 content, an answer in host work's own shape refused).
+
+### Schedules (designs/messages-and-tasks.md §16)
+
+A task that a host makes again in each interval, from the shared core's
+`session::items`. In every package (UniFFI and WASM). Vectors
+`designs/protocol/fixtures/host-work/schedules-v1.json`. The four sends go
+only to a host listing `host.schedules` (else `Request`, "host feature not
+available", nothing sealed), and the host takes them only from a native
+member holding `control`.
+
+| call | effect |
+|---|---|
+| `ClientConnection::send_schedule_list(now)` | → `Outgoing{id, frame}`: every schedule of the host. Answered with `ItemResult` `Schedules{schedules}` (`item_result_read`): at most 20 `ScheduleInfo`, in the order they were made |
+| `ClientConnection::send_schedule_get(schedule_id, now)` | → `Outgoing{id, frame}`: one schedule. Answered with `ItemResult` `Schedule{schedule, detail}`, `detail` a `ScheduleDetail{text, runs}`: its whole text and its last runs, at most 50, newest first |
+| `ClientConnection::send_schedule_put(schedule_id, request_id, rev, text, run_ms, timing, session, now)` | → `Outgoing{id, frame}`: with `rev` 0 makes a schedule (`schedule_id` a fresh UUID v4, `timing` a `ScheduleTiming{every_ms, length_ms, first_at}`, `session` a `ScheduleSession{session_id, process_gen}`, the live session it is for); with the `rev` last read changes that one (no `session`; its times stay without `timing`, and with it the schedule starts anew). `request_id` is a UUID v4 the app makes once per change and keeps: the same one sent again changes nothing more. Answered with `Schedule{schedule, detail: none}`; a `rev` that isn't the schedule's any more is refused `stale_target`: read it again. A field outside its limits is refused here (`Request`, "invalid_request", nothing sealed) |
+| `ClientConnection::send_schedule_act(schedule_id, request_id, rev, act, now)` | → `Outgoing{id, frame}`: `act` a `ScheduleAct` (`Pause`, `Resume`, `Renew`, `LetEnd`, `End`). `request_id`, `rev` and the answer are a put's |
+| `schedule_changed_read(message_json)` | after an answered `schedule_list`, each change of a schedule or of its runs arrives on that channel as a `session` `Family` event with `op` `schedule_changed`: `ScheduleChangedMessage{id, schedule}`, the whole schedule as it is now |
+| `schedule_read(schedule_json)` | one schedule (§16.6), `ScheduleInfo{schedule_id, rev, sender, agent, text, every_ms, length_ms, run_ms, starts_at, ends_at, state, asks_renewal, may_renew, next_at, waits, done, failed, missed, failures, last, last_missed}`: `sender` a principal (`member:<device_id>`); `agent` a `ScheduleAgent{provider, cwd_label, session}`; `text` its first 256 bytes; `state` a `ScheduleState` `Active`, `Paused{reason}` (`SchedulePauseReason` `ByOwner` or `SenderRemoved`) or `Ended`; `waits` and `last_missed` a `ScheduleDueRun{due_at, reason}` (`ScheduleRunReason`: `NoAgentRunning`, `AgentNotReady`, `AgentWorking`, `HostNotReady`, and of a missed run also `RunNotOver` and `ByOwner`); `last` a `ScheduleRun{task_id, due_at, status, reason, at, answer}`, `status` and `reason` as an item's, `answer` the first 256 bytes of a completed run's (the whole one is a `reply_query`'s, by `task_id`) |
+| `schedule_text_ok(text)` | whether a schedule may have that text: not blank, at most 17 KiB, no control character but a newline and a tab |
+| `schedule_limits()` | the limits of §16.7, for the form that makes a schedule: `ScheduleLimits{every_min_ms, every_max_ms, length_min_ms, length_max_ms, run_min_ms, run_max_ms, start_ahead_max_ms, text_bytes, schedules}`. `length_ms` is also longer than `every_ms` |
+
+`item_request_check`, `item_request_available` and `item_result_answers`
+take the four requests too. The connection tracks each as it does an item's:
+an answer for another schedule, one without its text for a `schedule_get`,
+or one whose `rev` isn't past the one a `schedule_put` or a `schedule_act`
+was sent with fails `on_frame` with `malformed` and closes the channel, and
+so does a `schedule_changed` before a `schedule_list` was answered on the
+attachment. Refusals are as the items'. JS: `scheduleRead`,
+`scheduleChangedRead`, `scheduleTextOk`, `scheduleLimits`,
+`sendScheduleList(nowMs)`, `sendScheduleGet(scheduleId, nowMs)`,
+`sendSchedulePut(scheduleId, requestId, rev, text, runMs, timing?, session?,
+nowMs)` with `timing` `{everyMs, lengthMs, firstAt?}` and `session`
+`{sessionId, processGen}`, and `sendScheduleAct(scheduleId, requestId, rev,
+act, nowMs)`; acts and reasons are their snake_case names (`"let_end"`,
+`"no_agent_running"`), and `state` carries a `type` tag (`"active"`,
+`"paused"`, `"ended"`).
+
+Tests: `host-work/schedules-v1.json` runs in the core's `tests/schedules.rs`
+(with the host's own rules: where a schedule starts, 20 schedules, 50 runs)
+and the FFI's `tests/schedules.rs`, and in three checks of each conformance
+suite (the schedules and the limits; the four requests, with an unattached
+connection refusing each send; their results and `schedule_changed`). The
+sends run against the test host in the core's `tests/client_e2e.rs` and the
+FFI's `tests/no_lock_during_signing.rs`.
 
 ### Control records (delegated host work)
 
@@ -2816,7 +2863,7 @@ jar); it can be run on a download the same way.
 `WASM_BINDGEN`); CI: `.github/workflows/atem-client-bindings.yml` (Linux:
 Rust, Kotlin, WASM, end to end; macOS: Swift, the package dry run).
 
-- **Conformance** (253 checks in JS, 255 in Kotlin and in Swift: the same 253
+- **Conformance** (256 checks in JS, 258 in Kotlin and in Swift: the same 256
   in each language, plus two in Kotlin and Swift, whose provider sees the
   signing request and so the purposes of the three device-list actions and
   of control records; five of each language's are the verifier reports',
@@ -2840,7 +2887,7 @@ Rust, Kotlin, WASM, end to end; macOS: Swift, the package dry run).
 - **Unlock custody** (`tests/custody.rs` and `tests/unlock_hints.rs` in
   the FFI, `tests/custody.rs`, `tests/custody_unlock.rs` and
   `tests/unlock_carrier.rs` in the core; thirteen conformance checks per
-  language, of the 253 and 255 above): `custody/custody-v1.json`'s
+  language, of the 256 and 258 above): `custody/custody-v1.json`'s
   custodians at every head, objects (each derived value; the malformed
   ones refused), reads in the two phases (the JDK's and CryptoKit's HPKE
   open between them; JS hands the vector's key) and through the provider,
@@ -2855,7 +2902,7 @@ Rust, Kotlin, WASM, end to end; macOS: Swift, the package dry run).
   read or refused, the resend digests).
 - **K rotation v2** (`tests/account_key.rs` in the FFI,
   `tests/account_key.rs` and `tests/key_carrier.rs` in the core; eight
-  conformance checks per language, of the 253 and 255 above):
+  conformance checks per language, of the 256 and 258 above):
   `keys/keys-v1.json`'s order at each head; a manager's states (purpose
   `KeyState`, routine, the vectors' bytes) and grants (purpose `KeyGrant`, routine: a fresh
   one names this host and kid, the vectors' ephemeral gives the vectors'
@@ -2868,13 +2915,13 @@ Rust, Kotlin, WASM, end to end; macOS: Swift, the package dry run).
   `r9-vectors-push-hint`'s `key_needed` hints (both verifiers, open, acks,
   the 31 refusals with the book, sequences, other kinds).
 - **The field seal and repos documents** (`tests/group_repos.rs` in the
-  core and the FFI; five conformance checks per language, of the 253 and 255
+  core and the FFI; five conformance checks per language, of the 256 and 258
   above): `groups/group-repos-v1.json`'s field seals both ways, the
   fields that don't open, the remotes' keys, the documents built, read, hashed, sealed and
   opened, the ones the builder and the reader refuse, and the acceptance in
   its order.
 - **Memory, skill and vault rows** (`tests/rows.rs` in the core and the FFI;
-  five conformance checks per language, of the 253 and 255 above):
+  five conformance checks per language, of the 256 and 258 above):
   `rows/rows-v1.json`'s scopes built, read and refused; a fact, a skill
   version (one file empty) and a vault, each
   listed text opened, and each freshly sealed one opened as the listed record
@@ -2882,21 +2929,21 @@ Rust, Kotlin, WASM, end to end; macOS: Swift, the package dry run).
   facts, skill versions and vaults sealed again under a new account key, each
   body compared member by member with its texts opened.
 - **Files in chat** (`tests/session_files.rs` in the core, `tests/files.rs`
-  in the FFI; one conformance check per language, of the 253 and 255 above):
+  in the FFI; one conformance check per language, of the 256 and 258 above):
   `session/files-v1.json`'s limits, described files with the field each breaks,
   and disk names with the name each is sent under; in the core, its messages
   too.
 - **Questions and plans** (`tests/session_approvals.rs` in the core,
-  `tests/approvals.rs` in the FFI; two conformance checks per language, of the 253
-  and 255 above): `session/approvals-v1.json`'s cards, read or refused with the
+  `tests/approvals.rs` in the FFI; two conformance checks per language, of the 256
+  and 258 above): `session/approvals-v1.json`'s cards, read or refused with the
   reason, and its answers to one question with what keeps each from being sent; in
   the core, its payloads and its answers to whole cards too.
 - **The machine's numbers** (`tests/session_load.rs` in the core,
-  `tests/load.rs` in the FFI; one conformance check per language, of the 253 and
-  255 above): `session/load-v1.json`'s messages, read number by number or refused
+  `tests/load.rs` in the FFI; one conformance check per language, of the 256 and
+  258 above): `session/load-v1.json`'s messages, read number by number or refused
   with the field that breaks its rule.
 - **Commands of the owner** (`tests/commands.rs` in the core and the FFI; two
-  conformance checks per language, of the 253 and 255 above):
+  conformance checks per language, of the 256 and 258 above):
   `session/commands-v1.json`'s 13 statements, read, built, signed with a fresh
   confirmation and finished, the 57 the reader refuses and the 18 the builder
   refuses before the person is asked; its 164 texts with their problem, or none;
@@ -2906,7 +2953,7 @@ Rust, Kotlin, WASM, end to end; macOS: Swift, the package dry run).
   the host's check, the 15 `!` commands judged against their submits, the 8 ages
   and the app's messages too.
 - **Account Credentials** (`tests/credentials.rs` in the core and the FFI;
-  seventeen conformance checks per language, of the 253 and 255 above):
+  seventeen conformance checks per language, of the 256 and 258 above):
   `credentials/credentials-v1.json` with `credentials/device-list-v1.json`
   as the device list: the derivations, remotes and names; the four scopes
   (the 21 a scope refuses, 19 of them in Kotlin and Swift, whose scope kind
@@ -2933,7 +2980,7 @@ Rust, Kotlin, WASM, end to end; macOS: Swift, the package dry run).
   grant without its device (`mismatch`) and through
   `verify_cred_grant_any_device`.
 - **The host lock statement** (`tests/host_lock.rs` in the core and the
-  FFI; five conformance checks per language, of the 253 and 255 above):
+  FFI; five conformance checks per language, of the 256 and 258 above):
   `credentials/host-lock-v1.json` over `credentials/device-list-v1.json`:
   the 10 statements read strictly and the 28 the reader refuses, by
   `host_lock_parse`, the three verifiers and the builder; a manager's
@@ -2953,7 +3000,7 @@ Rust, Kotlin, WASM, end to end; macOS: Swift, the package dry run).
 - **Credential requests, lock states and automatic unlock**
   (`tests/cred_requests.rs` in the core and the FFI, `tests/session_creds.rs`,
   `tests/auto_unlock.rs` and `tests/cred_request_hint.rs` in the core; seven
-  conformance checks per language, of the 253 and 255 above):
+  conformance checks per language, of the 256 and 258 above):
   `credentials/cred-requests-v1.json` over `credentials/device-list-v1.json`:
   the 48 access requests read, written again or refused; the 42 messages of
   `host.creds` and `unlock_pending`, each read or refused by its reader and
@@ -2966,8 +3013,8 @@ Rust, Kotlin, WASM, end to end; macOS: Swift, the package dry run).
   written again or refused; and `r9-vectors-push-hint`'s `cred_requested`
   hints (both verifiers, open, acks, the 31 cases with the book, sequences,
   other kinds).
-- **Host mail** (host role; four conformance checks per language, of the 253 and
-  255 above): every entry of `r9-vectors-host-envelope` extends log L to its
+- **Host mail** (host role; four conformance checks per language, of the 256 and
+  258 above): every entry of `r9-vectors-host-envelope` extends log L to its
   hash, the builders reproduce every `built` object byte for byte (a fresh seal
   opens, a builder refuses a plaintext with `null`, a dropped reply and a key
   that isn't the `enc_kid`'s, and seals a plaintext's canonical form only), and
@@ -2978,7 +3025,7 @@ Rust, Kotlin, WASM, end to end; macOS: Swift, the package dry run).
   through their own platform providers (`JdkKeys`, `CryptoKitKeys`), whose
   failed open is `ProviderError.OpenFailed` (§3): the same verdicts.
 - **Device-list actions** (`tests/host_actions.rs`, Rust; eight conformance
-  checks in JS, nine in Kotlin and Swift, of the 253 and 255 above): every
+  checks in JS, nine in Kotlin and Swift, of the 256 and 258 above): every
   chained vector of `r9-vectors-membership-log` (its `P*`, `F*`,
   `H7_machine_*`, `SV7_*`, `U*` and `EK*` labels) through the queries
   (`expect`: the live groups, the removed ones, who may message whom, a
@@ -2996,7 +3043,7 @@ Rust, Kotlin, WASM, end to end; macOS: Swift, the package dry run).
   manager signing each action through a recording provider under its own
   purpose and publishing it (the verifier takes the entry).
 - **Control records** (`tests/control.rs`, Rust; five conformance checks
-  in JS, six in Kotlin and Swift, of the 253 and 255 above): every record of
+  in JS, six in Kotlin and Swift, of the 256 and 258 above): every record of
   `r9-vectors-host-work-control` parsed (or refused by the parse with its code)
   and verified on each of its chains as `checks` says, the builders reproducing
   it byte for byte (a software store, and the signing input plus the vector's
@@ -3023,7 +3070,7 @@ Rust, Kotlin, WASM, end to end; macOS: Swift, the package dry run).
   `check_control_snapshot_consistency` while its stop is refused as a
   copy.
 - **The Station's side** (`tests/station.rs`, Rust; thirteen conformance
-  checks per language, of the 253 and 255 above): every acknowledgment fixture
+  checks per language, of the 256 and 258 above): every acknowledgment fixture
   (`r9-control-ack-*`, one check each, its `expect_counts` against the state's
   `done`) through `AckLedgerHandle` as a Station persists it (each call's next
   state committed before the reports go and adopted after, restarts from the
@@ -3053,9 +3100,9 @@ Rust, Kotlin, WASM, end to end; macOS: Swift, the package dry run).
   `relay_decode_host_features` (`host_features_vectors_through_the_bindings`),
   and its `removed` section through `verify_removed_host_route`
   (`removed_host_route_vectors_through_the_bindings`; one conformance check per
-  language, of the 253 and 255 above).
+  language, of the 256 and 258 above).
 - **Task hints** (`tests/task_hint.rs` in the core, `tests/task_hints.rs`
-  in the FFI; two conformance checks per language, of the 253 and 255
+  in the FFI; two conformance checks per language, of the 256 and 258
   above): `r9-vectors-push-hint`'s `task_status` hints through
   `verify_push_hint` by a client and by the relay, each opened by its
   sender only (JDK's and CryptoKit's HPKE open; JS the vector's key) to
@@ -3064,7 +3111,7 @@ Rust, Kotlin, WASM, end to end; macOS: Swift, the package dry run).
   verdicts (a later hint dominating); the facts refused at open; the
   unlock verifier refusing a task hint; the ack entries that don't read.
 - **A phone's native mail** (`tests/native_mail.rs`, Rust; five
-  conformance checks per language, of the 253 and 255 above): every entry
+  conformance checks per language, of the 256 and 258 above): every entry
   of `r9-vectors-native-envelope` extends log L to its hash;
   `seal_native_envelope_with_ikm` reproduces every built object byte for
   byte (a task's pad included); every check's verdict through
@@ -3080,7 +3127,7 @@ Rust, Kotlin, WASM, end to end; macOS: Swift, the package dry run).
   `relay_mailbox_put` read back by `relay_mailbox_decode_to_station`, and
   no binding lock held while the provider signs
   (`tests/no_lock_during_signing.rs`).
-- **Natives' mailbox** (two conformance checks per language, of the 253 and 255
+- **Natives' mailbox** (two conformance checks per language, of the 256 and 258
   above): `r9-vectors-mailbox-calls`' `heads` read by each reader (`native_mail`
   and `both` take the native mailbox) and the scenarios' native heads, the
   natives' objects' `object_hash`, every native's put of the scenarios read as
@@ -3104,7 +3151,7 @@ Rust, Kotlin, WASM, end to end; macOS: Swift, the package dry run).
   of another kind, a refusal, a text of the wrong direction or not JSON
   refused.
 - **Durable log** (`tests/stored_log.rs`, Rust; two conformance checks per
-  language, of the 253 and 255 above): a partly elapsed wait across a same-boot
+  language, of the 256 and 258 above): a partly elapsed wait across a same-boot
   restart and a reboot, the wall clock set back after restore, a wait-ended
   decision at its chain position (with the entry that relies on it), pending,
   approved and vetoed recovery and key-replacement records, a frozen log,

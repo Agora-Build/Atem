@@ -29,6 +29,7 @@ shapes and the host's side.
 | `host.reply` | `reply_query` |
 | `host.messages` | `message_publish`, `message_query` ([../messages-and-tasks.md](../messages-and-tasks.md) §4.2) |
 | `host.activity` | `activity_list`, and the host's `activity_changed` after it ([../messages-and-tasks.md](../messages-and-tasks.md) §12) |
+| `host.schedules` | `schedule_list`, and the host's `schedule_changed` after it, `schedule_get`, `schedule_put` and `schedule_act` ([../messages-and-tasks.md](../messages-and-tasks.md) §16) |
 | `host.attachments` | `attachment_put` |
 | `host.workspaces` | `workspace_list`, `workspace_browse`, `workspace_delete`, and `host_launch`'s required `workspace` (§3, "Workspaces") |
 | `host.agent_options` | `host_agent_options`, `host_launch_report`, `host_launch_sign_in`, and `host_launch`'s optional `auth` and `model` (§3, "Sign-in modes and models") |
@@ -75,7 +76,9 @@ A native member needs the `control` role for the `launch` and `notify`
 requests; the channel opens the `message` requests to every native member,
 and the host checks who may send or read a message ("Work", below).
 `activity_list` is under no op: only a member device holding `manage` asks
-it, which the host checks at its head. `workspace_delete` is under the `view` op
+it, which the host checks at its head. The four requests of schedules are
+under no op either: only a member device holding `control` sends them, which
+the channel checks. `workspace_delete` is under the `view` op
 ([../agent-workspaces.md](../agent-workspaces.md) §4). The channel checks the op
 before decoding (`forbidden`).
 

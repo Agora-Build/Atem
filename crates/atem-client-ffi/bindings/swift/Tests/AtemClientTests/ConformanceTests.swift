@@ -3,7 +3,8 @@
 // framing-size-v1.json), the host-work request, result_id, answers, reply
 // result and workspace result vectors
 // (fixtures/host-work/requests-v1.json), the item vectors
-// (fixtures/host-work/items-v1.json), the session descriptor vectors
+// (fixtures/host-work/items-v1.json), the schedule vectors
+// (fixtures/host-work/schedules-v1.json), the session descriptor vectors
 // (fixtures/session/descriptors-v1.json), the files-in-chat vectors
 // (fixtures/session/files-v1.json), questions and plans
 // (fixtures/session/approvals-v1.json), the machine's numbers
@@ -4258,6 +4259,7 @@ final class ConformanceTests: XCTestCase {
                 "created_at": NSNumber(value: e.createdAt), "changed_at": NSNumber(value: e.changedAt),
             ]
             if let group = e.groupId { out["group_id"] = group }
+            if let schedule = e.scheduleId { out["schedule_id"] = schedule }
             var from: [String: Any] = ["sender": e.from.sender]
             if let session = e.from.session { from["session"] = session }
             out["from"] = from
@@ -4351,10 +4353,10 @@ final class ConformanceTests: XCTestCase {
             try eq(itemReplaces(n: 1, heldN: 1), false)
             try eq(itemReplaces(n: 1, heldN: 2), false)
             let entries = a(items["entries"]).map(o)
-            try eq(entries.count, 11)
+            try eq(entries.count, 12)
             for c in entries { try eq(canon(entryObject(try activityEntryRead(entryJson: js(c["entry"]!)))), canon(c["entry"]!), s(c["name"])) }
             let entriesRefused = a(items["entries_refused"]).map(o)
-            try eq(entriesRefused.count, 40)
+            try eq(entriesRefused.count, 44)
             for c in entriesRefused { try refusedFor(s(c["why"]), s(c["name"])) { _ = try activityEntryRead(entryJson: js(c["entry"]!)) } }
             let addresses = a(items["addresses"]).map(o)
             try eq(addresses.count, 15)
@@ -4443,6 +4445,9 @@ final class ConformanceTests: XCTestCase {
                     body = ["kind": "item", "item": object]
                 case let .activity(page):
                     body = ["kind": "activity", "entries": page.entries.map { entryObject($0) }, "next": NSNumber(value: page.next), "more": page.more]
+                default:
+                    // The schedules' are in schedules-v1.json.
+                    throw Failure(description: "\(s(c["name"])): no item's result")
                 }
                 try eq(canon(body), canon(result["result"]!), s(c["name"]))
                 try refusedFor("not a session message", s(c["name"])) { _ = try itemResultRead(messageJson: js(result)) }
@@ -4520,6 +4525,173 @@ final class ConformanceTests: XCTestCase {
             try throwsCode("request") { _ = try conn.sendMessageQuery(messageId: message, nowMs: 1000) }
             try throwsCode("request") { _ = try conn.sendWorkInterrupt(taskId: task, rollbackTaskId: nil, nowMs: 1000) }
             try throwsCode("request") { _ = try conn.sendWorkInterrupt(taskId: task, rollbackTaskId: rollbackTask, nowMs: 1000) }
+        }
+
+        // Schedules (designs/messages-and-tasks.md §16) over
+        // designs/protocol/fixtures/host-work/schedules-v1.json: a schedule
+        // and its runs as an app reads them, the four requests
+        // (schedule_list, schedule_get, schedule_put and schedule_act) with
+        // their results, and schedule_changed. Refusals are the items'.
+        let schedules = try loadWork("schedules-v1")
+        // What was read, written again as the vectors write it. A due run's
+        // reason is its name in words.
+        func words(_ name: String) -> String { snake(name).replacingOccurrences(of: "_", with: " ") }
+        func dueRunObject(_ r: ScheduleDueRun) -> [String: Any] {
+            ["due_at": NSNumber(value: r.dueAt), "reason": words(String(describing: r.reason))]
+        }
+        func runObject(_ r: ScheduleRun) -> [String: Any] {
+            var out: [String: Any] = [
+                "task_id": r.taskId, "due_at": NSNumber(value: r.dueAt),
+                "status": itemStatusInfo(status: r.status).name, "at": NSNumber(value: r.at),
+            ]
+            if let reason = r.reason { out["reason"] = reason.text }
+            if let answer = r.answer { out["answer"] = answer }
+            return out
+        }
+        func scheduleObject(_ r: ScheduleInfo) -> [String: Any] {
+            var out: [String: Any] = [:]
+            out["schedule_id"] = r.scheduleId
+            out["rev"] = NSNumber(value: r.rev)
+            out["sender"] = r.sender
+            var agent: [String: Any] = ["provider": r.agent.provider, "cwd_label": r.agent.cwdLabel]
+            if let session = r.agent.session { agent["session"] = ["session_id": session.sessionId, "process_gen": session.processGen] }
+            out["agent"] = agent
+            out["text"] = r.text
+            out["every_ms"] = NSNumber(value: r.everyMs)
+            out["length_ms"] = NSNumber(value: r.lengthMs)
+            out["run_ms"] = NSNumber(value: r.runMs)
+            out["starts_at"] = NSNumber(value: r.startsAt)
+            out["ends_at"] = NSNumber(value: r.endsAt)
+            switch r.state {
+            case .active:
+                out["state"] = "active"
+            case let .paused(reason):
+                out["state"] = "paused"
+                out["reason"] = words(String(describing: reason))
+            case .ended:
+                out["state"] = "ended"
+            }
+            out["asks_renewal"] = r.asksRenewal
+            out["may_renew"] = r.mayRenew
+            if let at = r.nextAt { out["next_at"] = NSNumber(value: at) }
+            if let run = r.waits { out["waits"] = dueRunObject(run) }
+            out["done"] = NSNumber(value: r.done)
+            out["failed"] = NSNumber(value: r.failed)
+            out["missed"] = NSNumber(value: r.missed)
+            out["failures"] = NSNumber(value: r.failures)
+            if let run = r.last { out["last"] = runObject(run) }
+            if let run = r.lastMissed { out["last_missed"] = dueRunObject(run) }
+            return out
+        }
+        check("schedules: each reads as the vectors say, and what one may hold (§16.6, §16.7)") {
+            let read = a(schedules["schedules"]).map(o)
+            try eq(read.count, 16)
+            for c in read { try eq(canon(scheduleObject(try scheduleRead(scheduleJson: js(c["schedule"]!)))), canon(c["schedule"]!), s(c["name"])) }
+            let refused = a(schedules["schedules_refused"]).map(o)
+            try eq(refused.count, 67)
+            for c in refused { try refusedFor(s(c["why"]), s(c["name"])) { _ = try scheduleRead(scheduleJson: js(c["schedule"]!)) } }
+            try throwsCode("not_strict_json") { _ = try scheduleRead(scheduleJson: "{\"rev\":1,\"rev\":2}") }
+            let hour: UInt64 = 3_600_000
+            let day: UInt64 = 86_400_000
+            let limits = ScheduleLimits(
+                everyMinMs: hour, everyMaxMs: 30 * day, lengthMinMs: day, lengthMaxMs: 90 * day, runMinMs: 60_000, runMaxMs: day,
+                startAheadMaxMs: 30 * day, textBytes: 17_408, schedules: 20
+            )
+            try eq(scheduleLimits(), limits, "limits")
+            for text in ["Run the tests.\n\tAll of them.", String(repeating: "x", count: 17_408)] { try eq(scheduleTextOk(text: text), true, String(text.prefix(20))) }
+            for text in ["", " \n", "a\rb", String(repeating: "x", count: 17_409)] { try eq(scheduleTextOk(text: text), false, String(text.prefix(20))) }
+        }
+        check("schedules: the four requests (§16.5)") {
+            func dataOf(_ c: [String: Any]) -> [String: Any] { o(o(c["message"])["data"]) }
+            let asked = a(schedules["requests"]).map(o)
+            try eq(asked.count, 13)
+            for c in asked {
+                let message = js(c["message"]!)
+                try itemRequestCheck(messageJson: message)
+                try eq(itemRequestAvailable(messageJson: message, features: [s(c["feature"])]), true, s(c["name"]))
+            }
+            let askedRefused = a(schedules["requests_refused"]).map(o)
+            try eq(askedRefused.count, 57)
+            for c in askedRefused {
+                let message = js(c["message"]!)
+                try refusedFor(s(c["why"]), s(c["name"])) { try itemRequestCheck(messageJson: message) }
+                try eq(itemRequestAvailable(messageJson: message, features: ["host.schedules"]), false, s(c["name"]))
+            }
+            let gates = a(schedules["gates"]).map(o)
+            try eq(gates.count, 8)
+            for g in gates {
+                guard let request = asked.first(where: { s(dataOf($0)["op"]) == s(g["request"]) }) else { throw Failure(description: "\(s(g["request"])): no request") }
+                try eq(itemRequestAvailable(messageJson: js(request["message"]!), features: a(g["features"]).map(s)), g["available"] as! Bool, js(g))
+            }
+            // The typed sends: a connection that isn't attached refuses each
+            // (`request`); the bindings' Rust tests send them to a host.
+            let conn = try ClientConnection(hostId: "host-a", identity: ClientIdentity(kind: .native, deviceId: "dev-phone", keyId: "dev-phone/auth", grantJson: nil), needBefore: nil)
+            guard let first = asked.first(where: { s(dataOf($0)["op"]) == "schedule_put" }) else { throw Failure(description: "no schedule_put") }
+            let put = dataOf(first)
+            let id = s(put["schedule_id"])
+            let requestId = s(put["request_id"])
+            let times = o(put["timing"])
+            let live = o(put["session"])
+            let timing = ScheduleTiming(everyMs: u(times["every_ms"]), lengthMs: u(times["length_ms"]), firstAt: u(times["first_at"]))
+            let session = ScheduleSession(sessionId: s(live["session_id"]), processGen: s(live["process_gen"]))
+            func sendPut(_ rev: UInt64, _ timing: ScheduleTiming?, _ session: ScheduleSession?) throws {
+                _ = try conn.sendSchedulePut(
+                    scheduleId: id, requestId: requestId, rev: rev, text: s(put["text"]), runMs: u(put["run_ms"]),
+                    timing: timing, session: session, nowMs: 1000
+                )
+            }
+            try throwsCode("request") { _ = try conn.sendScheduleList(nowMs: 1000) }
+            try throwsCode("request") { _ = try conn.sendScheduleGet(scheduleId: id, nowMs: 1000) }
+            try throwsCode("request") { try sendPut(0, timing, session) }
+            try throwsCode("request") { try sendPut(1, nil, nil) }
+            let acts: [ScheduleAct] = [.pause, .resume, .renew, .letEnd, .end]
+            for act in acts {
+                try throwsCode("request") { _ = try conn.sendScheduleAct(scheduleId: id, requestId: requestId, rev: 1, act: act, nowMs: 1000) }
+            }
+        }
+        check("schedules: the requests' results and schedule_changed (§16.5)") {
+            func session(_ data: Any) -> String { js(["type": "session", "data": data] as [String: Any]) }
+            let results = a(schedules["results"]).map(o)
+            try eq(results.count, 8)
+            var details = 0
+            for c in results {
+                let result = o(c["result"])
+                let read = try itemResultRead(messageJson: session(result))
+                try eq(read.re, s(result["re"]), s(c["name"]))
+                var body: [String: Any] = [:]
+                switch read.result {
+                case let .schedules(list):
+                    body = ["kind": "schedules", "schedules": list.map { scheduleObject($0) }]
+                case let .schedule(schedule, detail):
+                    body = ["kind": "schedule", "schedule": scheduleObject(schedule)]
+                    if let detail = detail {
+                        details += 1
+                        body["text"] = detail.text
+                        body["runs"] = detail.runs.map { runObject($0) }
+                    }
+                default:
+                    throw Failure(description: "\(s(c["name"])): no schedule's result")
+                }
+                try eq(canon(body), canon(result["result"]!), s(c["name"]))
+            }
+            try eq(details, 2, "a get's answers")
+            let resultsRefused = a(schedules["results_refused"]).map(o)
+            try eq(resultsRefused.count, 33)
+            for c in resultsRefused { try refusedFor(s(c["why"]), s(c["name"])) { _ = try itemResultRead(messageJson: session(c["result"]!)) } }
+            let answers = a(schedules["answers"]).map(o)
+            try eq(answers.count, 22)
+            for c in answers { try eq(itemResultAnswers(requestJson: js(c["request"]!), resultJson: session(c["result"]!)), c["answers"] as! Bool, s(c["name"])) }
+            let changes = a(schedules["schedule_changed"]).map(o)
+            try eq(changes.count, 4)
+            for c in changes {
+                let data = o(o(c["message"])["data"])
+                let changed = try scheduleChangedRead(messageJson: js(c["message"]!))
+                try eq(changed.id, s(data["id"]), s(c["name"]))
+                try eq(canon(scheduleObject(changed.schedule)), canon(data["schedule"]!), s(c["name"]))
+            }
+            let changesRefused = a(schedules["schedule_changed_refused"]).map(o)
+            try eq(changesRefused.count, 7)
+            for c in changesRefused { try refusedFor(s(c["why"]), s(c["name"])) { _ = try scheduleChangedRead(messageJson: js(c["message"]!)) } }
         }
 
         // Session descriptors (session-v1 §4) over
@@ -7396,7 +7568,7 @@ final class ConformanceTests: XCTestCase {
         print("swift conformance: \(passed) passed, \(failures.count) failed")
         for f in failures { print("FAIL \(f)") }
         XCTAssertEqual(failures, [], "conformance failures")
-        XCTAssertEqual(passed, 255)
+        XCTAssertEqual(passed, 258)
     }
 }
 

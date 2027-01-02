@@ -669,7 +669,7 @@ schedule was paused for `sender removed` or came to its end.
 
 | Limit | Value |
 |---|---|
-| `text` | A task's: at most 17 KiB, not blank, no NUL; its rendered prompt at most 32,768 bytes |
+| `text` | A task's: at most 17 KiB, not blank, no control character but a newline and a tab; its rendered prompt at most 32,768 bytes |
 | `every_ms` | 1 hour to 30 days |
 | `length_ms` | 1 day to 90 days, and longer than `every_ms`, so that there are two runs |
 | `run_ms` | 1 minute to 24 hours |

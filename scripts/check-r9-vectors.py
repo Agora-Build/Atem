@@ -109,7 +109,9 @@ whether a host listing a welcome's features takes each of its `gates`
 v0.20.0's items): the statuses' table, every reason beside its status, and
 every item, receipt, address, target, request, activity entry, result,
 correlation and `activity_changed`, each verdict and each refused case's
-`why` derived here from the document's rules; and r9-vectors-push-hint's
+`why` derived here from the document's rules; and host-work/schedules-v1
+(§16 there) in the same way: every schedule, request, result, correlation
+and `schedule_changed`; and r9-vectors-push-hint's
 `astation_message` entries (§4.3), every verdict derived here as for the
 task hints. And
 session/descriptors-v1 (session-v1 §4): each descriptor refused, or its
