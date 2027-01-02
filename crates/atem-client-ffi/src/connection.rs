@@ -1375,12 +1375,12 @@ impl ClientConnection {
     /// for, and `timing` is there. With the `rev` last read it changes that
     /// schedule: without `session`, and its times stay without `timing`; with
     /// it the schedule starts anew. `request_id` is a UUID v4 made once per
-    /// change: the same one sent again, on a new channel too, changes
-    /// nothing more. A field outside its limits (`schedule_limits`,
-    /// `schedule_text_ok`) is refused here, `Request` "invalid_request".
-    /// The answer is the schedule (`ItemResult::Schedule`); a `rev` that
-    /// isn't the schedule's any more is refused `stale_target`: read it
-    /// again.
+    /// change and kept for a retry after a lost answer: the one the schedule
+    /// accepted last, sent again, changes nothing more. A field outside its
+    /// limits (`schedule_limits`, `schedule_text_ok`) is refused here,
+    /// `Request` "invalid_request". The answer is the schedule
+    /// (`ItemResult::Schedule`); a `rev` that isn't the schedule's any more
+    /// is refused `stale_target`: read it again.
     #[allow(clippy::too_many_arguments)]
     pub fn send_schedule_put(
         &self,

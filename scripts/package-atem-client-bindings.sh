@@ -26,7 +26,7 @@
 #           are checked before it is packaged.
 #
 # Next to them: the shared host-work vectors (atem-client-<version>-host-work-
-# {requests,items,prompt-framing,framing-size,framing-host-result}-v1.json),
+# {requests,items,schedules,prompt-framing,framing-size,framing-host-result}-v1.json),
 # atem-client-<version>-SOURCE.json
 # (commit, crate versions, features, toolchains; scripts/atem-client-source-pin.sh)
 # and atem-client-<version>-SHA256SUMS.txt over every file. Archives are
