@@ -1,8 +1,9 @@
 //! Schedules (designs/messages-and-tasks.md §16, feature `host.schedules`) on
 //! a real runtime with a fake agent and real channels: a device makes one,
 //! each run reaches the agent and completes, another device is told of each
-//! change, and the owner's terminal lists and ends it. The hours between two
-//! runs go by on the debug host clock.
+//! change and ends it, another ends by its time, the owner's terminal lists
+//! them, and runtime.log says each change. The hours between two runs go by on
+//! the debug host clock.
 #![cfg(target_os = "linux")]
 mod support;
 
@@ -165,6 +166,12 @@ fn told(dev: &mut Dev, r: &mut Router, matches: impl Fn(&Value) -> bool) -> Valu
     }
 }
 
+/// The answer to `act` of the schedule `id`, last read at `rev`.
+fn acted(dev: &mut Dev, r: &mut Router, id: &str, rev: u64, act: ScheduleAct) -> Value {
+    let sent = (dev.a).send_schedule_act(id, &uuid(), rev, act, client_ms());
+    asked(dev, r, sent.unwrap())
+}
+
 fn last_is(status: &str) -> impl Fn(&Value) -> bool {
     move |s| s["last"]["status"] == status
 }
@@ -206,7 +213,7 @@ fn a_schedule_gives_its_agent_a_run_in_each_interval() {
         text,
         HOUR,
         Some(timing),
-        Some(session),
+        Some(session.clone()),
         client_ms(),
     );
     let made = asked(&mut phone, &mut r, put.unwrap());
@@ -264,26 +271,110 @@ fn a_schedule_gives_its_agent_a_run_in_each_interval() {
         "{out}{err}"
     );
     assert!(out.contains(text) && out.contains("2 done, 0 failed, 0 missed"));
-    for (n, args) in [
-        (1, &["schedule", "list"][..]),
-        (2, &["schedule", "end", &id]),
-    ] {
-        let run = agent_run(&rig, n, args);
-        assert_ne!(run["code"], 0, "{run}");
-        let error = run["stderr"].as_str().unwrap();
-        assert!(error.contains("only the owner does this"), "{run}");
+    let run = agent_run(&rig, 1, &["schedule", "list"]);
+    assert_ne!(run["code"], 0, "{run}");
+    let error = run["stderr"].as_str().unwrap();
+    assert!(error.contains("only the owner does this"), "{run}");
+    let (_, err, ok) = rig.sandbox.atem(&["schedule", "end", &id]);
+    assert!(!ok && err.contains("unrecognized subcommand"), "{err}");
+
+    // The Mac pauses it, resumes it (its request comes twice) and ends it.
+    acted(&mut mac, &mut r, &id, 1, ScheduleAct::Pause);
+    let request = uuid();
+    for _ in 0..2 {
+        let resume = ScheduleAct::Resume;
+        let sent = (mac.a).send_schedule_act(&id, &request, 2, resume, client_ms());
+        let resumed = asked(&mut mac, &mut r, sent.unwrap());
+        assert_eq!(resumed["result"]["schedule"]["rev"], 3, "{resumed}");
     }
-    let (out, err, ok) = rig.sandbox.atem(&["schedule", "end", &id[..8]]);
-    assert!(ok && out == format!("{id}: ended\n"), "{out}{err}");
-    let ended = told(&mut mac, &mut r, |s| s["state"] == "ended");
-    assert_eq!((&ended["rev"], &ended["done"]), (&json!(2), &json!(2)));
-    let act = ScheduleAct::Resume;
-    let act = (mac.a).send_schedule_act(&id, &uuid(), 2, act, client_ms());
-    let refused = asked(&mut mac, &mut r, act.unwrap());
+    let before = rig.clock.wall();
+    let ended = acted(&mut mac, &mut r, &id, 3, ScheduleAct::End);
+    let ended = &ended["result"]["schedule"];
+    let at = ended["ended"]["at"].as_u64().unwrap();
+    assert!((before..=rig.clock.wall()).contains(&at), "{ended}");
+    assert_eq!(
+        (&ended["rev"], &ended["done"], &ended["ended"]["by"]),
+        (&json!(4), &json!(2), &json!("member:dev-mac")),
+        "{ended}"
+    );
+    let refused = acted(&mut mac, &mut r, &id, 4, ScheduleAct::Resume);
     assert_eq!(refused["code"], "invalid_request", "{refused}");
 
-    // The log says nothing of what the owner wrote, nor where.
+    // Another one, paused before its first run, is renewed and ends by its
+    // time. No channel lives as long: the Mac connects again each day.
+    let other = uuid();
+    let timing = Timing {
+        every_ms: HOUR,
+        length_ms: 24 * HOUR,
+        first_at: Some(rig.clock.wall() + HOUR),
+    };
+    let put = mac.a.send_schedule_put(
+        &other,
+        &uuid(),
+        0,
+        text,
+        HOUR,
+        Some(timing),
+        Some(session),
+        client_ms(),
+    );
+    let made = asked(&mut mac, &mut r, put.unwrap());
+    assert_eq!(made["result"]["schedule"]["rev"], 1, "{made}");
+    acted(&mut mac, &mut r, &other, 1, ScheduleAct::Pause);
+    rig.clock.advance(24 * HOUR + HOUR / 2);
+    let mut mac = rig.device(&mut r, MAC);
+    acted(&mut mac, &mut r, &other, 2, ScheduleAct::LetEnd);
+    let renewed = acted(&mut mac, &mut r, &other, 3, ScheduleAct::Renew);
+    let ends_at = renewed["result"]["schedule"]["ends_at"].as_u64().unwrap();
+    rig.clock.advance(25 * HOUR);
+    let mut mac = rig.device(&mut r, MAC);
+    let both = listed(&mut mac, &mut r);
+    let ended = &both["result"]["schedules"][1];
+    assert_eq!(
+        (&ended["schedule_id"], &ended["ended"]["by"]),
+        (&json!(other), &json!("time")),
+        "{ended}"
+    );
+    assert!(ended["ended"]["at"].as_u64().unwrap() >= ends_at, "{ended}");
+    let (out, err, ok) = rig.sandbox.atem(&["schedule", "list"]);
+    let states = out.lines().filter(|line| line.contains("  ended "));
+    let states: Vec<_> = states.collect();
+    assert!(
+        ok && states.len() == 2
+            && states[0].starts_with(&id)
+            && states[0].ends_with(" by dev-mac")
+            && states[1].starts_with(&other)
+            && states[1].ends_with(" by its time"),
+        "{out}{err}"
+    );
+
+    // The log says each change once, and nothing of what the owner wrote, nor
+    // where.
     let log = rig.runtime_log();
+    let changes = |id: &str| -> Vec<String> {
+        let start = format!("atem runtime: schedule {id}: ");
+        let lines = log.lines().filter_map(|line| line.split_once(&start));
+        lines.map(|(_, change)| change.to_owned()).collect()
+    };
+    assert_eq!(
+        changes(&id),
+        [
+            "made, by phone",
+            "paused, by dev-mac",
+            "resumed, by dev-mac",
+            "ended, by dev-mac"
+        ]
+    );
+    assert_eq!(
+        changes(&other),
+        [
+            "made, by dev-mac",
+            "paused, by dev-mac",
+            "let end, by dev-mac",
+            "renewed, by dev-mac",
+            "ended, its time came",
+        ]
+    );
     for private in [text, answer, rig.sandbox.home.to_str().unwrap()] {
         assert!(!log.contains(private), "{private}: {log}");
     }

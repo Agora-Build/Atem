@@ -283,7 +283,7 @@ fn sc_refusals() {
         assert_eq!((listed.len(), listed[0].rev), (1, 1));
         // Nothing changes an ended one.
         let ended = sc_act(&mut rig, &s.mac, &made, ScheduleAct::End).unwrap();
-        assert_eq!((ended.state, ended.rev), (ScheduleState::Ended, 2));
+        assert_eq!((ended.state.as_str(), ended.rev), ("ended", 2));
         let put = sc_put(&rig, &id, 2, "SC_TEXT", None, None);
         refused(&mut rig, put, "invalid_request");
         for act in ScheduleAct::ALL {
@@ -379,11 +379,11 @@ fn sc_rev_rises_with_each_change() {
         sc_hours(&mut rig, 72);
         passes(&mut rig, 2);
         let active = sc_list(&mut rig, &s.phone).unwrap().remove(0);
-        assert_eq!((active.state, active.rev), (ScheduleState::Active, 8));
+        assert_eq!((active.state.as_str(), active.rev), ("active", 8));
         sc_hours(&mut rig, 72);
         passes(&mut rig, 2);
         let ended = sc_list(&mut rig, &s.phone).unwrap().remove(0);
-        assert_eq!((ended.state, ended.rev), (ScheduleState::Ended, 9));
+        assert_eq!((ended.state.as_str(), ended.rev), ("ended", 9));
     });
 }
 
@@ -639,7 +639,7 @@ fn sc_a_schedule_whose_sender_is_removed_is_paused() {
         passes(&mut rig, 1);
         let told = rig.bridge.work.schedules_sent.pop().unwrap().1;
         let removed = ScheduleState::Paused(PauseReason::SenderRemoved);
-        assert_eq!((told.state, told.rev, told.missed), (removed, 2, 1));
+        assert_eq!((&told.state, told.rev, told.missed), (&removed, 2, 1));
         assert_eq!(told.last_missed.unwrap().reason, RunReason::AgentWorking);
         let resumed = sc_act(&mut rig, &s.mac, &told, ScheduleAct::Resume).unwrap();
         assert_eq!((resumed.sender.as_str(), resumed.rev), (MAC, 3));
@@ -683,7 +683,9 @@ fn sc_a_host_keeps_20_schedules() {
         // The other one's 30 days.
         for (since, goes) in [(30 * DAY - HOUR, false), (30 * DAY, true)] {
             sc_change(&mut rig, |s| {
-                s.ended_at = s.ended_at.map(|_| host_now().wall_ms - since);
+                if let Some((at, _)) = &mut s.ended {
+                    *at = host_now().wall_ms - since;
+                }
             });
             rig.bridge.work.cleanup = Instant::now();
             passes(&mut rig, 1);
@@ -814,12 +816,10 @@ fn sc_a_host_without_its_identity_keeps_its_schedules() {
             };
             assert!(rig.bridge.adopt_identity(&identity, &mut cx));
             let listed = rig.bridge.schedules_here(&rig.sessions);
-            let ended = rig.bridge.end_schedule("00000000");
             let status = rig.bridge.collab_status(None, "00000000");
             let list = rig.bridge.collab_list(None, 0);
             let errors = [
                 listed.as_ref().err().map(|e| e.to_string()),
-                ended.err().map(|e| e.to_string()),
                 status.err().map(|e| e.to_string()),
                 list.err().map(|e| e.to_string()),
             ];
@@ -902,28 +902,70 @@ fn sc_schedules_go_on_after_a_crash() {
     });
 }
 
-/// `atem schedule list` and `atem schedule end`: by the start of an id, as an
-/// item's.
+/// `atem schedule list` shows what a device's list does, and changes nothing.
 #[test]
-fn sc_the_owners_terminal_lists_and_ends_them() {
+fn sc_the_owners_terminal_lists_them() {
     local_test(async |root| {
         let (mut rig, s, _, agent) = sc_rig(root).await;
         ms_busy(&mut rig, &agent, "SC_BUSY").await;
-        let made = sc_new(&mut rig, &s.phone, "SC_TERMINAL");
+        sc_new(&mut rig, &s.phone, "SC_TERMINAL");
         passes(&mut rig, 1);
-        let listed = rig.bridge.schedules_here(&rig.sessions).unwrap();
-        assert_eq!(listed, sc_list(&mut rig, &s.phone).unwrap());
-        for bad in ["1234567", "not hexadecimal", "00000000"] {
-            assert!(rig.bridge.end_schedule(bad).is_err());
-        }
-        let start = &made.schedule_id[..8];
-        let ended = rig.bridge.end_schedule(start).unwrap();
-        assert_eq!(ended, made.schedule_id);
-        let s = &sc_kept(&rig).record;
-        assert_eq!((s.state(), s.rev), (ScheduleState::Ended, 2));
-        assert_eq!(s.last_missed.unwrap().reason, RunReason::ByOwner);
-        let again = rig.bridge.end_schedule(start).unwrap_err().to_string();
-        assert!(again.contains("has ended already"), "{again}");
+        let listed = sc_list(&mut rig, &s.phone).unwrap();
+        sc_hours(&mut rig, 6);
+        let before = sc_kept(&rig).clone();
+        let here = rig.bridge.schedules_here(&rig.sessions).unwrap();
+        assert_eq!((here.len(), here[0].missed), (1, listed[0].missed));
+        assert_eq!(*sc_kept(&rig), before);
+        passes(&mut rig, 1);
+        let here = rig.bridge.schedules_here(&rig.sessions).unwrap();
+        assert_eq!(here, sc_list(&mut rig, &s.phone).unwrap());
+        assert_eq!(here[0].missed, 1);
+    });
+}
+
+/// §16.4, §16.6: an ended schedule says when the host ended it and what did,
+/// its time or a device, to each that asks and to the channel that follows.
+#[test]
+fn sc_an_ended_one_says_when_and_by_what() {
+    local_test(async |root| {
+        let (mut rig, s, _, agent) = sc_rig(root).await;
+        ms_busy(&mut rig, &agent, "SC_BUSY").await;
+        al_channel(&mut rig, &s.log, "dev-phone");
+        let by_mac = sc_new(&mut rig, &s.phone, "SC_BY_MAC");
+        sc_new(&mut rig, &s.phone, "SC_BY_TIME");
+        sc_list(&mut rig, &s.phone).unwrap();
+        let before = host_now().wall_ms;
+        let ended = sc_act(&mut rig, &s.mac, &by_mac, ScheduleAct::End).unwrap();
+        let of = |s: &Schedule| match &s.state {
+            ScheduleState::Ended { at, by } => (*at, by.clone()),
+            other => panic!("ended: {other:?}"),
+        };
+        let (at, by) = of(&ended);
+        assert!((before..=host_now().wall_ms).contains(&at));
+        assert_eq!(by, items::EndedBy::Member(MAC.into()));
+        // The host was off for an hour when the other's time came.
+        passes(&mut rig, 1);
+        rig.bridge.work.schedules_sent.clear();
+        sc_hours(&mut rig, 73);
+        let before = host_now().wall_ms;
+        passes(&mut rig, 1);
+        let sent = std::mem::take(&mut rig.bridge.work.schedules_sent);
+        let changed = items::ScheduleChanged {
+            id: pd_id(),
+            schedule: sent.last().unwrap().1.clone(),
+        };
+        let data = changed.to_json()["data"].clone();
+        let read = items::ScheduleChanged::from_data(&data).unwrap().schedule;
+        let (at, by) = of(&read);
+        assert!((before..=host_now().wall_ms).contains(&at) && at > read.ends_at);
+        assert_eq!(by, items::EndedBy::Time);
+        assert_eq!(data["schedule"]["ended"], json!({"at": at, "by": "time"}));
+        let listed = sc_list(&mut rig, &s.phone).unwrap();
+        assert_eq!(listed[1], read);
+        assert_eq!(of(&listed[0]), of(&ended));
+        let list = ResultBody::Schedules { schedules: listed };
+        let list = serde_json::to_value(list).unwrap();
+        assert_eq!(list["schedules"][0]["ended"]["by"], s.mac.name());
     });
 }
 
@@ -1048,10 +1090,12 @@ fn sc_what_is_told_has_the_fixtures_members() {
         let listed = answered(&mut rig, &s.phone, list());
         let one = &listed["result"]["schedules"][0];
         assert!(one["waits"].is_object() && one["last_missed"].is_object());
-        let pause = ScheduleAct::Pause;
-        let act = items::Request::schedule_act(&pd_id(), &host, &id, &pd_id(), 1, pause);
-        let paused = answered(&mut rig, &s.phone, act);
-        assert_eq!(paused["result"]["schedule"]["reason"], "by owner");
+        for (rev, act) in [(1, ScheduleAct::Pause), (2, ScheduleAct::End)] {
+            let act = items::Request::schedule_act(&pd_id(), &host, &id, &pd_id(), rev, act);
+            let changed = answered(&mut rig, &s.phone, act);
+            let member = if rev == 1 { "reason" } else { "ended" };
+            assert!(!changed["result"]["schedule"][member].is_null());
+        }
         passes(&mut rig, 1);
         let sent = std::mem::take(&mut rig.bridge.work.schedules_sent);
         assert!(sent.len() > 4, "{sent:?}");

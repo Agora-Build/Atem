@@ -43,7 +43,7 @@ fn schedule(every_hours: u64, length_hours: u64) -> ScheduleRecord {
         ends_at: 0,
         next: 0,
         paused: None,
-        ended_at: None,
+        ended: None,
         let_end: false,
         waits: None,
         done: 0,
@@ -61,6 +61,10 @@ fn unmade(hours: u64, reason: RunReason) -> Option<Unmade> {
         due_at: at(hours),
         reason,
     })
+}
+
+fn ended(hours: u64, by: EndedBy) -> ScheduleState {
+    ScheduleState::Ended { at: at(hours), by }
 }
 
 /// It waits for its agent, for `reason`.
@@ -88,7 +92,7 @@ fn a_run_is_due_at_the_start_and_after_each_interval_before_the_end() {
     assert_eq!(s.next_at(), None, "one at the end isn't due");
     assert_eq!((s.missed, s.state()), (0, ScheduleState::Active));
     assert!(s.tick(at(24), true, false));
-    assert_eq!((s.rev, s.state()), (2, ScheduleState::Ended));
+    assert_eq!((s.rev, s.state()), (2, ended(24, EndedBy::Time)));
     assert!(!s.tick(at(400), true, false));
 }
 
@@ -152,25 +156,25 @@ fn a_paused_schedule_has_no_due_runs() {
     s.tick(at(6), true, false);
     made(&mut s);
     s.tick(at(12), true, false);
-    assert!(!s.act(Act::Resume, Some("mac"), at(12)), "it isn't paused");
-    assert!(s.act(Act::Pause, Some("mac"), at(12)));
+    assert!(!s.act(Act::Resume, "mac", at(12)), "it isn't paused");
+    assert!(s.act(Act::Pause, "mac", at(12)));
     assert_eq!(s.state(), ScheduleState::Paused(PauseReason::ByOwner));
     assert_eq!(s.last_missed, unmade(12, Why::ByOwner));
     assert_eq!((s.waits, s.next_at(), s.missed), (None, None, 2));
     assert_eq!((s.sender.as_str(), s.rev), ("phone", 2), "no sender's act");
-    assert!(!s.act(Act::Pause, Some("mac"), at(12)), "paused already");
+    assert!(!s.act(Act::Pause, "mac", at(12)), "paused already");
     assert!(!s.tick(at(31), true, false));
     let mut resumed = s.clone();
-    assert!(resumed.act(Act::Resume, Some("mac"), at(31)));
+    assert!(resumed.act(Act::Resume, "mac", at(31)));
     assert_eq!(resumed.next_at(), Some(at(36)));
     assert_eq!((resumed.sender.as_str(), resumed.rev), ("mac", 3));
     assert_eq!(resumed.missed, 2, "none was due while it was paused");
     // The clock set back while it was paused.
     let mut early = s.clone();
-    early.act(Act::Resume, Some("mac"), at(1));
+    early.act(Act::Resume, "mac", at(1));
     assert_eq!(early.next_at(), Some(at(18)));
     assert!(s.tick(at(48), true, false));
-    assert_eq!((s.state(), s.missed), (ScheduleState::Ended, 2));
+    assert_eq!((s.state(), s.missed), (ended(48, EndedBy::Time), 2));
 }
 
 /// Its sender gone: paused, what was due until then missed for its own
@@ -186,9 +190,9 @@ fn a_schedule_whose_sender_is_removed_is_paused() {
     assert_eq!((s.state(), s.rev, s.missed), (removed, 2, 1));
     assert_eq!(s.last_missed, unmade(0, Why::AgentNotReady));
     assert!(!s.tick(at(2), true, true), "once");
-    assert!(s.act(Act::Resume, Some("mac"), at(2)));
+    assert!(s.act(Act::Resume, "mac", at(2)));
     assert_eq!(s.sender, "mac");
-    s.act(Act::Pause, Some("mac"), at(2));
+    s.act(Act::Pause, "mac", at(2));
     assert!(!s.tick(at(3), true, true));
     assert_eq!(s.state(), ScheduleState::Paused(PauseReason::ByOwner));
 }
@@ -220,26 +224,26 @@ fn let_end_stops_the_question_and_renew_moves_the_end() {
     let mut s = schedule(6, 24);
     let refused = [Act::Renew, Act::LetEnd];
     for act in refused {
-        assert!(!s.act(act, Some("mac"), at(17)));
+        assert!(!s.act(act, "mac", at(17)));
     }
     s.tick(at(18), true, false);
     made(&mut s);
-    assert!(s.act(Act::LetEnd, Some("mac"), at(18)));
+    assert!(s.act(Act::LetEnd, "mac", at(18)));
     assert!(!s.asks_renewal(at(19)) && s.may_renew(at(19)));
-    assert!(!s.act(Act::LetEnd, Some("mac"), at(19)), "it doesn't ask");
+    assert!(!s.act(Act::LetEnd, "mac", at(19)), "it doesn't ask");
     assert_eq!(s.sender, "phone", "no sender's act");
-    assert!(s.act(Act::Renew, Some("mac"), at(20)));
+    assert!(s.act(Act::Renew, "mac", at(20)));
     assert_eq!((s.ends_at, s.next_at()), (at(48), Some(at(24))));
     assert_eq!((s.sender.as_str(), s.rev, s.let_end), ("mac", 3, false));
     assert!(!s.may_renew(at(41)) && s.asks_renewal(at(42)));
     // Paused, it asks and stays paused.
     s.tick(at(42), true, false);
-    s.act(Act::Pause, Some("mac"), at(42));
+    s.act(Act::Pause, "mac", at(42));
     assert!(s.asks_renewal(at(43)));
-    assert!(s.act(Act::Renew, Some("phone"), at(43)));
+    assert!(s.act(Act::Renew, "phone", at(43)));
     assert_eq!(s.state(), ScheduleState::Paused(PauseReason::ByOwner));
     assert_eq!(s.ends_at, at(72));
-    s.act(Act::Resume, None, at(44));
+    s.act(Act::Resume, "mac", at(44));
     assert_eq!(s.next_at(), Some(at(48)));
 }
 
@@ -249,7 +253,7 @@ fn let_end_stops_the_question_and_renew_moves_the_end() {
 fn a_change_of_the_timing_starts_it_anew() {
     let mut s = schedule(6, 24);
     s.tick(at(18), true, false);
-    s.act(Act::LetEnd, None, at(18));
+    s.act(Act::LetEnd, "mac", at(18));
     let before = s.clone();
     s.change("mac", "Another text", 2 * HOUR, None);
     assert_eq!((s.waits, s.next, s.let_end), (before.waits, 4, true));
@@ -260,14 +264,14 @@ fn a_change_of_the_timing_starts_it_anew() {
     assert_eq!((s.waits, s.next_at(), s.missed), (None, Some(at(20)), 4));
     assert_eq!(s.last_missed, unmade(18, Why::ByOwner));
     assert!(!s.let_end);
-    s.act(Act::Pause, None, at(20));
+    s.act(Act::Pause, "mac", at(20));
     s.change("mac", "Another text", HOUR, Some((timing(1, 24), at(21))));
     assert_eq!(s.state(), ScheduleState::Paused(PauseReason::ByOwner));
 }
 
-/// At its end, whoever brings it, what waits and what wasn't handled yet is
-/// missed: a person's `by owner`, else the reason it waited for. Nothing
-/// changes an ended schedule.
+/// At its end, whatever brings it, what waits and what wasn't handled yet is
+/// missed: a person's `by owner`, else the reason it waited for. It says when
+/// the host ended it and what did, and nothing changes it any more.
 #[test]
 fn what_waits_at_the_end_is_missed() {
     let mut by_time = schedule(6, 24);
@@ -277,15 +281,19 @@ fn what_waits_at_the_end_is_missed() {
     assert!(by_time.tick(at(30), true, false));
     assert_eq!((by_time.missed, by_time.waits), (3, None));
     assert_eq!(by_time.last_missed, unmade(18, Why::HostNotReady));
-    assert_eq!(by_time.ended_at, Some(at(30)));
+    assert_eq!(by_time.state(), ended(30, EndedBy::Time));
     by_hand.tick(at(18), true, false);
     waits_for(&mut by_hand, Why::AgentWorking);
-    assert!(by_hand.act(Act::End, None, at(19)));
+    assert!(by_hand.act(Act::End, "mac", at(19)));
     assert_eq!(by_hand.last_missed, unmade(18, Why::ByOwner));
+    let mac = EndedBy::Member("mac".into());
+    assert_eq!(by_hand.state(), ended(19, mac.clone()));
     for act in Act::ALL {
-        assert!(!by_hand.act(act, Some("mac"), at(20)), "{act:?}");
+        assert!(!by_hand.act(act, "mac", at(20)), "{act:?}");
     }
+    assert!(!by_hand.tick(at(30), true, true));
     assert_eq!((by_hand.rev, by_hand.next_at()), (2, None));
+    assert_eq!(by_hand.state(), ended(19, mac));
 }
 
 #[test]
@@ -299,7 +307,12 @@ fn a_record_reads_back_as_written() {
         serde_json::from_str(&serde_json::to_string(s).unwrap()).unwrap()
     };
     assert_eq!(read(&s), s);
-    s.act(Act::Pause, None, at(7));
+    s.act(Act::Pause, "mac", at(7));
+    assert_eq!(read(&s), s);
+    let mut by_time = s.clone();
+    by_time.tick(at(48), true, false);
+    assert_eq!(read(&by_time), by_time);
+    s.act(Act::End, "mac", at(8));
     assert_eq!(read(&s), s);
 }
 

@@ -5,7 +5,7 @@ mod support;
 
 use atem_client::session::host_work::{self, HostTarget, WorkTask};
 use atem_client::session::items::{
-    Aim, EVERY_MS, LENGTH_MS, LiveSession, MAX_CWD_LABEL_BYTES, MAX_EXCERPT_BYTES,
+    Aim, EVERY_MS, EndedBy, LENGTH_MS, LiveSession, MAX_CWD_LABEL_BYTES, MAX_EXCERPT_BYTES,
     MAX_SCHEDULE_RUNS, MAX_SCHEDULES, MAX_START_AHEAD_MS, PauseReason, RUN_MS, Reason, Request,
     Response, ResultBody, Run, RunReason, SCHEDULES_FEATURE, START_LATE_MS, Schedule, ScheduleAct,
     ScheduleAgent, ScheduleAnswer, ScheduleChanged, ScheduleFields, ScheduleState, Status, Target,
@@ -257,6 +257,27 @@ fn daily() -> ScheduleFields {
     }
 }
 
+/// Ended at `at` by another device than its runs' sender.
+fn by_mac(at: u64) -> ScheduleState {
+    let by = EndedBy::Member(s("dev-mac"));
+    ScheduleState::Ended { at, by }
+}
+
+/// It after all its runs, its host `late` at ending it.
+fn at_its_end(late: u64) -> ScheduleFields {
+    let schedule = daily();
+    ScheduleFields {
+        state: ScheduleState::Ended {
+            at: schedule.ends_at + late,
+            by: EndedBy::Time,
+        },
+        next_at: None,
+        done: 14,
+        last: passed(13),
+        ..schedule
+    }
+}
+
 /// It as it was made: its first run isn't due yet.
 fn just_made() -> ScheduleFields {
     ScheduleFields {
@@ -421,7 +442,7 @@ fn schedules() -> Vec<(&'static str, Schedule)> {
             ScheduleFields {
                 rev: 2,
                 text: s(excerpt(&long_text())),
-                state: ScheduleState::Ended,
+                state: by_mac(START + 2 * DAY - HOUR),
                 next_at: None,
                 last: Some(answered(TASK, START + DAY, &long_text())),
                 ..daily()
@@ -451,6 +472,13 @@ fn schedules() -> Vec<(&'static str, Schedule)> {
                 ..daily()
             },
         ),
+        (
+            "one whose end came while its host was off",
+            ScheduleFields {
+                rev: 2,
+                ..at_its_end(HOUR)
+            },
+        ),
     ];
     rows.into_iter()
         .map(|(name, fields)| {
@@ -471,6 +499,7 @@ fn schedules_refused() -> Vec<(&'static str, Value, &'static str)> {
     let waiting = || schedules()[4].1.to_json();
     let paused = || schedules()[11].1.to_json();
     let ended = || schedules()[13].1.to_json();
+    let ended_by = |by: &str| set_in(ended(), "ended", "by", json!(by));
     let last = |run: Value| set(one(), "last", run);
     let completed = || one()["last"].clone();
     let mut cases = vec![
@@ -631,6 +660,65 @@ fn schedules_refused() -> Vec<(&'static str, Value, &'static str)> {
             "reason",
         ),
         (
+            "an ended one without what ended it",
+            unset(ended(), "ended"),
+            "ended",
+        ),
+        (
+            "an active one with what ended it",
+            set(one(), "ended", ended()["ended"].clone()),
+            "ended",
+        ),
+        (
+            "a paused one with what ended it",
+            set(paused(), "ended", ended()["ended"].clone()),
+            "ended",
+        ),
+        (
+            "one ended without the time",
+            set(ended(), "ended", json!({"by": "time"})),
+            "ended",
+        ),
+        (
+            "one ended without by",
+            set(ended(), "ended", json!({"at": START})),
+            "ended",
+        ),
+        (
+            "one ended with a third member",
+            set_in(ended(), "ended", "from", json!("local")),
+            "ended",
+        ),
+        (
+            "a null ended",
+            set(ended(), "ended", Value::Null),
+            "members",
+        ),
+        (
+            "one ended before 1970",
+            set_in(ended(), "ended", "at", json!(-1)),
+            "ended",
+        ),
+        (
+            "one ended at a time as text",
+            set_in(ended(), "ended", "at", json!("1")),
+            "ended",
+        ),
+        ("one ended by a service", ended_by("service:ci"), "ended"),
+        (
+            "one ended by a browser",
+            ended_by("browser:grant-1"),
+            "ended",
+        ),
+        ("one ended by a name there isn't", ended_by("atem"), "ended"),
+        (
+            "one ended by a device id alone",
+            ended_by("dev-mac"),
+            "ended",
+        ),
+        ("one ended by no device id", ended_by("member:"), "ended"),
+        ("one ended by nobody", ended_by(""), "ended"),
+        (
             "one that asks and may not be renewed",
             set(one(), "asks_renewal", json!(true)),
             "asks_renewal",
@@ -732,7 +820,7 @@ fn a_schedule_reads_as_it_was_built() {
     assert_eq!(schedule.sender, "dev-phone");
     assert_eq!(schedule.to_json()["sender"], "member:dev-phone");
 
-    // What the file can't hold: a number beyond 2^53-1.
+    // What the file can't hold: a number beyond 2^53-1, or a fraction.
     let waiting = schedules()[4].1.to_json();
     for key in [
         "rev",
@@ -750,6 +838,11 @@ fn a_schedule_reads_as_it_was_built() {
     for key in ["waits", "last_missed"] {
         let value = set_in(waiting.clone(), key, "due_at", json!(LARGEST + 1));
         assert_eq!(Schedule::read(&value).err(), Some(key));
+    }
+    let ended = schedules()[13].1.to_json();
+    for at in [json!(LARGEST + 1), json!(1.5)] {
+        let value = set_in(ended.clone(), "ended", "at", at);
+        assert_eq!(Schedule::read(&value).err(), Some("ended"));
     }
 }
 
@@ -795,13 +888,21 @@ fn a_schedule_no_reader_takes_is_not_built() {
         (|f| f.asks_renewal = true, "asks_renewal"),
         (
             |f| {
-                f.state = ScheduleState::Ended;
+                f.state = by_mac(START);
                 f.next_at = None;
                 f.may_renew = true;
             },
             "may_renew",
         ),
-        (|f| f.state = ScheduleState::Ended, "next_at"),
+        (|f| f.state = by_mac(START), "next_at"),
+        (|f| f.state = by_mac(LARGEST + 1), "ended"),
+        (
+            |f| {
+                let by = EndedBy::Member(s("dev-mac/1"));
+                f.state = ScheduleState::Ended { at: START, by };
+            },
+            "ended",
+        ),
         (
             |f| f.state = ScheduleState::Paused(PauseReason::SenderRemoved),
             "next_at",
@@ -858,7 +959,7 @@ fn the_names_and_reasons() {
         assert_eq!(ScheduleAct::parse(name), None, "{name:?}");
     }
     assert_eq!(ScheduleState::Active.as_str(), "active");
-    assert_eq!(ScheduleState::Ended.as_str(), "ended");
+    assert_eq!(by_mac(START).as_str(), "ended");
     for (reason, text) in [
         (PauseReason::ByOwner, "by owner"),
         (PauseReason::SenderRemoved, "sender removed"),
@@ -1616,7 +1717,7 @@ fn paused() -> ScheduleFields {
 
 fn ended() -> ScheduleFields {
     ScheduleFields {
-        state: ScheduleState::Ended,
+        state: by_mac(START + 2 * DAY - HOUR),
         next_at: None,
         ..first_run_failed()
     }
@@ -1646,13 +1747,6 @@ fn results() -> Vec<(&'static str, Request, Response)> {
         ..just_made()
     })
     .unwrap();
-    let at_its_end = ScheduleFields {
-        state: ScheduleState::Ended,
-        next_at: None,
-        done: 14,
-        last: passed(13),
-        ..daily()
-    };
     vec![
         ("no schedule", list(), ResultBody::Schedules(Vec::new())),
         (
@@ -1688,7 +1782,7 @@ fn results() -> Vec<(&'static str, Request, Response)> {
         (
             "an act sent again: since it was accepted, only the host itself changed the schedule, at its end",
             act(ScheduleAct::LetEnd),
-            one(at_rev(at_its_end, SCHEDULE, 5)),
+            one(at_rev(at_its_end(0), SCHEDULE, 5)),
         ),
     ]
     .into_iter()
@@ -2050,7 +2144,8 @@ fn changes() -> Vec<(&'static str, ScheduleChanged)> {
         ("its run works", changed(2)),
         ("its run waits for its agent", changed(4)),
         ("it asks to be renewed", changed(8)),
-        ("it ended", changed(13)),
+        ("a person ended it", changed(13)),
+        ("its end came", changed(16)),
     ]
 }
 
@@ -2100,7 +2195,7 @@ fn a_schedule_change_carries_one_schedule() {
 
 // --------------------------------------------------------------- the file
 
-const NOTE: &str = "Schedules (designs/messages-and-tasks.md §16), read and built by the shared core (crates/atem-client, session/items/schedule.rs). schedules: `schedule` objects that read (§16.6), as `schedule_list`, `schedule_get`, `schedule_put`, `schedule_act` and `schedule_changed` carry them: `reason` only beside `paused`, `next_at` and `waits` only while `active`, `asks_renewal` only with `may_renew`, `may_renew` never once ended, a waiting run never for `run not over` or `by owner`; `last` a run with the status and reason of its receipt (never `sent` or `relayed`; a reason the table of §6 doesn't hold is kept) and the first 256 bytes of its answer, cut at a character, only when `completed`. schedules_refused: ones no reader takes, each with `why` (the member or rule that refuses it; a run's own rule is `last` there). requests: the `session` messages `schedule_list`, `schedule_get`, `schedule_put` (`rev` 0 makes a schedule, with `timing` and `session`; another `rev` changes one, never with `session`) and `schedule_act` (§16.5), each with the `feature` a host lists to serve it; requests_refused: messages no reader takes as one of them, each with `why` (a host answers every one `invalid_request`). `first_at` is held to the host's clock there, so any time reads. gates: whether a host whose welcome lists `features` is sent the `request` (its op). results: `host_work_result` data that answers them, `{kind: schedules, schedules}` (at most 20, each once) for the list and `{kind: schedule, schedule, text?, runs?}` for the others, `text` and `runs` (at most 50, each once, newest first) together and for a `schedule_get` only, the schedule's own `text` exactly the start of it; results_refused with `why`. answers: a `request`, a `result` that reads, and whether it answers the request: its `re` and host triple; then the schedule the request names, with its text and runs for a `schedule_get` alone, and for a `schedule_put` and a `schedule_act` with a `rev` past the one asked with. schedule_changed: the unsolicited `session` message a host sends a channel after it answered a `schedule_list` there, one schedule each; schedule_changed_refused with `why`. An activity entry's `schedule_id` is in items-v1.json.";
+const NOTE: &str = "Schedules (designs/messages-and-tasks.md §16), read and built by the shared core (crates/atem-client, session/items/schedule.rs). schedules: `schedule` objects that read (§16.6), as `schedule_list`, `schedule_get`, `schedule_put`, `schedule_act` and `schedule_changed` carry them: `reason` only beside `paused`, `ended` exactly beside the state `ended`: `at` when the host ended it and `by` what did, `time` (its end came) or `member:<device_id>`, `next_at` and `waits` only while `active`, `asks_renewal` only with `may_renew`, `may_renew` never once ended, a waiting run never for `run not over` or `by owner`; `last` a run with the status and reason of its receipt (never `sent` or `relayed`; a reason the table of §6 doesn't hold is kept) and the first 256 bytes of its answer, cut at a character, only when `completed`. schedules_refused: ones no reader takes, each with `why` (the member or rule that refuses it; a run's own rule is `last` there). requests: the `session` messages `schedule_list`, `schedule_get`, `schedule_put` (`rev` 0 makes a schedule, with `timing` and `session`; another `rev` changes one, never with `session`) and `schedule_act` (§16.5), each with the `feature` a host lists to serve it; requests_refused: messages no reader takes as one of them, each with `why` (a host answers every one `invalid_request`). `first_at` is held to the host's clock there, so any time reads. gates: whether a host whose welcome lists `features` is sent the `request` (its op). results: `host_work_result` data that answers them, `{kind: schedules, schedules}` (at most 20, each once) for the list and `{kind: schedule, schedule, text?, runs?}` for the others, `text` and `runs` (at most 50, each once, newest first) together and for a `schedule_get` only, the schedule's own `text` exactly the start of it; results_refused with `why`. answers: a `request`, a `result` that reads, and whether it answers the request: its `re` and host triple; then the schedule the request names, with its text and runs for a `schedule_get` alone, and for a `schedule_put` and a `schedule_act` with a `rev` past the one asked with. schedule_changed: the unsolicited `session` message a host sends a channel after it answered a `schedule_list` there, one schedule each; schedule_changed_refused with `why`. An activity entry's `schedule_id` is in items-v1.json.";
 
 fn vectors() -> Value {
     fn read<T>(cases: Vec<(&'static str, T)>, key: &str, json: fn(&T) -> Value) -> Value {

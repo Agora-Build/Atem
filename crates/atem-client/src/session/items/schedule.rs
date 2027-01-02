@@ -210,24 +210,64 @@ impl PauseReason {
     }
 }
 
-/// A schedule's state.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub enum ScheduleState {
-    Active,
-    Paused(PauseReason),
-    Ended,
+/// What ended a schedule (§16.4).
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub enum EndedBy {
+    /// `time`: its end came.
+    Time,
+    /// `member:<device_id>`: that member device.
+    Member(String),
 }
 
-impl ScheduleState {
-    /// The wire name, without a pause's reason.
-    pub const fn as_str(self) -> &'static str {
+impl EndedBy {
+    /// The contract text.
+    pub fn to_text(&self) -> String {
         match self {
-            ScheduleState::Active => "active",
-            ScheduleState::Paused(_) => "paused",
-            ScheduleState::Ended => "ended",
+            EndedBy::Time => TIME.to_owned(),
+            EndedBy::Member(device_id) => format!("{MEMBER}{device_id}"),
         }
     }
 
+    pub fn parse(text: &str) -> Option<EndedBy> {
+        match text.strip_prefix(MEMBER) {
+            Some(device_id) => Some(EndedBy::Member(device_id.to_owned())),
+            None => (text == TIME).then_some(EndedBy::Time),
+        }
+        .filter(EndedBy::valid)
+    }
+
+    fn valid(&self) -> bool {
+        match self {
+            EndedBy::Time => true,
+            EndedBy::Member(device_id) => id_ok(device_id),
+        }
+    }
+}
+
+/// A schedule's state.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub enum ScheduleState {
+    Active,
+    Paused(PauseReason),
+    /// For good: when the host ended it (ms), and what did.
+    Ended {
+        at: u64,
+        by: EndedBy,
+    },
+}
+
+impl ScheduleState {
+    /// The wire name, without a pause's reason or what ended it.
+    pub const fn as_str(&self) -> &'static str {
+        match self {
+            ScheduleState::Active => "active",
+            ScheduleState::Paused(_) => "paused",
+            ScheduleState::Ended { .. } => "ended",
+        }
+    }
+
+    /// `state`, with `reason` beside `paused` alone and `ended` beside
+    /// `ended` alone.
     fn read(o: &Fields) -> Result<ScheduleState, &'static str> {
         let reason = match o.get("reason") {
             None => None,
@@ -238,11 +278,24 @@ impl ScheduleState {
                     .ok_or("reason")?,
             ),
         };
-        match (text(o, "state")?, reason) {
-            ("active", None) => Ok(ScheduleState::Active),
-            ("ended", None) => Ok(ScheduleState::Ended),
-            ("paused", Some(reason)) => Ok(ScheduleState::Paused(reason)),
-            ("active" | "ended" | "paused", _) => Err("reason"),
+        let ended = match o.get("ended") {
+            None => None,
+            Some(ended) => Some(
+                object(ended, &["at", "by"], &[])
+                    .and_then(|o| {
+                        let by = EndedBy::parse(text(o, "by")?).ok_or("by")?;
+                        let at = number(o, "at")?;
+                        Ok(ScheduleState::Ended { at, by })
+                    })
+                    .map_err(|_| "ended")?,
+            ),
+        };
+        match (text(o, "state")?, reason, ended) {
+            ("active", None, None) => Ok(ScheduleState::Active),
+            ("paused", Some(reason), None) => Ok(ScheduleState::Paused(reason)),
+            ("ended", None, Some(ended)) => Ok(ended),
+            ("active" | "ended", Some(_), _) | ("paused", None, _) => Err("reason"),
+            ("active" | "paused" | "ended", ..) => Err("ended"),
             _ => Err("state"),
         }
     }
@@ -549,8 +602,15 @@ impl Schedule {
             ("run_ms", RUN_MS.contains(&self.run_ms)),
             ("ends_at", self.ends_at > self.starts_at),
             (
+                "ended",
+                match &self.state {
+                    ScheduleState::Ended { at, by } => *at <= MAX_SAFE_INTEGER && by.valid(),
+                    _ => true,
+                },
+            ),
+            (
                 "may_renew",
-                !self.may_renew || self.state != ScheduleState::Ended,
+                !self.may_renew || !matches!(self.state, ScheduleState::Ended { .. }),
             ),
             ("asks_renewal", !self.asks_renewal || self.may_renew),
             ("next_at", self.next_at.is_none() || active),
@@ -607,8 +667,12 @@ impl Schedule {
             "missed": self.missed,
             "failures": self.failures,
         });
-        if let ScheduleState::Paused(reason) = self.state {
-            o["reason"] = json!(reason.as_text());
+        match &self.state {
+            ScheduleState::Active => {}
+            ScheduleState::Paused(reason) => o["reason"] = json!(reason.as_text()),
+            ScheduleState::Ended { at, by } => {
+                o["ended"] = json!({"at": at, "by": by.to_text()});
+            }
         }
         if let Some(at) = self.next_at {
             o["next_at"] = json!(at);
@@ -649,7 +713,7 @@ impl Schedule {
                 "missed",
                 "failures",
             ],
-            &["reason", "next_at", "waits", "last", "last_missed"],
+            &["reason", "ended", "next_at", "waits", "last", "last_missed"],
         )?;
         let flag = |key: &'static str| o[key].as_bool().ok_or(key);
         let unmade = |key: &'static str| match o.get(key) {
@@ -704,6 +768,7 @@ impl Schedule {
 }
 
 const MEMBER: &str = "member:";
+const TIME: &str = "time";
 
 impl Serialize for Schedule {
     fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {

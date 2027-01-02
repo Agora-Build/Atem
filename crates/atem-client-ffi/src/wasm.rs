@@ -2351,7 +2351,8 @@ pub fn activity_changed_read(message_json: String) -> JsResult<JsValue> {
 /// endsAt, state, asksRenewal, mayRenew, nextAt?, waits?: {dueAt, reason},
 /// done, failed, missed, failures, last?: {taskId, dueAt, status, reason?,
 /// at, answer?}, lastMissed?: {dueAt, reason}}`, `state` `{type: "active"}`,
-/// `{type: "paused", reason}` or `{type: "ended"}`.
+/// `{type: "paused", reason}` or `{type: "ended", at, by}`, `by` `{type:
+/// "time"}` or `{type: "member", deviceId}`.
 #[wasm_bindgen(js_name = scheduleRead)]
 pub fn schedule_read(schedule_json: String) -> JsResult<JsValue> {
     ok(crate::schedules::schedule_read(schedule_json))

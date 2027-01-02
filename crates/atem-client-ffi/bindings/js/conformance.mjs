@@ -3314,6 +3314,10 @@ const scheduleObject = (r) => {
   };
   if (r.agent.session != null) out.agent.session = { session_id: r.agent.session.sessionId, process_gen: r.agent.session.processGen };
   if (r.state.type === "paused") out.reason = r.state.reason.replaceAll("_", " ");
+  if (r.state.type === "ended") {
+    const by = r.state.by;
+    out.ended = { at: r.state.at, by: by.type === "member" ? `member:${by.deviceId}` : by.type };
+  }
   if (r.nextAt != null) out.next_at = r.nextAt;
   if (r.waits != null) out.waits = dueRunObject(r.waits);
   if (r.last != null) out.last = runObject(r.last);
@@ -3321,9 +3325,9 @@ const scheduleObject = (r) => {
   return out;
 };
 check("schedules: each reads as the vectors say, and what one may hold (§16.6, §16.7)", () => {
-  eq(schedules.schedules.length, 16);
+  eq(schedules.schedules.length, 17);
   for (const c of schedules.schedules) same(scheduleObject(m.scheduleRead(str(c.schedule))), c.schedule, c.name);
-  eq(schedules.schedules_refused.length, 67);
+  eq(schedules.schedules_refused.length, 82);
   for (const c of schedules.schedules_refused) refusedFor(() => m.scheduleRead(str(c.schedule)), c.why, c.name);
   throwsCode(() => m.scheduleRead('{"rev":1,"rev":2}'), "not_strict_json");
   const [hour, day] = [3600000, 86400000];
@@ -3397,7 +3401,7 @@ check("schedules: the requests' results and schedule_changed (§16.5)", () => {
   for (const c of schedules.results_refused) refusedFor(() => m.itemResultRead(session(c.result)), c.why, c.name);
   eq(schedules.answers.length, 22);
   for (const c of schedules.answers) eq(m.itemResultAnswers(str(c.request), session(c.result)), c.answers, c.name);
-  eq(schedules.schedule_changed.length, 4);
+  eq(schedules.schedule_changed.length, 5);
   for (const c of schedules.schedule_changed) {
     const changed = m.scheduleChangedRead(str(c.message));
     eq(changed.id, c.message.data.id, c.name);

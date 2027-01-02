@@ -3930,7 +3930,14 @@ fun main(args: Array<String>) {
                 out["state"] = "paused"
                 out["reason"] = words(state.reason.name)
             }
-            is ScheduleState.Ended -> out["state"] = "ended"
+            is ScheduleState.Ended -> {
+                out["state"] = "ended"
+                val by = when (val what = state.by) {
+                    is ScheduleEndedBy.Time -> "time"
+                    is ScheduleEndedBy.Member -> "member:${what.deviceId}"
+                }
+                out["ended"] = mapOf("at" to state.at.toLong(), "by" to by)
+            }
         }
         out["asks_renewal"] = r.asksRenewal
         out["may_renew"] = r.mayRenew
@@ -3946,10 +3953,10 @@ fun main(args: Array<String>) {
     }
     check("schedules: each reads as the vectors say, and what one may hold (§16.6, §16.7)") {
         val read = schedules["schedules"].arr()
-        eq(read.size, 16)
+        eq(read.size, 17)
         for (c in read) eq(scheduleObject(scheduleRead(Json.write(c["schedule"]))), c["schedule"], c["name"].s())
         val refused = schedules["schedules_refused"].arr()
-        eq(refused.size, 67)
+        eq(refused.size, 82)
         for (c in refused) refusedFor(c["why"].s(), c["name"].s()) { scheduleRead(Json.write(c["schedule"])) }
         throwsCode("not_strict_json") { scheduleRead("{\"rev\":1,\"rev\":2}") }
         val hour = 3_600_000uL
@@ -4039,7 +4046,7 @@ fun main(args: Array<String>) {
         eq(answers.size, 22)
         for (c in answers) eq(itemResultAnswers(Json.write(c["request"]), session(c["result"])), c["answers"] as Boolean, c["name"].s())
         val changes = schedules["schedule_changed"].arr()
-        eq(changes.size, 4)
+        eq(changes.size, 5)
         for (c in changes) {
             val changed = scheduleChangedRead(Json.write(c["message"]))
             eq(changed.id, c["message"]["data"]["id"], c["name"].s())

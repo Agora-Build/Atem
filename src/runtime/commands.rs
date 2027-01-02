@@ -8,7 +8,7 @@ use super::delegated::decisions::Decision;
 use super::protocol::{ClientMsg, LaunchEnv, RuntimeMsg, SessionSummary};
 use super::session_group::Caller;
 use anyhow::{Context, Result, anyhow, bail};
-use atem_client::session::items::{Entry, EntryTo, Kind, Reason, Schedule, ScheduleState};
+use atem_client::session::items::{EndedBy, Entry, EntryTo, Kind, Reason, Schedule, ScheduleState};
 use std::collections::BTreeMap;
 use std::io::IsTerminal;
 use std::path::Path;
@@ -277,13 +277,10 @@ fn host_lines(host: &super::collab::HostView) -> Vec<String> {
 /// `atem schedule`: this host's schedules (designs/messages-and-tasks.md
 /// §16), at the owner's terminal.
 pub async fn schedule(command: crate::cli::ScheduleCommands) -> Result<()> {
-    use crate::cli::ScheduleCommands;
+    let crate::cli::ScheduleCommands::List = command;
     crate::auth::require_pairing("schedules")?;
     let mut client = RuntimeClient::connect_existing().await?;
-    let request = match command {
-        ScheduleCommands::List => ClientMsg::ScheduleList,
-        ScheduleCommands::End { id } => ClientMsg::ScheduleEnd { id },
-    };
+    let request = ClientMsg::ScheduleList;
     client.send(&request).await?;
     let lines = reply(&mut client, request.op(), |m| match m {
         RuntimeMsg::Schedules { schedules } if schedules.is_empty() => {
@@ -292,7 +289,6 @@ pub async fn schedule(command: crate::cli::ScheduleCommands) -> Result<()> {
         RuntimeMsg::Schedules { schedules } => {
             Some(schedules.iter().flat_map(schedule_lines).collect())
         }
-        RuntimeMsg::ScheduleEnded { schedule_id } => Some(vec![format!("{schedule_id}: ended")]),
         _ => None,
     })
     .await?;
@@ -305,16 +301,23 @@ pub async fn schedule(command: crate::cli::ScheduleCommands) -> Result<()> {
 /// What `atem schedule list` prints for `s`. Its text and its folder's name
 /// reach the terminal with their controls escaped.
 fn schedule_lines(s: &Schedule) -> Vec<String> {
-    let state = match s.state {
+    let time = |ms: u64| crate::token::format_local_timestamp(ms / 1000).unwrap_or_default();
+    let state = match &s.state {
+        ScheduleState::Active => "active".to_owned(),
         ScheduleState::Paused(why) => format!("paused ({})", why.as_text()),
-        state => state.as_str().to_owned(),
+        ScheduleState::Ended { at, by } => {
+            let by = match by {
+                EndedBy::Time => "its time",
+                EndedBy::Member(device_id) => device_id,
+            };
+            format!("ended {} by {by}", time(*at))
+        }
     };
     let asks = if s.asks_renewal {
         ", asks to be renewed"
     } else {
         ""
     };
-    let time = |ms: u64| crate::token::format_local_timestamp(ms / 1000).unwrap_or_default();
     let mut lines = vec![
         format!("{}  {state}{asks}", s.schedule_id),
         format!(
@@ -762,12 +765,13 @@ mod tests {
         let paused = ScheduleFields {
             state: ScheduleState::Paused(PauseReason::SenderRemoved),
             asks_renewal: false,
+            may_renew: false,
             next_at: None,
             waits: None,
             ..active
         };
         assert_eq!(
-            shown(paused),
+            shown(paused.clone()),
             [
                 format!("{id}  paused (sender removed)"),
                 "  Check the build".into(),
@@ -775,6 +779,18 @@ mod tests {
                 "  2 done, 1 failed, 0 missed".into(),
             ]
         );
+        for (by, name) in [
+            (EndedBy::Time, "its time"),
+            (EndedBy::Member("dev-phone".into()), "dev-phone"),
+        ] {
+            let at = 72 * HOUR;
+            let ended = ScheduleFields {
+                state: ScheduleState::Ended { at, by },
+                ..paused.clone()
+            };
+            let state = format!("{id}  ended {} by {name}", time(72));
+            assert_eq!(shown(ended)[0], state);
+        }
         assert_eq!(interval(61 * 60_000), "1h 1m");
     }
 

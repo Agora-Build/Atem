@@ -4568,8 +4568,16 @@ final class ConformanceTests: XCTestCase {
             case let .paused(reason):
                 out["state"] = "paused"
                 out["reason"] = words(String(describing: reason))
-            case .ended:
+            case let .ended(at, by):
                 out["state"] = "ended"
+                var ended: [String: Any] = ["at": NSNumber(value: at)]
+                switch by {
+                case .time:
+                    ended["by"] = "time"
+                case let .member(deviceId):
+                    ended["by"] = "member:\(deviceId)"
+                }
+                out["ended"] = ended
             }
             out["asks_renewal"] = r.asksRenewal
             out["may_renew"] = r.mayRenew
@@ -4585,10 +4593,10 @@ final class ConformanceTests: XCTestCase {
         }
         check("schedules: each reads as the vectors say, and what one may hold (§16.6, §16.7)") {
             let read = a(schedules["schedules"]).map(o)
-            try eq(read.count, 16)
+            try eq(read.count, 17)
             for c in read { try eq(canon(scheduleObject(try scheduleRead(scheduleJson: js(c["schedule"]!)))), canon(c["schedule"]!), s(c["name"])) }
             let refused = a(schedules["schedules_refused"]).map(o)
-            try eq(refused.count, 67)
+            try eq(refused.count, 82)
             for c in refused { try refusedFor(s(c["why"]), s(c["name"])) { _ = try scheduleRead(scheduleJson: js(c["schedule"]!)) } }
             try throwsCode("not_strict_json") { _ = try scheduleRead(scheduleJson: "{\"rev\":1,\"rev\":2}") }
             let hour: UInt64 = 3_600_000
@@ -4682,7 +4690,7 @@ final class ConformanceTests: XCTestCase {
             try eq(answers.count, 22)
             for c in answers { try eq(itemResultAnswers(requestJson: js(c["request"]!), resultJson: session(c["result"]!)), c["answers"] as! Bool, s(c["name"])) }
             let changes = a(schedules["schedule_changed"]).map(o)
-            try eq(changes.count, 4)
+            try eq(changes.count, 5)
             for c in changes {
                 let data = o(o(c["message"])["data"])
                 let changed = try scheduleChangedRead(messageJson: js(c["message"]!))

@@ -4405,10 +4405,10 @@ mod item_ops {
     use super::*;
     use atem_client::session::host_work::{HostTarget, INTERRUPT_ROLLBACK_FEATURE, WORK_FEATURE};
     use atem_client::session::items::{
-        ACTIVITY_FEATURE, Activity, ActivityChanged, Aim, Content, Entry, EntryFrom, EntryTo, Item,
-        Kind, LiveSession, MESSAGES_FEATURE, Message, Reason, Request, Response, ResultBody,
-        SCHEDULES_FEATURE, Schedule, ScheduleAct, ScheduleAgent, ScheduleAnswer, ScheduleChanged,
-        ScheduleFields, ScheduleState, Status, Target, Timing,
+        ACTIVITY_FEATURE, Activity, ActivityChanged, Aim, Content, EndedBy, Entry, EntryFrom,
+        EntryTo, Item, Kind, LiveSession, MESSAGES_FEATURE, Message, Reason, Request, Response,
+        ResultBody, SCHEDULES_FEATURE, Schedule, ScheduleAct, ScheduleAgent, ScheduleAnswer,
+        ScheduleChanged, ScheduleFields, ScheduleState, Status, Target, Timing,
     };
 
     const MINE: &str = "aaaaaaaa-0000-4000-8000-0000000000a0";
@@ -5112,7 +5112,14 @@ mod item_ops {
         }
     }
 
+    /// What the host's `schedule_act` answers: a person ended it.
+    fn ended() -> ScheduleState {
+        let by = EndedBy::Member("dev-phone".into());
+        ScheduleState::Ended { at: AT + 1, by }
+    }
+
     fn schedule(schedule_id: &str, rev: u64, state: ScheduleState) -> Schedule {
+        let next_at = (state == ScheduleState::Active).then_some(AT + DAY);
         Schedule::new(ScheduleFields {
             schedule_id: schedule_id.into(),
             rev,
@@ -5131,7 +5138,7 @@ mod item_ops {
             state,
             asks_renewal: false,
             may_renew: false,
-            next_at: (state == ScheduleState::Active).then_some(AT + DAY),
+            next_at,
             waits: None,
             done: 0,
             failed: 0,
@@ -5165,10 +5172,9 @@ mod item_ops {
                 next,
                 ScheduleState::Active,
             )))),
-            Some("schedule_act") => ResultBody::Schedule(Box::new(ScheduleAnswer::new(named(
-                next,
-                ScheduleState::Ended,
-            )))),
+            Some("schedule_act") => {
+                ResultBody::Schedule(Box::new(ScheduleAnswer::new(named(next, ended()))))
+            }
             _ => {
                 let all = vec![schedule(SCHEDULE, 1, ScheduleState::Active)];
                 return vec![
@@ -5305,11 +5311,9 @@ mod item_ops {
         let sent = attached
             .send_schedule_act(SCHEDULE, DECISION, 2, ScheduleAct::End, now())
             .unwrap();
-        let ended = answered(sent, &mut attached);
-        assert_eq!(
-            (ended.schedule().rev, ended.schedule().state),
-            (3, ScheduleState::Ended)
-        );
+        let answer = answered(sent, &mut attached);
+        let schedule = answer.schedule();
+        assert_eq!((schedule.rev, &schedule.state), (3, &ended()));
     }
 
     /// An answer that isn't its request's fails the record: another

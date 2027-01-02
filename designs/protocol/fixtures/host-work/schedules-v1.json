@@ -151,6 +151,10 @@
               },
               "asks_renewal": false,
               "done": 2,
+              "ended": {
+                "at": 1793433600000,
+                "by": "member:dev-mac"
+              },
               "ends_at": 1794474000000,
               "every_ms": 86400000,
               "failed": 0,
@@ -587,6 +591,10 @@
             },
             "asks_renewal": false,
             "done": 14,
+            "ended": {
+              "at": 1794474000000,
+              "by": "time"
+            },
             "ends_at": 1794474000000,
             "every_ms": 86400000,
             "failed": 0,
@@ -657,6 +665,10 @@
             },
             "asks_renewal": false,
             "done": 1,
+            "ended": {
+              "at": 1793433600000,
+              "by": "member:dev-mac"
+            },
             "ends_at": 1794474000000,
             "every_ms": 86400000,
             "failed": 1,
@@ -1718,7 +1730,7 @@
     }
   ],
   "name": "schedules-v1",
-  "note": "Schedules (designs/messages-and-tasks.md §16), read and built by the shared core (crates/atem-client, session/items/schedule.rs). schedules: `schedule` objects that read (§16.6), as `schedule_list`, `schedule_get`, `schedule_put`, `schedule_act` and `schedule_changed` carry them: `reason` only beside `paused`, `next_at` and `waits` only while `active`, `asks_renewal` only with `may_renew`, `may_renew` never once ended, a waiting run never for `run not over` or `by owner`; `last` a run with the status and reason of its receipt (never `sent` or `relayed`; a reason the table of §6 doesn't hold is kept) and the first 256 bytes of its answer, cut at a character, only when `completed`. schedules_refused: ones no reader takes, each with `why` (the member or rule that refuses it; a run's own rule is `last` there). requests: the `session` messages `schedule_list`, `schedule_get`, `schedule_put` (`rev` 0 makes a schedule, with `timing` and `session`; another `rev` changes one, never with `session`) and `schedule_act` (§16.5), each with the `feature` a host lists to serve it; requests_refused: messages no reader takes as one of them, each with `why` (a host answers every one `invalid_request`). `first_at` is held to the host's clock there, so any time reads. gates: whether a host whose welcome lists `features` is sent the `request` (its op). results: `host_work_result` data that answers them, `{kind: schedules, schedules}` (at most 20, each once) for the list and `{kind: schedule, schedule, text?, runs?}` for the others, `text` and `runs` (at most 50, each once, newest first) together and for a `schedule_get` only, the schedule's own `text` exactly the start of it; results_refused with `why`. answers: a `request`, a `result` that reads, and whether it answers the request: its `re` and host triple; then the schedule the request names, with its text and runs for a `schedule_get` alone, and for a `schedule_put` and a `schedule_act` with a `rev` past the one asked with. schedule_changed: the unsolicited `session` message a host sends a channel after it answered a `schedule_list` there, one schedule each; schedule_changed_refused with `why`. An activity entry's `schedule_id` is in items-v1.json.",
+  "note": "Schedules (designs/messages-and-tasks.md §16), read and built by the shared core (crates/atem-client, session/items/schedule.rs). schedules: `schedule` objects that read (§16.6), as `schedule_list`, `schedule_get`, `schedule_put`, `schedule_act` and `schedule_changed` carry them: `reason` only beside `paused`, `ended` exactly beside the state `ended`: `at` when the host ended it and `by` what did, `time` (its end came) or `member:<device_id>`, `next_at` and `waits` only while `active`, `asks_renewal` only with `may_renew`, `may_renew` never once ended, a waiting run never for `run not over` or `by owner`; `last` a run with the status and reason of its receipt (never `sent` or `relayed`; a reason the table of §6 doesn't hold is kept) and the first 256 bytes of its answer, cut at a character, only when `completed`. schedules_refused: ones no reader takes, each with `why` (the member or rule that refuses it; a run's own rule is `last` there). requests: the `session` messages `schedule_list`, `schedule_get`, `schedule_put` (`rev` 0 makes a schedule, with `timing` and `session`; another `rev` changes one, never with `session`) and `schedule_act` (§16.5), each with the `feature` a host lists to serve it; requests_refused: messages no reader takes as one of them, each with `why` (a host answers every one `invalid_request`). `first_at` is held to the host's clock there, so any time reads. gates: whether a host whose welcome lists `features` is sent the `request` (its op). results: `host_work_result` data that answers them, `{kind: schedules, schedules}` (at most 20, each once) for the list and `{kind: schedule, schedule, text?, runs?}` for the others, `text` and `runs` (at most 50, each once, newest first) together and for a `schedule_get` only, the schedule's own `text` exactly the start of it; results_refused with `why`. answers: a `request`, a `result` that reads, and whether it answers the request: its `re` and host triple; then the schedule the request names, with its text and runs for a `schedule_get` alone, and for a `schedule_put` and a `schedule_act` with a `rev` past the one asked with. schedule_changed: the unsolicited `session` message a host sends a channel after it answered a `schedule_list` there, one schedule each; schedule_changed_refused with `why`. An activity entry's `schedule_id` is in items-v1.json.",
   "requests": [
     {
       "feature": "host.schedules",
@@ -3618,6 +3630,10 @@
               },
               "asks_renewal": false,
               "done": 2,
+              "ended": {
+                "at": 1793433600000,
+                "by": "member:dev-mac"
+              },
               "ends_at": 1794474000000,
               "every_ms": 86400000,
               "failed": 0,
@@ -3941,6 +3957,10 @@
             },
             "asks_renewal": false,
             "done": 14,
+            "ended": {
+              "at": 1794474000000,
+              "by": "time"
+            },
             "ends_at": 1794474000000,
             "every_ms": 86400000,
             "failed": 0,
@@ -4071,6 +4091,10 @@
               },
               "asks_renewal": false,
               "done": 2,
+              "ended": {
+                "at": 1793433600000,
+                "by": "member:dev-mac"
+              },
               "ends_at": 1794474000000,
               "every_ms": 86400000,
               "failed": 0,
@@ -4223,6 +4247,10 @@
               },
               "asks_renewal": false,
               "done": 2,
+              "ended": {
+                "at": 1793433600000,
+                "by": "member:dev-mac"
+              },
               "ends_at": 1794474000000,
               "every_ms": 86400000,
               "failed": 0,
@@ -6294,6 +6322,10 @@
             },
             "asks_renewal": false,
             "done": 2,
+            "ended": {
+              "at": 1793433600000,
+              "by": "member:dev-mac"
+            },
             "ends_at": 1794474000000,
             "every_ms": 86400000,
             "failed": 0,
@@ -6320,7 +6352,55 @@
         },
         "type": "session"
       },
-      "name": "it ended"
+      "name": "a person ended it"
+    },
+    {
+      "message": {
+        "data": {
+          "id": "33333333-3333-4333-8333-333333333333",
+          "op": "schedule_changed",
+          "schedule": {
+            "agent": {
+              "cwd_label": "Atem",
+              "provider": "claude",
+              "session": {
+                "process_gen": "c26b7a8f-9e0d-4c1b-9a2f-4e3d2c1b0a9f",
+                "session_id": "ses-aaaaaaaaaaaa"
+              }
+            },
+            "asks_renewal": false,
+            "done": 14,
+            "ended": {
+              "at": 1794477600000,
+              "by": "time"
+            },
+            "ends_at": 1794474000000,
+            "every_ms": 86400000,
+            "failed": 0,
+            "failures": 0,
+            "last": {
+              "answer": "All 412 tests pass.",
+              "at": 1794388020000,
+              "due_at": 1794387600000,
+              "status": "completed",
+              "task_id": "7d1c2b3a-4f5e-4d6c-8b7a-9f8e7d6c5b4a"
+            },
+            "length_ms": 1209600000,
+            "may_renew": false,
+            "missed": 0,
+            "rev": 2,
+            "run_ms": 7200000,
+            "schedule_id": "9f3e4d5c-6b7a-4f8e-ad9c-1b0a9f8e7d6c",
+            "sender": "member:dev-phone",
+            "starts_at": 1793264400000,
+            "state": "ended",
+            "text": "Run the tests and say what failed."
+          },
+          "v": 1
+        },
+        "type": "session"
+      },
+      "name": "its end came"
     }
   ],
   "schedule_changed_refused": [
@@ -7111,6 +7191,10 @@
         },
         "asks_renewal": false,
         "done": 2,
+        "ended": {
+          "at": 1793433600000,
+          "by": "member:dev-mac"
+        },
         "ends_at": 1794474000000,
         "every_ms": 86400000,
         "failed": 0,
@@ -7205,6 +7289,46 @@
         "sender": "member:dev-phone",
         "starts_at": 1793264400000,
         "state": "active",
+        "text": "Run the tests and say what failed."
+      }
+    },
+    {
+      "name": "one whose end came while its host was off",
+      "schedule": {
+        "agent": {
+          "cwd_label": "Atem",
+          "provider": "claude",
+          "session": {
+            "process_gen": "c26b7a8f-9e0d-4c1b-9a2f-4e3d2c1b0a9f",
+            "session_id": "ses-aaaaaaaaaaaa"
+          }
+        },
+        "asks_renewal": false,
+        "done": 14,
+        "ended": {
+          "at": 1794477600000,
+          "by": "time"
+        },
+        "ends_at": 1794474000000,
+        "every_ms": 86400000,
+        "failed": 0,
+        "failures": 0,
+        "last": {
+          "answer": "All 412 tests pass.",
+          "at": 1794388020000,
+          "due_at": 1794387600000,
+          "status": "completed",
+          "task_id": "7d1c2b3a-4f5e-4d6c-8b7a-9f8e7d6c5b4a"
+        },
+        "length_ms": 1209600000,
+        "may_renew": false,
+        "missed": 0,
+        "rev": 2,
+        "run_ms": 7200000,
+        "schedule_id": "9f3e4d5c-6b7a-4f8e-ad9c-1b0a9f8e7d6c",
+        "sender": "member:dev-phone",
+        "starts_at": 1793264400000,
+        "state": "ended",
         "text": "Run the tests and say what failed."
       }
     }
@@ -8547,6 +8671,10 @@
         },
         "asks_renewal": false,
         "done": 2,
+        "ended": {
+          "at": 1793433600000,
+          "by": "member:dev-mac"
+        },
         "ends_at": 1794474000000,
         "every_ms": 86400000,
         "failed": 0,
@@ -8571,6 +8699,619 @@
         "text": "xééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééé"
       },
       "why": "reason"
+    },
+    {
+      "name": "an ended one without what ended it",
+      "schedule": {
+        "agent": {
+          "cwd_label": "Atem",
+          "provider": "claude",
+          "session": {
+            "process_gen": "c26b7a8f-9e0d-4c1b-9a2f-4e3d2c1b0a9f",
+            "session_id": "ses-aaaaaaaaaaaa"
+          }
+        },
+        "asks_renewal": false,
+        "done": 2,
+        "ends_at": 1794474000000,
+        "every_ms": 86400000,
+        "failed": 0,
+        "failures": 0,
+        "last": {
+          "answer": "xééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééé",
+          "at": 1793351220000,
+          "due_at": 1793350800000,
+          "status": "completed",
+          "task_id": "7d1c2b3a-4f5e-4d6c-8b7a-9f8e7d6c5b4a"
+        },
+        "length_ms": 1209600000,
+        "may_renew": false,
+        "missed": 0,
+        "rev": 2,
+        "run_ms": 7200000,
+        "schedule_id": "9f3e4d5c-6b7a-4f8e-ad9c-1b0a9f8e7d6c",
+        "sender": "member:dev-phone",
+        "starts_at": 1793264400000,
+        "state": "ended",
+        "text": "xééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééé"
+      },
+      "why": "ended"
+    },
+    {
+      "name": "an active one with what ended it",
+      "schedule": {
+        "agent": {
+          "cwd_label": "Atem",
+          "provider": "claude",
+          "session": {
+            "process_gen": "c26b7a8f-9e0d-4c1b-9a2f-4e3d2c1b0a9f",
+            "session_id": "ses-aaaaaaaaaaaa"
+          }
+        },
+        "asks_renewal": false,
+        "done": 2,
+        "ended": {
+          "at": 1793433600000,
+          "by": "member:dev-mac"
+        },
+        "ends_at": 1794474000000,
+        "every_ms": 86400000,
+        "failed": 0,
+        "failures": 0,
+        "last": {
+          "answer": "All 412 tests pass.",
+          "at": 1793351220000,
+          "due_at": 1793350800000,
+          "status": "completed",
+          "task_id": "7d1c2b3a-4f5e-4d6c-8b7a-9f8e7d6c5b4a"
+        },
+        "length_ms": 1209600000,
+        "may_renew": false,
+        "missed": 0,
+        "next_at": 1793437200000,
+        "rev": 1,
+        "run_ms": 7200000,
+        "schedule_id": "9f3e4d5c-6b7a-4f8e-ad9c-1b0a9f8e7d6c",
+        "sender": "member:dev-phone",
+        "starts_at": 1793264400000,
+        "state": "active",
+        "text": "Run the tests and say what failed."
+      },
+      "why": "ended"
+    },
+    {
+      "name": "a paused one with what ended it",
+      "schedule": {
+        "agent": {
+          "cwd_label": "Atem",
+          "provider": "claude",
+          "session": {
+            "process_gen": "c26b7a8f-9e0d-4c1b-9a2f-4e3d2c1b0a9f",
+            "session_id": "ses-aaaaaaaaaaaa"
+          }
+        },
+        "asks_renewal": true,
+        "done": 2,
+        "ended": {
+          "at": 1793433600000,
+          "by": "member:dev-mac"
+        },
+        "ends_at": 1794474000000,
+        "every_ms": 86400000,
+        "failed": 0,
+        "failures": 0,
+        "last": {
+          "answer": "All 412 tests pass.",
+          "at": 1793351220000,
+          "due_at": 1793350800000,
+          "status": "completed",
+          "task_id": "7d1c2b3a-4f5e-4d6c-8b7a-9f8e7d6c5b4a"
+        },
+        "last_missed": {
+          "due_at": 1793437200000,
+          "reason": "by owner"
+        },
+        "length_ms": 1209600000,
+        "may_renew": true,
+        "missed": 1,
+        "reason": "by owner",
+        "rev": 2,
+        "run_ms": 7200000,
+        "schedule_id": "9f3e4d5c-6b7a-4f8e-ad9c-1b0a9f8e7d6c",
+        "sender": "member:dev-phone",
+        "starts_at": 1793264400000,
+        "state": "paused",
+        "text": "Run the tests and say what failed."
+      },
+      "why": "ended"
+    },
+    {
+      "name": "one ended without the time",
+      "schedule": {
+        "agent": {
+          "cwd_label": "Atem",
+          "provider": "claude",
+          "session": {
+            "process_gen": "c26b7a8f-9e0d-4c1b-9a2f-4e3d2c1b0a9f",
+            "session_id": "ses-aaaaaaaaaaaa"
+          }
+        },
+        "asks_renewal": false,
+        "done": 2,
+        "ended": {
+          "by": "time"
+        },
+        "ends_at": 1794474000000,
+        "every_ms": 86400000,
+        "failed": 0,
+        "failures": 0,
+        "last": {
+          "answer": "xééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééé",
+          "at": 1793351220000,
+          "due_at": 1793350800000,
+          "status": "completed",
+          "task_id": "7d1c2b3a-4f5e-4d6c-8b7a-9f8e7d6c5b4a"
+        },
+        "length_ms": 1209600000,
+        "may_renew": false,
+        "missed": 0,
+        "rev": 2,
+        "run_ms": 7200000,
+        "schedule_id": "9f3e4d5c-6b7a-4f8e-ad9c-1b0a9f8e7d6c",
+        "sender": "member:dev-phone",
+        "starts_at": 1793264400000,
+        "state": "ended",
+        "text": "xééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééé"
+      },
+      "why": "ended"
+    },
+    {
+      "name": "one ended without by",
+      "schedule": {
+        "agent": {
+          "cwd_label": "Atem",
+          "provider": "claude",
+          "session": {
+            "process_gen": "c26b7a8f-9e0d-4c1b-9a2f-4e3d2c1b0a9f",
+            "session_id": "ses-aaaaaaaaaaaa"
+          }
+        },
+        "asks_renewal": false,
+        "done": 2,
+        "ended": {
+          "at": 1793264400000
+        },
+        "ends_at": 1794474000000,
+        "every_ms": 86400000,
+        "failed": 0,
+        "failures": 0,
+        "last": {
+          "answer": "xééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééé",
+          "at": 1793351220000,
+          "due_at": 1793350800000,
+          "status": "completed",
+          "task_id": "7d1c2b3a-4f5e-4d6c-8b7a-9f8e7d6c5b4a"
+        },
+        "length_ms": 1209600000,
+        "may_renew": false,
+        "missed": 0,
+        "rev": 2,
+        "run_ms": 7200000,
+        "schedule_id": "9f3e4d5c-6b7a-4f8e-ad9c-1b0a9f8e7d6c",
+        "sender": "member:dev-phone",
+        "starts_at": 1793264400000,
+        "state": "ended",
+        "text": "xééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééé"
+      },
+      "why": "ended"
+    },
+    {
+      "name": "one ended with a third member",
+      "schedule": {
+        "agent": {
+          "cwd_label": "Atem",
+          "provider": "claude",
+          "session": {
+            "process_gen": "c26b7a8f-9e0d-4c1b-9a2f-4e3d2c1b0a9f",
+            "session_id": "ses-aaaaaaaaaaaa"
+          }
+        },
+        "asks_renewal": false,
+        "done": 2,
+        "ended": {
+          "at": 1793433600000,
+          "by": "member:dev-mac",
+          "from": "local"
+        },
+        "ends_at": 1794474000000,
+        "every_ms": 86400000,
+        "failed": 0,
+        "failures": 0,
+        "last": {
+          "answer": "xééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééé",
+          "at": 1793351220000,
+          "due_at": 1793350800000,
+          "status": "completed",
+          "task_id": "7d1c2b3a-4f5e-4d6c-8b7a-9f8e7d6c5b4a"
+        },
+        "length_ms": 1209600000,
+        "may_renew": false,
+        "missed": 0,
+        "rev": 2,
+        "run_ms": 7200000,
+        "schedule_id": "9f3e4d5c-6b7a-4f8e-ad9c-1b0a9f8e7d6c",
+        "sender": "member:dev-phone",
+        "starts_at": 1793264400000,
+        "state": "ended",
+        "text": "xééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééé"
+      },
+      "why": "ended"
+    },
+    {
+      "name": "a null ended",
+      "schedule": {
+        "agent": {
+          "cwd_label": "Atem",
+          "provider": "claude",
+          "session": {
+            "process_gen": "c26b7a8f-9e0d-4c1b-9a2f-4e3d2c1b0a9f",
+            "session_id": "ses-aaaaaaaaaaaa"
+          }
+        },
+        "asks_renewal": false,
+        "done": 2,
+        "ended": null,
+        "ends_at": 1794474000000,
+        "every_ms": 86400000,
+        "failed": 0,
+        "failures": 0,
+        "last": {
+          "answer": "xééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééé",
+          "at": 1793351220000,
+          "due_at": 1793350800000,
+          "status": "completed",
+          "task_id": "7d1c2b3a-4f5e-4d6c-8b7a-9f8e7d6c5b4a"
+        },
+        "length_ms": 1209600000,
+        "may_renew": false,
+        "missed": 0,
+        "rev": 2,
+        "run_ms": 7200000,
+        "schedule_id": "9f3e4d5c-6b7a-4f8e-ad9c-1b0a9f8e7d6c",
+        "sender": "member:dev-phone",
+        "starts_at": 1793264400000,
+        "state": "ended",
+        "text": "xééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééé"
+      },
+      "why": "members"
+    },
+    {
+      "name": "one ended before 1970",
+      "schedule": {
+        "agent": {
+          "cwd_label": "Atem",
+          "provider": "claude",
+          "session": {
+            "process_gen": "c26b7a8f-9e0d-4c1b-9a2f-4e3d2c1b0a9f",
+            "session_id": "ses-aaaaaaaaaaaa"
+          }
+        },
+        "asks_renewal": false,
+        "done": 2,
+        "ended": {
+          "at": -1,
+          "by": "member:dev-mac"
+        },
+        "ends_at": 1794474000000,
+        "every_ms": 86400000,
+        "failed": 0,
+        "failures": 0,
+        "last": {
+          "answer": "xééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééé",
+          "at": 1793351220000,
+          "due_at": 1793350800000,
+          "status": "completed",
+          "task_id": "7d1c2b3a-4f5e-4d6c-8b7a-9f8e7d6c5b4a"
+        },
+        "length_ms": 1209600000,
+        "may_renew": false,
+        "missed": 0,
+        "rev": 2,
+        "run_ms": 7200000,
+        "schedule_id": "9f3e4d5c-6b7a-4f8e-ad9c-1b0a9f8e7d6c",
+        "sender": "member:dev-phone",
+        "starts_at": 1793264400000,
+        "state": "ended",
+        "text": "xééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééé"
+      },
+      "why": "ended"
+    },
+    {
+      "name": "one ended at a time as text",
+      "schedule": {
+        "agent": {
+          "cwd_label": "Atem",
+          "provider": "claude",
+          "session": {
+            "process_gen": "c26b7a8f-9e0d-4c1b-9a2f-4e3d2c1b0a9f",
+            "session_id": "ses-aaaaaaaaaaaa"
+          }
+        },
+        "asks_renewal": false,
+        "done": 2,
+        "ended": {
+          "at": "1",
+          "by": "member:dev-mac"
+        },
+        "ends_at": 1794474000000,
+        "every_ms": 86400000,
+        "failed": 0,
+        "failures": 0,
+        "last": {
+          "answer": "xééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééé",
+          "at": 1793351220000,
+          "due_at": 1793350800000,
+          "status": "completed",
+          "task_id": "7d1c2b3a-4f5e-4d6c-8b7a-9f8e7d6c5b4a"
+        },
+        "length_ms": 1209600000,
+        "may_renew": false,
+        "missed": 0,
+        "rev": 2,
+        "run_ms": 7200000,
+        "schedule_id": "9f3e4d5c-6b7a-4f8e-ad9c-1b0a9f8e7d6c",
+        "sender": "member:dev-phone",
+        "starts_at": 1793264400000,
+        "state": "ended",
+        "text": "xééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééé"
+      },
+      "why": "ended"
+    },
+    {
+      "name": "one ended by a service",
+      "schedule": {
+        "agent": {
+          "cwd_label": "Atem",
+          "provider": "claude",
+          "session": {
+            "process_gen": "c26b7a8f-9e0d-4c1b-9a2f-4e3d2c1b0a9f",
+            "session_id": "ses-aaaaaaaaaaaa"
+          }
+        },
+        "asks_renewal": false,
+        "done": 2,
+        "ended": {
+          "at": 1793433600000,
+          "by": "service:ci"
+        },
+        "ends_at": 1794474000000,
+        "every_ms": 86400000,
+        "failed": 0,
+        "failures": 0,
+        "last": {
+          "answer": "xééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééé",
+          "at": 1793351220000,
+          "due_at": 1793350800000,
+          "status": "completed",
+          "task_id": "7d1c2b3a-4f5e-4d6c-8b7a-9f8e7d6c5b4a"
+        },
+        "length_ms": 1209600000,
+        "may_renew": false,
+        "missed": 0,
+        "rev": 2,
+        "run_ms": 7200000,
+        "schedule_id": "9f3e4d5c-6b7a-4f8e-ad9c-1b0a9f8e7d6c",
+        "sender": "member:dev-phone",
+        "starts_at": 1793264400000,
+        "state": "ended",
+        "text": "xééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééé"
+      },
+      "why": "ended"
+    },
+    {
+      "name": "one ended by a browser",
+      "schedule": {
+        "agent": {
+          "cwd_label": "Atem",
+          "provider": "claude",
+          "session": {
+            "process_gen": "c26b7a8f-9e0d-4c1b-9a2f-4e3d2c1b0a9f",
+            "session_id": "ses-aaaaaaaaaaaa"
+          }
+        },
+        "asks_renewal": false,
+        "done": 2,
+        "ended": {
+          "at": 1793433600000,
+          "by": "browser:grant-1"
+        },
+        "ends_at": 1794474000000,
+        "every_ms": 86400000,
+        "failed": 0,
+        "failures": 0,
+        "last": {
+          "answer": "xééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééé",
+          "at": 1793351220000,
+          "due_at": 1793350800000,
+          "status": "completed",
+          "task_id": "7d1c2b3a-4f5e-4d6c-8b7a-9f8e7d6c5b4a"
+        },
+        "length_ms": 1209600000,
+        "may_renew": false,
+        "missed": 0,
+        "rev": 2,
+        "run_ms": 7200000,
+        "schedule_id": "9f3e4d5c-6b7a-4f8e-ad9c-1b0a9f8e7d6c",
+        "sender": "member:dev-phone",
+        "starts_at": 1793264400000,
+        "state": "ended",
+        "text": "xééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééé"
+      },
+      "why": "ended"
+    },
+    {
+      "name": "one ended by a name there isn't",
+      "schedule": {
+        "agent": {
+          "cwd_label": "Atem",
+          "provider": "claude",
+          "session": {
+            "process_gen": "c26b7a8f-9e0d-4c1b-9a2f-4e3d2c1b0a9f",
+            "session_id": "ses-aaaaaaaaaaaa"
+          }
+        },
+        "asks_renewal": false,
+        "done": 2,
+        "ended": {
+          "at": 1793433600000,
+          "by": "atem"
+        },
+        "ends_at": 1794474000000,
+        "every_ms": 86400000,
+        "failed": 0,
+        "failures": 0,
+        "last": {
+          "answer": "xééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééé",
+          "at": 1793351220000,
+          "due_at": 1793350800000,
+          "status": "completed",
+          "task_id": "7d1c2b3a-4f5e-4d6c-8b7a-9f8e7d6c5b4a"
+        },
+        "length_ms": 1209600000,
+        "may_renew": false,
+        "missed": 0,
+        "rev": 2,
+        "run_ms": 7200000,
+        "schedule_id": "9f3e4d5c-6b7a-4f8e-ad9c-1b0a9f8e7d6c",
+        "sender": "member:dev-phone",
+        "starts_at": 1793264400000,
+        "state": "ended",
+        "text": "xééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééé"
+      },
+      "why": "ended"
+    },
+    {
+      "name": "one ended by a device id alone",
+      "schedule": {
+        "agent": {
+          "cwd_label": "Atem",
+          "provider": "claude",
+          "session": {
+            "process_gen": "c26b7a8f-9e0d-4c1b-9a2f-4e3d2c1b0a9f",
+            "session_id": "ses-aaaaaaaaaaaa"
+          }
+        },
+        "asks_renewal": false,
+        "done": 2,
+        "ended": {
+          "at": 1793433600000,
+          "by": "dev-mac"
+        },
+        "ends_at": 1794474000000,
+        "every_ms": 86400000,
+        "failed": 0,
+        "failures": 0,
+        "last": {
+          "answer": "xééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééé",
+          "at": 1793351220000,
+          "due_at": 1793350800000,
+          "status": "completed",
+          "task_id": "7d1c2b3a-4f5e-4d6c-8b7a-9f8e7d6c5b4a"
+        },
+        "length_ms": 1209600000,
+        "may_renew": false,
+        "missed": 0,
+        "rev": 2,
+        "run_ms": 7200000,
+        "schedule_id": "9f3e4d5c-6b7a-4f8e-ad9c-1b0a9f8e7d6c",
+        "sender": "member:dev-phone",
+        "starts_at": 1793264400000,
+        "state": "ended",
+        "text": "xééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééé"
+      },
+      "why": "ended"
+    },
+    {
+      "name": "one ended by no device id",
+      "schedule": {
+        "agent": {
+          "cwd_label": "Atem",
+          "provider": "claude",
+          "session": {
+            "process_gen": "c26b7a8f-9e0d-4c1b-9a2f-4e3d2c1b0a9f",
+            "session_id": "ses-aaaaaaaaaaaa"
+          }
+        },
+        "asks_renewal": false,
+        "done": 2,
+        "ended": {
+          "at": 1793433600000,
+          "by": "member:"
+        },
+        "ends_at": 1794474000000,
+        "every_ms": 86400000,
+        "failed": 0,
+        "failures": 0,
+        "last": {
+          "answer": "xééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééé",
+          "at": 1793351220000,
+          "due_at": 1793350800000,
+          "status": "completed",
+          "task_id": "7d1c2b3a-4f5e-4d6c-8b7a-9f8e7d6c5b4a"
+        },
+        "length_ms": 1209600000,
+        "may_renew": false,
+        "missed": 0,
+        "rev": 2,
+        "run_ms": 7200000,
+        "schedule_id": "9f3e4d5c-6b7a-4f8e-ad9c-1b0a9f8e7d6c",
+        "sender": "member:dev-phone",
+        "starts_at": 1793264400000,
+        "state": "ended",
+        "text": "xééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééé"
+      },
+      "why": "ended"
+    },
+    {
+      "name": "one ended by nobody",
+      "schedule": {
+        "agent": {
+          "cwd_label": "Atem",
+          "provider": "claude",
+          "session": {
+            "process_gen": "c26b7a8f-9e0d-4c1b-9a2f-4e3d2c1b0a9f",
+            "session_id": "ses-aaaaaaaaaaaa"
+          }
+        },
+        "asks_renewal": false,
+        "done": 2,
+        "ended": {
+          "at": 1793433600000,
+          "by": ""
+        },
+        "ends_at": 1794474000000,
+        "every_ms": 86400000,
+        "failed": 0,
+        "failures": 0,
+        "last": {
+          "answer": "xééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééé",
+          "at": 1793351220000,
+          "due_at": 1793350800000,
+          "status": "completed",
+          "task_id": "7d1c2b3a-4f5e-4d6c-8b7a-9f8e7d6c5b4a"
+        },
+        "length_ms": 1209600000,
+        "may_renew": false,
+        "missed": 0,
+        "rev": 2,
+        "run_ms": 7200000,
+        "schedule_id": "9f3e4d5c-6b7a-4f8e-ad9c-1b0a9f8e7d6c",
+        "sender": "member:dev-phone",
+        "starts_at": 1793264400000,
+        "state": "ended",
+        "text": "xééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééé"
+      },
+      "why": "ended"
     },
     {
       "name": "one that asks and may not be renewed",
@@ -8661,6 +9402,10 @@
         },
         "asks_renewal": false,
         "done": 2,
+        "ended": {
+          "at": 1793433600000,
+          "by": "member:dev-mac"
+        },
         "ends_at": 1794474000000,
         "every_ms": 86400000,
         "failed": 0,
@@ -8741,6 +9486,10 @@
         },
         "asks_renewal": false,
         "done": 2,
+        "ended": {
+          "at": 1793433600000,
+          "by": "member:dev-mac"
+        },
         "ends_at": 1794474000000,
         "every_ms": 86400000,
         "failed": 0,

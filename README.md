@@ -91,7 +91,7 @@ when `AGORA_APP_ID` and `AGORA_APP_CERTIFICATE` are set. See
 | `atem repl` | A prompt that turns plain words into Atem commands (needs `ANTHROPIC_API_KEY`) |
 | `atem agent` | Start, open, list and stop agent sessions |
 | `atem message` | Send messages and tasks to agents |
-| `atem schedule` | List the tasks that repeat on this host, and end one |
+| `atem schedule` | List the tasks that repeat on this host |
 | `atem memory`, `atem skill`, `atem vault` | Facts, skills and notes that agents share. `atem memory list` also shows the rules from Astation |
 | `atem sync` | Sync memory and skills now |
 | `atem token` | Create and decode Agora RTC and RTM tokens |
@@ -214,7 +214,6 @@ agent the task each time, also while your devices are off.
 
 ```bash
 atem schedule list                   # this host's schedules
-atem schedule end <id>
 ```
 
 ## Credentials

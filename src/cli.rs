@@ -112,7 +112,7 @@ pub enum Commands {
         #[command(subcommand)]
         command: MessageCommands,
     },
-    /// See and end this host's schedules, the tasks that repeat (made in Astation)
+    /// See this host's schedules, the tasks that repeat (made in Astation)
     Schedule {
         #[command(subcommand)]
         command: ScheduleCommands,
@@ -350,8 +350,6 @@ pub enum MessageCommands {
 pub enum ScheduleCommands {
     /// List this host's schedules
     List,
-    /// End a schedule (ID: its id, or the first 8 or more characters of it); a run already made goes on
-    End { id: String },
 }
 
 #[derive(Subcommand)]
