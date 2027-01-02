@@ -125,7 +125,7 @@ The Agora project of a command resolves in this order: `AGORA_APP_ID` with `AGOR
 | Needs | Commands |
 |---|---|
 | nothing | `status`, `config`, `serv files`, `serv webhooks`, and `token`, `serv rtc` and `serv convo` with `AGORA_APP_ID` and `AGORA_APP_CERTIFICATE` |
-| paired with Astation (verified, for remote sessions) | `vault`, `sync`, `memory`, `skill`, `cred`, `message`, the Agora connections, hosting, and everything Astation drives |
+| paired with Astation (verified, for remote sessions) | `vault`, `sync`, `memory`, `skill`, `cred`, `message`, `schedule`, the Agora connections, hosting, and everything Astation drives |
 
 The gate is `require_pairing(feature)` in `src/auth.rs`: a local check that returns an error saying what to run.
 

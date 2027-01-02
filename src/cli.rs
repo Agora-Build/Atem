@@ -45,7 +45,7 @@ impl Cli {
 /// The commands as `atem --help` lists them, under four headings.
 const HEADINGS: [(&str, &[&str]); 4] = [
     ("This host", &["status", "pair", "unpair", "cred", "config", "runtime", "repl"]),
-    ("Agents and messages", &["agent", "message"]),
+    ("Agents and messages", &["agent", "message", "schedule"]),
     ("Shared knowledge", &["memory", "skill", "vault", "sync"]),
     ("Agora tools", &["token", "serv"]),
 ];

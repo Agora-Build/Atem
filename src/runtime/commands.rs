@@ -706,6 +706,78 @@ mod tests {
         }
     }
 
+    /// `atem schedule list`: a schedule's state, the start of its text, its
+    /// agent and its times, and what became of its runs.
+    #[test]
+    fn a_schedule_is_shown_with_its_state_and_its_counts() {
+        use atem_client::session::items::{
+            PauseReason, RunReason, ScheduleAgent, ScheduleFields, Unmade,
+        };
+        const HOUR: u64 = 3_600_000;
+        let id = "0a1b2c3d-0000-4000-8000-000000000001";
+        let active = ScheduleFields {
+            schedule_id: id.into(),
+            rev: 1,
+            sender: "phone".into(),
+            agent: ScheduleAgent {
+                provider: "claude".into(),
+                cwd_label: "a\x1bpp".into(),
+                session: None,
+            },
+            text: "\nCheck the build\nand say what failed".into(),
+            every_ms: 36 * HOUR,
+            length_ms: 72 * HOUR,
+            run_ms: HOUR,
+            starts_at: 0,
+            ends_at: 72 * HOUR,
+            state: ScheduleState::Active,
+            asks_renewal: true,
+            may_renew: true,
+            next_at: Some(36 * HOUR),
+            waits: Some(Unmade {
+                due_at: 0,
+                reason: RunReason::AgentWorking,
+            }),
+            done: 2,
+            failed: 1,
+            missed: 0,
+            failures: 1,
+            last: None,
+            last_missed: None,
+        };
+        let time = |hours: u64| crate::token::format_local_timestamp(hours * 3_600).unwrap();
+        let shown = |fields: ScheduleFields| schedule_lines(&Schedule::new(fields).unwrap());
+        let agent = format!("  claude in a\\u{{1b}}pp, every 1d 12h until {}", time(72));
+        assert_eq!(
+            shown(active.clone()),
+            [
+                format!("{id}  active, asks to be renewed"),
+                "  Check the build".into(),
+                agent.clone(),
+                format!("  run due {} waits: agent working", time(0)),
+                format!("  next run {}", time(36)),
+                "  2 done, 1 failed, 0 missed".into(),
+            ]
+        );
+        let paused = ScheduleFields {
+            state: ScheduleState::Paused(PauseReason::SenderRemoved),
+            asks_renewal: false,
+            next_at: None,
+            waits: None,
+            ..active
+        };
+        assert_eq!(
+            shown(paused),
+            [
+                format!("{id}  paused (sender removed)"),
+                "  Check the build".into(),
+                agent,
+                "  2 done, 1 failed, 0 missed".into(),
+            ]
+        );
+        assert_eq!(interval(61 * 60_000), "1h 1m");
+    }
+
     /// `atem message list`: each item with its status on the host its entry is
     /// for, and the sessions it reached there.
     #[test]
