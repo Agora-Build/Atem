@@ -451,6 +451,17 @@ fn the_hook_gives_up_at_its_timeout_silently() {
     no_decision_taken(s.path());
 }
 
+/// A program `name` of the shell line `body`, and the start of a command that
+/// finds it before the system's.
+fn in_place_of(dir: &Path, name: &str, body: &str) -> String {
+    use std::os::unix::fs::PermissionsExt;
+    let bin = dir.join("bin");
+    fs::create_dir(&bin).unwrap();
+    fs::write(bin.join(name), format!("#!/bin/sh\n{body}\n")).unwrap();
+    fs::set_permissions(bin.join(name), fs::Permissions::from_mode(0o755)).unwrap();
+    format!("export PATH={}:$PATH;", shell_quote(&bin.to_string_lossy()))
+}
+
 /// Past its first ten minutes the hook looks every two seconds, and still
 /// takes the decision and ends at the timeout.
 #[test]
@@ -460,26 +471,36 @@ fn a_hook_that_waits_long_looks_less_often() {
     let soon = SCRIPT.replace("often=6000", "often=3");
     assert_ne!(soon, SCRIPT);
     fs::write(&script, soon).unwrap();
+    // `sleep`: writes down how long, then sleeps.
+    let naps = s.path().join("naps");
+    let noted = shell_quote(&naps.to_string_lossy());
+    let sleep = format!("echo \"$1\" >> {noted}; exec /bin/sleep \"$1\"");
+    let path = in_place_of(s.path(), "sleep", &sleep);
     let run = |limit: u64| {
         let script = shell_quote(&script.to_string_lossy());
         spawn(
-            &format!("exec /bin/sh {script} claude {limit}"),
+            &format!("{path} exec /bin/sh {script} claude {limit}"),
             &[(ENV, s.path())],
             "{}",
         )
     };
-    let started = Instant::now();
+    let slept = || fs::read_to_string(&naps).unwrap_or_default();
+    let less_often = "0.1\n0.1\n0.1\n2\n";
     let child = run(60);
     let id = wait_request(s.path());
-    std::thread::sleep(Duration::from_millis(600));
+    let deadline = Instant::now() + WAIT;
+    while !slept().starts_with(less_often) {
+        assert!(Instant::now() < deadline, "{}", slept());
+        std::thread::sleep(Duration::from_millis(20));
+    }
     decide(s.path(), &id, "yes");
     let (ok, stdout, stderr) = finish(child);
     assert!(ok && stdout == "yes" && stderr.is_empty(), "{stderr}");
-    let took = started.elapsed();
-    assert!(took >= Duration::from_millis(1900), "{took:?}");
     fs::remove_file(approvals_dir(s.path()).join(format!("req-{id}.json"))).unwrap();
+    fs::remove_file(&naps).unwrap();
     let (ok, stdout, _) = finish(run(2));
     assert!(ok && stdout.is_empty());
+    assert_eq!(slept(), less_often);
 }
 
 /// The clock decides how long the hook has waited, not its polls: after a
@@ -487,20 +508,15 @@ fn a_hook_that_waits_long_looks_less_often() {
 #[test]
 fn a_hook_ends_by_the_clock() {
     let s = session();
-    let bin = s.path().join("bin");
-    fs::create_dir(&bin).unwrap();
     let first = s.path().join("asked");
     // `date`: a day later from the second time on.
     let date = format!(
-        "#!/bin/sh\nif [ -e {0} ]; then echo 100086400; else : > {0}; echo 100000000; fi\n",
+        "if [ -e {0} ]; then echo 100086400; else : > {0}; echo 100000000; fi",
         shell_quote(&first.to_string_lossy())
     );
-    fs::write(bin.join("date"), date).unwrap();
-    use std::os::unix::fs::PermissionsExt;
-    fs::set_permissions(bin.join("date"), fs::Permissions::from_mode(0o755)).unwrap();
-    let path = format!("PATH={}:$PATH", shell_quote(&bin.to_string_lossy()));
+    let path = in_place_of(s.path(), "date", &date);
     let started = Instant::now();
-    let command = format!("export {path}; {}", claude_command(s.path()));
+    let command = format!("{path} {}", claude_command(s.path()));
     let (ok, stdout, stderr) = finish(spawn(&command, &[], "{}"));
     assert!(ok && stdout.is_empty() && stderr.is_empty(), "{stderr}");
     assert!(started.elapsed() < Duration::from_secs(20));
