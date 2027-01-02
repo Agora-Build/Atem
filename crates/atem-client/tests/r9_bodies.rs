@@ -374,7 +374,7 @@ fn the_relay_acks_late_resends_and_identified_refusals() {
 /// with control may revoke a grant, services included.
 #[test]
 fn one_authority_check_per_request() {
-    use atem_client::principal::{Denied, SessionRef};
+    use atem_client::principal::{ClientKind, Denied, SessionRef};
     let v = Vectors::load();
     let book = Book::load();
     let now = atem_client::membership::HostNow {
@@ -601,5 +601,33 @@ fn one_authority_check_per_request() {
     );
     assert_eq!(phone.authorize(Need::Manage, None), Ok(()));
     assert_eq!(viewer.authorize(Need::Manage, None), Ok(()));
+
+    // The four requests of schedules (`host.schedules`,
+    // designs/messages-and-tasks.md §16.5) are a native member's that holds
+    // `control`: no viewer's, no service's and no browser grant's, whatever
+    // it may do.
+    for op in [
+        "schedule_list",
+        "schedule_get",
+        "schedule_put",
+        "schedule_act",
+    ] {
+        assert_eq!(need("session", json!({ "op": op })), Need::Schedules);
+    }
+    assert!(Need::of_request("session", &json!({"op": "schedule_changed"})).is_err());
+    let mut browser = bot.clone();
+    browser.client_kind = ClientKind::Browser;
+    assert_eq!(phone.authorize(Need::Schedules, None), Ok(()));
+    for (who, other) in [
+        ("a viewer", &viewer),
+        ("a service", &bot),
+        ("a browser grant", &browser),
+    ] {
+        assert_eq!(
+            other.authorize(Need::Schedules, None),
+            Err(Denied::Forbidden),
+            "{who}"
+        );
+    }
     let _ = book;
 }

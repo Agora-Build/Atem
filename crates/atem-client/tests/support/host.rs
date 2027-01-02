@@ -154,13 +154,13 @@ pub struct HostCore {
     /// A misbehaving host for client tests: rewrites the `data` of its answer
     /// to a `host.creds` request.
     pub creds_answer_override: Option<fn(&mut Value)>,
-    /// v0.20.0's item requests (`work_resume`, `work_done`, `activity_list`;
-    /// designs/messages-and-tasks.md §9, §12) and those of `host.commands`
-    /// (session-v1 R9.19). The host's side is the runtime's, so a test gives
-    /// the answers itself: from the request's `data`
-    /// and the attachment's `attachment_gen` and `channel_id`, the `session`
-    /// messages to send, in order (one given as a string goes as it is
-    /// written). None: refused as any op it doesn't know.
+    /// The item requests (`work_resume`, `work_done`, `activity_list`, the
+    /// four of schedules, …; designs/messages-and-tasks.md §9, §12, §16) and
+    /// those of `host.commands` (session-v1 R9.19). The host's side is the
+    /// runtime's, so a test gives the answers itself: from the request's
+    /// `data` and the attachment's `attachment_gen` and `channel_id`, the
+    /// `session` messages to send, in order (one given as a string goes as it
+    /// is written). None: refused as any op it doesn't know.
     pub items: Option<fn(&Value, &str, &str) -> Vec<Value>>,
     /// Host work holds every session's lease: a prompt with `deliver:
     /// "queue"` is taken without it and waits (session-v1 §F), and anything
@@ -844,6 +844,10 @@ impl HostConn {
                         | "message_publish"
                         | "message_query"
                         | "work_interrupt"
+                        | "schedule_list"
+                        | "schedule_get"
+                        | "schedule_put"
+                        | "schedule_act"
                         | "commands_set"
                         | "command_open"
                         | "command_run"
