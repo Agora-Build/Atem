@@ -540,6 +540,128 @@ fn a_schedule_goes_on_without_its_runs_in_the_next_store() {
     }
 }
 
+/// What the store holds for schedules is changed from outside: damage.
+fn damage(store: &Store, sql: &str, id: &str) {
+    assert_eq!(store.db.execute(sql, [id]).unwrap(), 1, "{sql}");
+}
+
+/// A run that doesn't read goes, once: failed when it wasn't counted yet. The
+/// schedule's next run doesn't wait for it.
+#[test]
+fn a_run_that_doesnt_read_counts_as_failed() {
+    for change in [
+        "status='gone'",
+        "status='paused',reason=NULL",
+        "stopped='gone'",
+        "due_ms='soon'",
+        "answer=x'ff'",
+    ] {
+        let sql = format!("UPDATE schedule_runs SET {change} WHERE task_id=?1");
+        for finished in [false, true] {
+            let mut rig = Rig::new();
+            rig.completes();
+            let mut r = rig.run();
+            if finished {
+                rig.becomes(&mut r, |s| s.set(Reason::NotAccepted));
+            }
+            damage(&rig.store, &sql, &r.task.task_id);
+            let all = rig.store.schedules().unwrap();
+            rig.s = all.into_iter().next().unwrap();
+            assert_eq!(rig.s.runs.len(), 1, "{sql}");
+            assert_eq!((rig.s.record.done, rig.s.record.failed), (1, 1));
+            rig.kept();
+            let all = std::slice::from_mut(&mut rig.s);
+            rig.store.observe_runs(all).unwrap();
+            rig.completes();
+            assert_eq!(rig.counts(), (2, 1, 0));
+        }
+    }
+}
+
+/// A run whose task doesn't read, or is gone, failed: in the pass that looks
+/// at it, or when the next run is made.
+#[test]
+fn a_run_without_its_task_counts_as_failed() {
+    for sql in [
+        "UPDATE work SET status='gone' WHERE id=?1",
+        "UPDATE work SET status='paused',reason=NULL WHERE id=?1",
+        "DELETE FROM work WHERE id=?1",
+    ] {
+        let mut rig = Rig::new();
+        let r = rig.run();
+        damage(&rig.store, sql, &r.task.task_id);
+        let all = std::slice::from_mut(&mut rig.s);
+        rig.store.observe_runs(all).unwrap();
+        rig.kept();
+        assert_eq!(rig.s.runs[0].run.reason(), Some(&Reason::NotAccepted));
+        assert_eq!(rig.counts(), (0, 1, 1), "{sql}");
+        rig.completes();
+        assert_eq!(rig.counts(), (1, 1, 0));
+    }
+    let mut rig = Rig::new();
+    let mut r = rig.run();
+    rig.becomes(&mut r, |s| s.set(Reason::Failed));
+    damage(
+        &rig.store,
+        "UPDATE work SET record='{' WHERE id=?1",
+        &r.task.task_id,
+    );
+    rig.completes();
+    assert_eq!(rig.counts(), (1, 1, 0));
+}
+
+/// An answer that doesn't read counts as none, and is no less one that goes
+/// with its run.
+#[test]
+fn an_answer_that_doesnt_read_is_none() {
+    for change in ["record='{'", "record=x'ff'", "created_ms='soon'"] {
+        let sql = format!("UPDATE results SET {change} WHERE task_id=?1");
+        let mut rig = Rig::new();
+        let mut r = rig.run();
+        rig.answers(&mut r, "All tests pass");
+        damage(&rig.store, &sql, &r.task.task_id);
+        let all = std::slice::from_mut(&mut rig.s);
+        rig.store.observe_runs(all).unwrap();
+        rig.kept();
+        let run = &rig.s.runs[0].run;
+        assert_eq!((run.status(), run.answer()), (Status::Completed, None));
+        assert_eq!(rig.counts(), (1, 0, 0), "{sql}");
+        for _ in 0..50 {
+            rig.ends(Reason::Failed);
+        }
+        assert_eq!(rig.s.runs.len(), 50);
+        assert_eq!(rig.counts(), (1, 50, 50));
+    }
+}
+
+/// A fault of the database is an error, but for what the next store of the
+/// account starts with: the schedules as their records are.
+#[test]
+fn a_fault_of_the_runs_keeps_no_schedule_from_the_next_store() {
+    let mut rig = Rig::new();
+    rig.completes();
+    let fault = "ALTER TABLE schedule_runs RENAME TO gone";
+    rig.store.db.execute_batch(fault).unwrap();
+    assert!(rig.store.schedules().is_err());
+    assert_eq!(rig.store.carried_schedules(), [rig.s.record.clone()]);
+    // A record that doesn't read is left out.
+    let other = schedule(6, 24);
+    rig.store.save_schedule(&other).unwrap();
+    for record in [
+        "{".to_owned(),
+        serde_json::to_string(&ScheduleRecord {
+            every_ms: 0,
+            ..rig.s.record.clone()
+        })
+        .unwrap(),
+    ] {
+        let sql = "UPDATE schedules SET record=?2 WHERE id=?1";
+        let id = &rig.s.record.id;
+        rig.store.db.execute(sql, [id, &record]).unwrap();
+        assert_eq!(rig.store.carried_schedules(), [other.clone()]);
+    }
+}
+
 /// An item whose record reads names its schedule in the activity list, and
 /// owes no `task_status` hint.
 #[test]
@@ -597,7 +719,7 @@ fn a_schedules_life_scans_no_kept_table() {
         rig.ends(Reason::Failed);
     }
     rig.completes();
-    rig.store.carried_schedules().unwrap();
+    rig.store.carried_schedules();
     rig.store.drop_schedule(&rig.s.record.id).unwrap();
     rig.store.db.trace(None);
     // `observe_runs` binds nothing, so its text comes back as written.

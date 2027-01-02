@@ -541,6 +541,14 @@ impl HostBridge {
         else {
             return Some(Reason::NoAgentRunning);
         };
+        self.agent_blocker(s, r.rollback_of.is_some())
+    }
+
+    /// What session `s`'s agent waits for before it takes a prompt, a
+    /// rollback's or another, if it does: [`Self::delegated_session_blocker`]
+    /// of a live session, whatever the item.
+    pub(super) fn agent_blocker(&self, s: &BrokerSession, rollback: bool) -> Option<Reason> {
+        let sid = s.id.as_str();
         if !s.chat_v1 {
             return Some(Reason::AgentNotReady);
         }
@@ -571,7 +579,7 @@ impl HostBridge {
         // Typed input, a question on the screen, chat messages that wait (they
         // go first, but after a rollback), a controller at its terminal.
         let held = super::super::wait_reason(s, false, false).is_some()
-            || (r.rollback_of.is_none() && !self.host.kept(sid).is_empty())
+            || (!rollback && !self.host.kept(sid).is_empty())
             || self.device_has_control(sid);
         held.then_some(Reason::AgentNotReady)
     }

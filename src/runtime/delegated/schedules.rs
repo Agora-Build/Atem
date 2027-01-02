@@ -13,12 +13,16 @@
 //!   one that waits or isn't finished add up to the runs that were due.
 //! - **Each step is one transaction**, the record with the run it counts, so a
 //!   crash never counts a run twice, nor makes one twice.
+//! - **A value that doesn't read (damage) stops nothing:** neither hosting nor
+//!   the other schedules. A run that can't be followed for it counts as
+//!   failed, so that the sums hold and no later run waits for it; an answer
+//!   counts as none. A fault of the database itself is an error, as everywhere.
 use crate::runtime::collab::results;
 use crate::runtime::host_work::{State, Store, WorkRecord};
 use anyhow::{Result, anyhow};
 use atem_client::session::items::{
-    Kind, MAX_SCHEDULE_RUNS, PauseReason, Reason, Run, RunReason, ScheduleAct, ScheduleState,
-    Status, Timing, Unmade,
+    EVERY_MS, Kind, MAX_SCHEDULE_RUNS, PauseReason, Reason, Run, RunReason, ScheduleAct,
+    ScheduleState, Status, Timing, Unmade,
 };
 use rusqlite::params;
 use serde::{Deserialize, Serialize};
@@ -37,9 +41,10 @@ pub(crate) const TABLES: &str = "
     CREATE INDEX IF NOT EXISTS schedule_runs_of ON schedule_runs(schedule_id);
     CREATE INDEX IF NOT EXISTS schedule_runs_open ON schedule_runs(open) WHERE open;";
 
-/// The runs not finished whose task changed since they were last looked at.
+/// The runs not finished whose task changed since they were last looked at,
+/// or is gone.
 const CHANGED: &str = "SELECT r.schedule_id,r.task_id,w.kind,w.status,w.reason,w.n,w.at_ms
-    FROM schedule_runs r INDEXED BY schedule_runs_open CROSS JOIN work w ON w.id=r.task_id
+    FROM schedule_runs r INDEXED BY schedule_runs_open LEFT JOIN work w ON w.id=r.task_id
     WHERE r.open AND (w.status IS NOT r.status OR w.reason IS NOT r.reason
         OR w.at_ms IS NOT r.at_ms)";
 
@@ -131,6 +136,18 @@ pub struct ScheduleRecord {
 }
 
 impl ScheduleRecord {
+    /// The record `text` holds; none of one that doesn't read, or whose
+    /// interval the due times couldn't be counted with.
+    fn read(text: &str) -> Option<ScheduleRecord> {
+        let record: ScheduleRecord = serde_json::from_str(text).ok()?;
+        EVERY_MS.contains(&record.every_ms).then_some(record)
+    }
+
+    /// The principal its runs are sent by.
+    pub fn principal(&self) -> String {
+        format!("member:{}", self.sender)
+    }
+
     pub fn state(&self) -> ScheduleState {
         match (self.ended_at, self.paused) {
             (Some(_), _) => ScheduleState::Ended,
@@ -390,53 +407,99 @@ impl Scheduled {
     }
 }
 
+/// The run `row` holds: the columns `schedules` selects, from the third on.
+fn read_run(row: &rusqlite::Row) -> Result<MadeRun> {
+    let (task_id, answer): (String, Option<String>) = (row.get(2)?, row.get(4)?);
+    let run = run(
+        &task_id,
+        row.get(3)?,
+        &State::read(row, 6)?,
+        answer.as_deref(),
+    )?;
+    let stopped = row.get(5)?;
+    Ok(MadeRun { run, stopped })
+}
+
 impl Store {
-    /// Every schedule, in the order they were made. One whose record doesn't
-    /// read (damage) is left out, and a runtime.log line says so.
+    /// Every schedule, in the order they were made, with its runs, newest
+    /// first. A run that doesn't read goes: it counts as failed, unless it was
+    /// finished and so counted. A runtime.log line says so.
     pub fn schedules(&self) -> Result<Vec<Scheduled>> {
-        let mut q = self
-            .db
-            .prepare("SELECT id,record FROM schedules ORDER BY rowid")?;
-        let rows = q.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?;
         let mut all = Vec::new();
-        for row in rows {
-            let (id, text) = row?;
-            match serde_json::from_str(&text) {
-                Ok(record) => all.push(Scheduled {
-                    record,
-                    runs: self.runs_of(&id)?,
-                }),
-                Err(_) => eprintln!("atem runtime: schedule {id}: its record doesn't read"),
+        for record in self.schedule_records()? {
+            let runs = vec![];
+            let mut s = Scheduled { record, runs };
+            let mut q = self.db.prepare_cached(
+                "SELECT rowid,open,task_id,due_ms,answer,stopped,'task',status,reason,1,at_ms
+                FROM schedule_runs WHERE schedule_id=?1 ORDER BY rowid DESC",
+            )?;
+            let rows = q
+                .query_map([&s.record.id], |r| {
+                    let open = r.get(1).unwrap_or(true);
+                    Ok((r.get(0)?, open, read_run(r)))
+                })?
+                .collect::<rusqlite::Result<Vec<(i64, bool, _)>>>()?;
+            for (row, open, read) in rows {
+                if let Ok(made) = read {
+                    s.runs.push(made);
+                    continue;
+                }
+                let tx = self.immediate()?;
+                self.db
+                    .execute("DELETE FROM schedule_runs WHERE rowid=?1", [row])?;
+                s.record.failed += u64::from(open);
+                self.save_schedule(&s.record)?;
+                tx.commit()?;
+                let id = &s.record.id;
+                eprintln!("atem runtime: schedule {id}: a run of it doesn't read and is gone");
             }
+            all.push(s);
         }
         Ok(all)
     }
 
-    /// The schedules as this account's next store starts with them
-    /// ([`Scheduled::without_runs`]).
-    pub fn carried_schedules(&self) -> Result<Vec<ScheduleRecord>> {
-        let mut all = self.schedules()?;
-        self.observe_runs(&mut all)?;
-        Ok(all.iter().map(Scheduled::without_runs).collect())
+    /// Every schedule's record, in the order they were made. One that doesn't
+    /// read is left out, and a runtime.log line says so.
+    fn schedule_records(&self) -> Result<Vec<ScheduleRecord>> {
+        let mut q = self
+            .db
+            .prepare("SELECT id,record FROM schedules ORDER BY rowid")?;
+        let rows = q
+            .query_map([], |r| {
+                Ok((r.get::<_, String>(0).ok(), r.get::<_, String>(1).ok()))
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        let mut records = Vec::new();
+        for (id, text) in rows {
+            match text.as_deref().and_then(ScheduleRecord::read) {
+                Some(record) if id.as_ref() == Some(&record.id) => records.push(record),
+                _ => {
+                    let id = id.as_deref().unwrap_or("(no id)");
+                    eprintln!("atem runtime: schedule {id}: its record doesn't read");
+                }
+            }
+        }
+        Ok(records)
     }
 
-    /// The runs kept of schedule `id`, newest first.
-    fn runs_of(&self, id: &str) -> Result<Vec<MadeRun>> {
-        let mut q = self.db.prepare_cached(
-            "SELECT task_id,due_ms,answer,stopped,'task',status,reason,1,at_ms
-            FROM schedule_runs WHERE schedule_id=?1 ORDER BY rowid DESC",
-        )?;
-        let rows = q.query_map([id], |r| {
-            let (task_id, due_at): (String, u64) = (r.get(0)?, r.get(1)?);
-            let (answer, stopped): (Option<String>, bool) = (r.get(2)?, r.get(3)?);
-            Ok((task_id, due_at, answer, stopped, State::read(r, 4)?))
-        })?;
-        rows.map(|row| {
-            let (task_id, due_at, answer, stopped, state) = row?;
-            let run = run(&task_id, due_at, &state, answer.as_deref())?;
-            Ok(MadeRun { run, stopped })
-        })
-        .collect()
+    /// The schedules as this account's next store starts with them
+    /// ([`Scheduled::without_runs`]). The host's next identity doesn't wait
+    /// for them: when the runs can't be read each goes on as its record is,
+    /// and a runtime.log line says so.
+    pub fn carried_schedules(&self) -> Vec<ScheduleRecord> {
+        let all = self.schedules().and_then(|mut all| {
+            self.observe_runs(&mut all)?;
+            Ok(all)
+        });
+        match all {
+            Ok(all) => all.iter().map(Scheduled::without_runs).collect(),
+            Err(e) => {
+                let records = self.schedule_records().unwrap_or_default();
+                let n = records.len();
+                eprintln!("atem runtime: schedules: runs not read ({e}); {n} go on without them");
+                records
+            }
+        }
     }
 
     /// Writes a schedule's record, in the caller's transaction or its own.
@@ -472,7 +535,8 @@ impl Store {
         Ok(())
     }
 
-    /// The schedule and its rows go; its runs are tasks as any from here on.
+    /// The schedule and its rows go. The tasks it made stay, with what they
+    /// keep of it ([`WorkRecord::run_of`]).
     pub fn drop_schedule(&self, id: &str) -> Result<()> {
         self.db
             .execute("DELETE FROM schedule_runs WHERE schedule_id=?1", [id])?;
@@ -484,15 +548,20 @@ impl Store {
     /// changed are written, and counted once finished, each in one transaction
     /// with its schedule.
     pub fn observe_runs(&self, all: &mut [Scheduled]) -> Result<()> {
-        let changed: Vec<(String, String, State)> = self
+        let changed = self
             .db
             .prepare_cached(CHANGED)?
-            .query_map([], |r| Ok((r.get(0)?, r.get(1)?, State::read(r, 2)?)))?
-            .collect::<rusqlite::Result<_>>()?;
-        for (schedule_id, task_id, state) in changed {
-            if let Some(s) = all.iter_mut().find(|s| s.record.id == schedule_id) {
+            .query_map([], |r| {
+                let ids = (r.get::<_, String>(0).ok(), r.get::<_, String>(1).ok());
+                Ok((ids, State::read(r, 2).ok()))
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        for (ids, state) in changed {
+            if let (Some(schedule_id), Some(task_id)) = ids
+                && let Some(s) = all.iter_mut().find(|s| s.record.id == schedule_id)
+            {
                 let tx = self.immediate()?;
-                self.follow_run(s, &task_id, &state)?;
+                self.follow_run(s, &task_id, state.as_ref())?;
                 tx.commit()?;
             }
         }
@@ -500,17 +569,37 @@ impl Store {
     }
 
     /// `s`'s run `task_id` is in `state` now, written in the caller's
-    /// transaction.
-    fn follow_run(&self, s: &mut Scheduled, task_id: &str, state: &State) -> Result<()> {
-        let answer = match state.status {
-            Status::Completed => results::load(&self.db, task_id)?.map(|row| row.reply.text),
+    /// transaction. With a task that can't be read (no `state`, or none a run
+    /// can have) it is Cancelled, `not accepted`, as such a task itself is
+    /// (`Store::fail_unreadable`), and so counts as failed.
+    fn follow_run(&self, s: &mut Scheduled, task_id: &str, state: Option<&State>) -> Result<()> {
+        let answer = match state {
+            Some(state) if state.status == Status::Completed => self.answer_of(task_id)?,
             _ => None,
         };
-        s.follow(task_id, state, answer.as_deref())?;
+        let followed = state.map(|state| s.follow(task_id, state, answer.as_deref()));
+        if !matches!(followed, Some(Ok(()))) {
+            let mut lost = State::new(Kind::Task);
+            lost.set(Reason::NotAccepted);
+            s.follow(task_id, &lost, None)?;
+            let id = &s.record.id;
+            eprintln!("atem runtime: schedule {id}: run {task_id}'s task doesn't read: failed");
+        }
         if let Some(made) = s.runs.iter().find(|made| made.run.task_id() == task_id) {
             self.save_run(&s.record.id, made)?;
         }
         self.save_schedule(&s.record)
+    }
+
+    /// The text of task `id`'s answer. None of one that doesn't read.
+    fn answer_of(&self, id: &str) -> Result<Option<String>> {
+        match results::load(&self.db, id) {
+            Ok(row) => Ok(row.map(|row| row.reply.text)),
+            Err(e) => match e.downcast_ref::<rusqlite::Error>() {
+                Some(fault) if fault.sqlite_error().is_some() => Err(e),
+                _ => Ok(None),
+            },
+        }
     }
 
     /// `s`'s waiting run is made: its task `r` is stored, for which there is
@@ -522,12 +611,13 @@ impl Store {
         let waits = s.record.waits.take();
         let run = waits.ok_or_else(|| anyhow!("no run waits"))?;
         let before = s.runs.first().filter(|made| !made.finished());
-        if let Some(id) = before.map(|made| made.run.task_id().to_owned())
-            && let Some(mut before) = self.work(&id)?
-        {
-            // Its turn is over, so nothing has to follow the commit.
-            self.stop_task(&tx, &mut before, Reason::NoDecision)?;
-            self.follow_run(s, &id, &before.state)?;
+        if let Some(id) = before.map(|made| made.run.task_id().to_owned()) {
+            let mut before = self.work(&id)?;
+            if let Some(before) = &mut before {
+                // Its turn is over, so nothing has to follow the commit.
+                self.stop_task(&tx, before, Reason::NoDecision)?;
+            }
+            self.follow_run(s, &id, before.as_ref().map(|r| &r.state))?;
         }
         self.enqueue(r)?;
         let made = MadeRun::new(&r.task.task_id, run.due_at, &r.state)?;

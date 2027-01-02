@@ -2565,22 +2565,27 @@ impl Store {
     }
 
     /// The text and context of task `id`'s reply, if it has one, go, in the
-    /// caller's transaction.
+    /// caller's transaction. One that doesn't read (damage) goes whole.
     pub(super) fn drop_reply(&self, id: &str) -> Result<()> {
-        let record: Option<String> = self
+        let record = self
             .db
             .query_row("SELECT record FROM results WHERE task_id=?1", [id], |r| {
-                r.get(0)
+                record_text(r, 0)
             })
             .optional()?;
         let Some(record) = record else {
             return Ok(());
         };
-        let mut reply: super::collab::results::Reply = serde_json::from_str(&record)?;
-        reply.drop_payload();
+        let left = match serde_json::from_str::<super::collab::results::Reply>(&record) {
+            Ok(mut reply) => {
+                reply.drop_payload();
+                serde_json::to_string(&reply)?
+            }
+            Err(_) => String::new(),
+        };
         self.db.execute(
             "UPDATE results SET record=?2,kept_bytes=NULL WHERE task_id=?1",
-            params![id, serde_json::to_string(&reply)?],
+            params![id, left],
         )?;
         Ok(())
     }

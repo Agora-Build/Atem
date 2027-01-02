@@ -122,7 +122,7 @@ impl HostBridge {
         for s in all {
             let gone = senders
                 .as_ref()
-                .is_some_and(|held| !held.contains(&format!("member:{}", s.record.sender)));
+                .is_some_and(|held| !held.contains(&s.record.principal()));
             let over = s.over();
             if s.record.tick(now, over, gone) {
                 store.save_schedule(&s.record)?;
@@ -148,10 +148,10 @@ impl HostBridge {
                 let Some(run) = s.record.waits else {
                     continue;
                 };
-                let free = |r: &WorkRecord| {
-                    let sid = r.session_id();
+                let principal = s.record.principal();
+                let free = |sid: &str| {
                     !occupied.contains(sid)
-                        && !waits.holds(&r.principal, sid)
+                        && !waits.holds(&principal, sid)
                         && !made.iter().any(|m| m.session_id() == sid)
                 };
                 match host.next_run(store, s, free, now.max(now_d.unwrap_or(0)), now_d, cx)? {
@@ -176,13 +176,14 @@ impl HostBridge {
 
     /// The task of `s`'s waiting run, not stored, if its agent could take one
     /// now, else what it waits for: what the dispatch would say of such a task
-    /// (`delegated_dispatch`), `free` what the other items leave. What its
-    /// agent waits for goes before what the host does.
+    /// (`delegated_dispatch`), `free` whether the other items leave it the
+    /// session. What its agent waits for goes before what the host does, and is
+    /// known without the task.
     fn next_run(
         &self,
         store: &Store,
         s: &Scheduled,
-        free: impl FnOnce(&WorkRecord) -> bool,
+        free: impl FnOnce(&str) -> bool,
         now: u64,
         now_d: Option<u64>,
         cx: &Cx,
@@ -190,6 +191,15 @@ impl HostBridge {
         let Some(session) = agent_of(&s.record, cx.sessions) else {
             return Ok(Err(RunReason::NoAgentRunning));
         };
+        match self.agent_blocker(session, false) {
+            Some(Reason::AgentNotReady) => return Ok(Err(RunReason::AgentNotReady)),
+            Some(_) => return Ok(Err(RunReason::AgentWorking)),
+            // A person resumed the run before it, or another item is first.
+            None if !s.over() || !free(session.id.as_str()) => {
+                return Ok(Err(RunReason::AgentWorking));
+            }
+            None => {}
+        }
         let sender = self
             .open_list()
             .and_then(|list| native_authority(list, &s.record.sender))
@@ -222,19 +232,10 @@ impl HostBridge {
             schedule_id: s.record.id.clone(),
             run_ms: s.record.run_ms,
         });
-        let agent = match self.delegated_session_blocker(&r, cx) {
-            Some(Reason::AgentNotReady) => Some(RunReason::AgentNotReady),
-            Some(Reason::AgentWorking) => Some(RunReason::AgentWorking),
-            // It is live: the host hasn't read its repo yet.
-            Some(_) => Some(RunReason::HostNotReady),
-            // A person resumed the run before it, or another item is first.
-            None if !s.over() || !free(&r) => Some(RunReason::AgentWorking),
-            None => None,
-        };
-        if let Some(reason) = agent {
-            return Ok(Err(reason));
-        }
-        let ready = now_d.is_some()
+        // A session that is live and free is held back here only while the host
+        // hasn't read its repo.
+        let ready = self.delegated_session_blocker(&r, cx).is_none()
+            && now_d.is_some()
             && may_start(&self.start_view(), &StartTask::of(&r), now_d).is_ok()
             && self.admit_new_task(&r, &sender, cx.sessions, now).is_ok()
             && store.work_room()?;
@@ -279,6 +280,27 @@ impl HostBridge {
         .map_err(|part| anyhow::anyhow!("schedule {}: it can't be told ({part})", r.id))
     }
 
+    /// `all` as they are told. One that can't be (damage) is left out, and
+    /// runtime.log says so once.
+    fn schedules_told(
+        &self,
+        all: &[Scheduled],
+        now: u64,
+        sessions: &BTreeMap<SessionId, BrokerSession>,
+    ) -> Vec<Schedule> {
+        let told = |s: &Scheduled| match self.schedule_told(s, now, sessions) {
+            Ok(schedule) => Some(schedule),
+            Err(e) => {
+                let mut said = self.work.schedules_untold.borrow_mut();
+                if said.insert(s.record.id.clone()) {
+                    eprintln!("atem runtime: {e}");
+                }
+                None
+            }
+        };
+        all.iter().filter_map(told).collect()
+    }
+
     /// What `f` answers `a` of the schedules as they are now: `a` is a member
     /// device holding `control` at the committed head, whose `device_id` `f`
     /// gets with the time.
@@ -316,8 +338,7 @@ impl HostBridge {
         sessions: &BTreeMap<SessionId, BrokerSession>,
     ) -> Result<ResultBody, HostWorkError> {
         let schedules = self.schedule_asked(a, |host, _, all, _, now| {
-            let told = all.iter().map(|s| host.schedule_told(s, now, sessions));
-            told.collect::<anyhow::Result<Vec<_>>>().map(Ok)
+            Ok(Ok(host.schedules_told(all, now, sessions)))
         })?;
         self.work
             .schedule_followers
@@ -476,14 +497,11 @@ impl HostBridge {
         self.work
             .schedule_followers
             .retain(|at, _| open.contains(at));
-        let now = host_now().wall_ms;
-        let all = self.with_schedules(|host, _, all| {
-            let told = all.iter().map(|s| host.schedule_told(s, now, sessions));
-            told.collect::<anyhow::Result<Vec<_>>>()
-        });
-        let Ok(all) = all else {
+        // None after an error: the next pass reads them.
+        let Some(all) = &self.work.schedules else {
             return;
         };
+        let all = self.schedules_told(all, host_now().wall_ms, sessions);
         let attachments: Vec<String> = self.work.schedule_followers.keys().cloned().collect();
         for attachment in attachments {
             let Some(a) = self.work_authority(&attachment) else {
@@ -534,10 +552,7 @@ impl HostBridge {
         &mut self,
         sessions: &BTreeMap<SessionId, BrokerSession>,
     ) -> anyhow::Result<Vec<Schedule>> {
-        self.schedules_at_terminal(|host, _, all, now| {
-            let told = all.iter().map(|s| host.schedule_told(s, now, sessions));
-            told.collect()
-        })
+        self.schedules_at_terminal(|host, _, all, now| Ok(host.schedules_told(all, now, sessions)))
     }
 
     /// `atem schedule end`, from the owner's terminal: the schedule whose id

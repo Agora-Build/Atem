@@ -470,6 +470,8 @@ pub(super) struct State {
     /// The channels that follow the schedules, by attachment, each with them
     /// as it was last told.
     schedule_followers: HashMap<String, Vec<items::Schedule>>,
+    /// The schedules that can't be told, which runtime.log has said.
+    schedules_untold: std::cell::RefCell<HashSet<String>>,
     /// The run's control-alert tally the feed stores count into (it
     /// outlives a store loaded again: ruling T33c, N3).
     alert_tally: crate::runtime::delegated::feeds::AlertTally,
@@ -610,6 +612,7 @@ impl State {
             followers: HashMap::new(),
             schedules: None,
             schedule_followers: HashMap::new(),
+            schedules_untold: Default::default(),
             alert_tally: Default::default(),
             intents: Default::default(),
             #[cfg(debug_assertions)]
@@ -1612,8 +1615,13 @@ impl HostBridge {
 
     /// The store, bound to `identity`. One bound to another identity (this
     /// host was verified or paired again since) is moved aside and a new one
-    /// started; launches not yet started under the old one are fenced.
+    /// started; launches not yet started under the old one are fenced. Never
+    /// for a host without an identity ([`UNPAIRED`]): its pairing may only not
+    /// have been read, and the records are still the paired host's.
     fn work_store_ready(&mut self, identity: &HostTarget) -> bool {
+        if identity.account_id == UNPAIRED {
+            return false;
+        }
         let Some(store) = self.work.store.as_ref() else {
             return false;
         };
@@ -1667,10 +1675,7 @@ impl HostBridge {
         self.work.schedules = None;
         let schedules = match account == identity.account_id {
             true => store.carried_schedules(),
-            false => Ok(vec![]),
-        };
-        let Ok(schedules) = schedules else {
-            return false;
+            false => vec![],
         };
         // The new identity's store keeps a control state from its start,
         // unread until its first complete read (ruling T35d, B: the old

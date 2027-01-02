@@ -462,6 +462,23 @@ fn sc_a_run_waits_for_the_host() {
     });
 }
 
+/// §16.6: what its agent waits for goes before what the host does.
+#[test]
+fn sc_the_agents_reason_goes_before_the_hosts() {
+    local_test(async |root| {
+        let (mut rig, s, _, agent) = sc_rig(root).await;
+        let busy = ms_busy(&mut rig, &agent, "SC_BUSY").await;
+        sc_new(&mut rig, &s.phone, "SC_FIRST");
+        // The device list doesn't serve.
+        rig.bridge.host_key = None;
+        passes(&mut rig, 2);
+        assert_eq!(sc_waits(&rig), Some(RunReason::AgentWorking));
+        complete(&mut rig, &busy).await;
+        rig.until(|r| sc_waits(r) == Some(RunReason::HostNotReady))
+            .await;
+    });
+}
+
 /// §16.2 "One at a time", §16.3: a run due while the one before it is in its
 /// turn is missed. Once that one is over, Paused, the next run is made and it
 /// is Cancelled, `no decision`.
@@ -722,6 +739,140 @@ fn sc_a_host_that_pairs_again_keeps_its_schedules() {
     }
 }
 
+/// A run that doesn't read, or whose answer doesn't (damage), stops neither
+/// hosting nor the other schedules, nor the next store of the same account.
+#[test]
+fn sc_damage_stops_nothing() {
+    let row = |change| format!("UPDATE schedule_runs SET {change} WHERE task_id='TASK'");
+    let answer = "CREATE TRIGGER damage AFTER INSERT ON results WHEN new.task_id='TASK'
+        BEGIN UPDATE results SET record='{' WHERE task_id=new.task_id; END";
+    for (damage, counts) in [
+        (row("status='gone'"), (0, 1)),
+        (row("status='paused',reason=NULL"), (0, 1)),
+        (answer.to_owned(), (1, 0)),
+    ] {
+        local_test(async |root| {
+            let (mut rig, s, _, _) = sc_rig(root).await;
+            sc_new(&mut rig, &s.phone, "SC_ONE");
+            sc_new(&mut rig, &s.mac, "SC_TWO");
+            passes(&mut rig, 1);
+            let all = pd_store(&rig).schedules().unwrap();
+            let task = all[0].runs[0].run.task_id().to_owned();
+            let damage = damage.replace("TASK", &task);
+            pd_store(&rig).db.execute_batch(&damage).unwrap();
+            // As after a restart.
+            rig.bridge.work.schedules = None;
+            run(&mut rig, &task, "SC_ONE").await;
+            rig.until(|r| input(r).contains("SC_TWO")).await;
+            let all = pd_store(&rig).schedules().unwrap();
+            assert_eq!(Some(&all), rig.bridge.work.schedules.as_ref());
+            assert_eq!((all[0].record.done, all[0].record.failed), counts);
+            assert!(all[0].runs.iter().all(|made| made.run.answer().is_none()));
+            let second = all[1].runs[0].run.task_id().to_owned();
+            complete(&mut rig, &second).await;
+            sc_hours(&mut rig, 6);
+            passes(&mut rig, 1);
+            assert!(!rig.bridge.work.error, "hosting goes on");
+            let all = rig.bridge.work.schedules.as_ref().unwrap();
+            assert_eq!((all[0].record.next, all[0].over()), (2, false));
+            assert_eq!(all[1].record.done, 1);
+            // Damaged again, as the host pairs again.
+            let task = all[0].runs[0].run.task_id().to_owned();
+            let status = row("status='gone'").replace("TASK", &task);
+            pd_store(&rig).db.execute_batch(&status).unwrap();
+            let next = HostTarget {
+                host_trust_gen: 2,
+                ..rig.bridge.work_host()
+            };
+            assert!(rig.bridge.work_store_ready(&next));
+            let carried = pd_store(&rig).schedules().unwrap();
+            let counted = carried.iter().map(|s| (s.record.done, s.record.failed));
+            let first = (counts.0, counts.1 + 1);
+            assert_eq!(counted.collect::<Vec<_>>(), [first, (1, 0)]);
+        });
+    }
+}
+
+/// While the host's identity isn't known, the store it is bound to another one
+/// with stays as it is, and with it the schedules.
+#[test]
+fn sc_a_host_without_its_identity_keeps_its_schedules() {
+    local_test(async |root| {
+        let (mut rig, s, _, _) = sc_rig(root).await;
+        sc_new(&mut rig, &s.phone, "SC_KEPT");
+        passes(&mut rig, 1);
+        let before = pd_store(&rig).schedules().unwrap();
+        let paired = rig.bridge.work_host();
+        let mut becomes = |account: &str, device: &str| {
+            let identity = crate::runtime::host_bridge::Identity {
+                account_id: account.into(),
+                atem_device_id: device.into(),
+                host_trust_gen: paired.host_trust_gen,
+            };
+            let mut cx = Cx {
+                client: &rig.app.astation_client,
+                sessions: &mut rig.sessions,
+            };
+            assert!(rig.bridge.adopt_identity(&identity, &mut cx));
+            let listed = rig.bridge.schedules_here(&rig.sessions);
+            let ended = rig.bridge.end_schedule("00000000");
+            let status = rig.bridge.collab_status(None, "00000000");
+            let list = rig.bridge.collab_list(None, 0);
+            let errors = [
+                listed.as_ref().err().map(|e| e.to_string()),
+                ended.err().map(|e| e.to_string()),
+                status.err().map(|e| e.to_string()),
+                list.err().map(|e| e.to_string()),
+            ];
+            (listed.ok(), errors)
+        };
+        let (listed, errors) = becomes(UNPAIRED, UNPAIRED);
+        assert_eq!(listed, None);
+        for error in errors {
+            let error = error.expect("refused");
+            assert!(error.contains("unavailable"), "{error}");
+        }
+        let (listed, _) = becomes(&paired.account_id, &paired.atem_device_id);
+        assert_eq!(listed.unwrap().len(), 1);
+        assert_eq!(pd_store(&rig).schedules().unwrap(), before);
+    });
+}
+
+/// One that can't be told (damage) is left out, and the others are told.
+#[test]
+fn sc_one_that_cant_be_told_silences_no_other() {
+    local_test(async |root| {
+        let (mut rig, s, _, agent) = sc_rig(root).await;
+        ms_busy(&mut rig, &agent, "SC_BUSY").await;
+        al_channel(&mut rig, &s.log, "dev-phone");
+        let untold = sc_new(&mut rig, &s.phone, "SC_UNTOLD");
+        let told = sc_new(&mut rig, &s.phone, "SC_TOLD");
+        passes(&mut rig, 1);
+        assert_eq!(sc_list(&mut rig, &s.phone).unwrap().len(), 2);
+        sc_change(&mut rig, |s| {
+            if s.id == untold.schedule_id {
+                s.run_ms = 0;
+            }
+        });
+        rig.bridge.work.schedules_sent.clear();
+        let told = sc_act(&mut rig, &s.phone, &told, ScheduleAct::Pause).unwrap();
+        passes(&mut rig, 2);
+        let sent = std::mem::take(&mut rig.bridge.work.schedules_sent);
+        assert_eq!(sent, [("att-asker".to_owned(), told.clone())]);
+        let listed = sc_list(&mut rig, &s.phone).unwrap();
+        assert_eq!(listed, std::slice::from_ref(&told));
+        let here = rig.bridge.schedules_here(&rig.sessions).unwrap();
+        assert_eq!(here, [told]);
+        let said = rig.bridge.work.schedules_untold.borrow();
+        assert_eq!(
+            *said,
+            HashSet::from([untold.schedule_id.clone()]),
+            "said once"
+        );
+        assert!(!rig.bridge.work.error);
+    });
+}
+
 /// A broker that goes at once makes no run a second time and forgets none.
 #[test]
 fn sc_schedules_go_on_after_a_crash() {
@@ -774,5 +925,147 @@ fn sc_the_owners_terminal_lists_and_ends_them() {
         assert_eq!(s.last_missed.unwrap().reason, RunReason::ByOwner);
         let again = rig.bridge.end_schedule(start).unwrap_err().to_string();
         assert!(again.contains("has ended already"), "{again}");
+    });
+}
+
+/// Every member of `v`, by its path, with the type of its value.
+fn sc_members(v: &Value, at: &str, members: &mut BTreeSet<String>) {
+    match v {
+        Value::Object(o) => {
+            for (key, v) in o {
+                sc_members(v, &format!("{at}.{key}"), members);
+            }
+        }
+        Value::Array(all) => {
+            for v in all {
+                sc_members(v, &format!("{at}[]"), members);
+            }
+        }
+        Value::String(_) => drop(members.insert(format!("{at}: text"))),
+        Value::Number(n) => drop(members.insert(format!("{at}: number {}", n.is_u64()))),
+        Value::Bool(_) => drop(members.insert(format!("{at}: bool"))),
+        Value::Null => drop(members.insert(format!("{at}: null"))),
+    }
+}
+
+/// §16.5, §16.6: what the host tells, a list, an answer and a change, reads
+/// back with the core's strict reader and has the members of the shared
+/// fixtures (`schedules-v1.json`): none besides theirs, and each that all of
+/// their schedules have.
+#[test]
+fn sc_what_is_told_has_the_fixtures_members() {
+    let fixtures: Value = serde_json::from_str(include_str!(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/designs/protocol/fixtures/host-work/schedules-v1.json"
+    )))
+    .unwrap();
+    let of = |section: &str, path: &str| -> Vec<BTreeSet<String>> {
+        let cases = fixtures[section].as_array().unwrap().iter();
+        let members = |case: &Value| {
+            let mut members = BTreeSet::new();
+            sc_members(case.pointer(path).unwrap(), "", &mut members);
+            members
+        };
+        cases.map(members).collect()
+    };
+    let schedules = of("schedules", "/schedule");
+    // All the members of `section`'s messages, `at` the schedules' among them.
+    let all = |section: &str, path: &str, at: &[&str]| -> BTreeSet<String> {
+        let inner = schedules.iter().flatten();
+        let inner = inner.flat_map(|member| at.iter().map(move |at| format!("{at}{member}")));
+        let outer = of(section, path).into_iter().flatten();
+        outer.chain(inner).collect()
+    };
+    let at = [".result.schedule", ".result.schedules[]"];
+    let results = all("results", "/result", &at);
+    let changes = all("schedule_changed", "/message", &[".data.schedule"]);
+    let (first, rest) = schedules.split_first().unwrap();
+    let always = first
+        .iter()
+        .filter(|member| rest.iter().all(|s| s.contains(*member)));
+    let always: BTreeSet<String> = always.cloned().collect();
+    let schedules = schedules.iter().flatten().cloned().collect();
+    assert!(always.len() > 15, "{always:?}");
+    let known = |v: &Value, known: &BTreeSet<String>| {
+        let mut members = BTreeSet::new();
+        sc_members(v, "", &mut members);
+        let more: Vec<_> = members.difference(known).collect();
+        assert!(more.is_empty(), "{more:?} in {v}");
+        members
+    };
+    let schedule = |v: &Value| {
+        let less: Vec<_> = always.difference(&known(v, &schedules)).cloned().collect();
+        assert!(less.is_empty(), "no {less:?} in {v}");
+    };
+    // `who`'s `request` as its channel gets the answer.
+    let answered = |rig: &mut LocalRig, who: &Authority, request: items::Request| {
+        let result = ask_req(rig, who, &hw::Request::Item(request.clone())).unwrap();
+        let answer = hw::Response {
+            v: 1,
+            op: "host_work_result".into(),
+            id: pd_id(),
+            re: request.id().into(),
+            host: rig.bridge.work_host(),
+            attachment_gen: pd_id(),
+            channel_id: "channel".into(),
+            result,
+        };
+        let data = serde_json::to_value(answer).unwrap();
+        let read = items::Response::from_data(&data).unwrap();
+        assert!(read.answers(&request));
+        assert_eq!(read.to_json()["data"], data);
+        known(&data, &results);
+        match &data["result"]["schedules"] {
+            Value::Array(all) => all.iter().for_each(schedule),
+            _ => schedule(&data["result"]["schedule"]),
+        }
+        data
+    };
+    local_test(async |root| {
+        let (mut rig, s, _, agent) = sc_rig(root).await;
+        al_channel(&mut rig, &s.log, "dev-phone");
+        let host = rig.bridge.work_host();
+        let list = || items::Request::schedule_list(&pd_id(), &host);
+        answered(&mut rig, &s.phone, list());
+        let session = Some(sc_session(&rig, &rig.sid));
+        let (id, timing) = (pd_id(), sc_timing(6 * HOUR, 3 * DAY));
+        let put = sc_put(&rig, &id, 0, "SC_SHAPE", timing, session);
+        answered(&mut rig, &s.phone, put);
+        // A run with its answer, then one that waits, is missed and another
+        // waits.
+        passes(&mut rig, 1);
+        let task = sc_task(&rig);
+        run(&mut rig, &task, "SC_SHAPE").await;
+        passes(&mut rig, 1);
+        ms_busy(&mut rig, &agent, "SC_BUSY").await;
+        for _ in 0..2 {
+            sc_hours(&mut rig, 6);
+            passes(&mut rig, 1);
+        }
+        let get = items::Request::schedule_get(&pd_id(), &host, &id);
+        let whole = answered(&mut rig, &s.mac, get);
+        assert_eq!(whole["result"]["runs"][0]["status"], "completed");
+        assert!(whole["result"]["runs"][0]["answer"].is_string());
+        let listed = answered(&mut rig, &s.phone, list());
+        let one = &listed["result"]["schedules"][0];
+        assert!(one["waits"].is_object() && one["last_missed"].is_object());
+        let pause = ScheduleAct::Pause;
+        let act = items::Request::schedule_act(&pd_id(), &host, &id, &pd_id(), 1, pause);
+        let paused = answered(&mut rig, &s.phone, act);
+        assert_eq!(paused["result"]["schedule"]["reason"], "by owner");
+        passes(&mut rig, 1);
+        let sent = std::mem::take(&mut rig.bridge.work.schedules_sent);
+        assert!(sent.len() > 4, "{sent:?}");
+        for (_, told) in sent {
+            let id = pd_id();
+            let told = items::ScheduleChanged { id, schedule: told };
+            let message = told.to_json();
+            assert_eq!(
+                items::ScheduleChanged::from_data(&message["data"]),
+                Ok(told)
+            );
+            known(&message, &changes);
+            schedule(&message["data"]["schedule"]);
+        }
     });
 }

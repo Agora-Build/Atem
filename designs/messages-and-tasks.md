@@ -546,9 +546,10 @@ like any other (sections 1 to 13), but for what this section says. Agreed on
   daily run moves by an hour when the clocks change. A due time that has come
   doesn't come again when the clock is set back.
 - **A due run waits** until its agent could take a task now: a session
-  matches, none of section 6's reasons holds it back, and no other item waits
-  for that agent. Only then does the host make the task. Until then there is
-  no item, and the schedule says what it waits for.
+  matches, none of section 6's reasons holds it back, and no other item goes
+  first. A run waits behind the items that a new task of the same sender would
+  wait behind. Only then does the host make the task. Until then there is no
+  item, and the schedule says what it waits for.
 - **One at a time.** A run that is due while an earlier run of the schedule
   isn't over (Delivered, Consumed, Working, or Paused with its turn alive) is
   missed at once. So is a waiting run when the next one is due. A missed run
@@ -661,7 +662,7 @@ any member device holding `control`.
 | Reason a run waits or was missed | When |
 |---|---|
 | `no agent running` | No live session matches (16.1) |
-| `agent not ready`, `agent working` | As in section 6; `agent working` also while another item waits for that agent |
+| `agent not ready`, `agent working` | As in section 6; `agent working` also while an item that goes first (16.2) waits for that agent |
 | `host not ready` | The host was off, starts nothing yet, or is at a limit of section 13 |
 | `run not over` | An earlier run of the schedule wasn't over |
 | `by owner` | It waited when a person paused the schedule, ended it or started it anew |
@@ -685,5 +686,5 @@ schedule was paused for `sender removed` or came to its end.
 - A run is one of the host's unfinished items (section 13). The two limits on
   what an agent sends don't count it.
 - A host that pairs again with the same account keeps its schedules and their
-  counts; the runs made before are no longer listed. With another account they
-  are gone.
+  counts; the runs made before are no longer listed, and one that wasn't
+  finished counts as failed. With another account they are gone.
