@@ -6,6 +6,7 @@ use sha2::{Digest, Sha256};
 use super::agent_options::{
     self, AgentOption, AuthMode, LaunchReport, SignInAction, SignInCode, SignInKind,
 };
+use super::framing::has_control;
 use super::items;
 use super::wire::{Target, is_digest, is_opaque_id, is_session_id, is_uuid_v4, is_uuid_v5};
 use super::workspace::{
@@ -194,20 +195,18 @@ impl WorkTask {
     /// its target is on `host`, and it renders within
     /// [`WorkTask::prompt_bound`].
     pub fn valid(&self, host: &HostTarget) -> bool {
-        let clean = |text: &str| {
-            !text
-                .chars()
-                .any(|c| c.is_control() && c != '\n' && c != '\t')
-        };
         (!self.prompt.trim().is_empty() || self.mark.is_some())
             && is_uuid_v4(&self.task_id)
             && is_uuid_v4(&self.workflow_id)
             && self.target.host() == host
             && self.expires_at <= MAX_SAFE_INTEGER
             && self.prompt.len() <= MAX_TASK_TEXT_BYTES
-            && clean(&self.prompt)
+            && !has_control(&self.prompt)
             && self.context.len() <= 8
-            && self.context.iter().all(|c| c.valid() && clean(&c.text))
+            && self
+                .context
+                .iter()
+                .all(|c| c.valid() && !has_control(&c.text))
             && self.mark.as_ref().is_none_or(super::mark::MarkTask::valid)
             && self.screenshots().len() <= 4
             && self.screenshots().iter().all(|a| a.valid())
@@ -844,10 +843,7 @@ impl ResultReply {
             && is_digest(&self.digest)
             && (!self.dropped || self.text.is_empty() && self.context.is_empty())
             && self.text.len() <= MAX_REPLY_TEXT_BYTES
-            && !self
-                .text
-                .chars()
-                .any(|c| c.is_control() && c != '\n' && c != '\t')
+            && !has_control(&self.text)
             && self.context.len() <= 8
             && self.context.iter().all(ContextSnapshot::valid)
             && (self.state == ReplyState::Submitted || self.context.is_empty())

@@ -687,8 +687,8 @@ behaviours).
 | `task_id`, `workflow_id` | UUID v4; `task_id` is the task's identity |
 | `target` | the request's host triple with either `session_id` and a UUID v4 `process_gen` (one session, named directly, as above) or `group_id` (UUID v4) with optional `repo` and `session` (an address: [../messages-and-tasks.md](../messages-and-tasks.md) §3 and §4.2). Never both, never neither |
 | `expires_at` | later than now and at most 24 h ahead at enqueue (else `invalid_request`) |
-| `prompt` | not blank (it may be with a `mark`), at most 17 KiB, no NUL |
-| `context` | 0–8 context snapshots |
+| `prompt` | not blank (it may be with a `mark`), at most 17 KiB, no control character but a newline and a tab |
+| `context` | 0–8 context snapshots, no other control character in their texts either |
 | `attachments` | optional: 1–4 distinct screenshot descriptors (§6); omitted when none |
 | `mark` | optional (§6 "Mark"); omitted when none |
 
@@ -1156,7 +1156,7 @@ Every success is a `host_work_result`:
 ```json
 {"type":"session","data":{"v":1,"op":"host_work_result","id":"<fresh UUID v4>","re":"<request id>",
   "host":{…},"attachment_gen":"<the channel's>","channel_id":"<the channel's>",
-  "result":{"kind":"profiles|launch|agent_options|launch_report|item|reply|attachment",…}}}
+  "result":{"kind":"profiles|launch|agent_options|launch_report|item|activity|schedules|schedule|reply|attachment",…}}}
 ```
 
 A failure is the ordinary encrypted session `error` with `re` set to the
@@ -1186,7 +1186,10 @@ exchange it answers (same host and ids; for a `reply_query` a `reply` result,
 bounded as above; for
 `host_launch_report` and `host_launch_sign_in` a `launch_report` of the
 `request_id` asked; for an upload the descriptor and progress
-past the chunk; for an `item` the task asked about), and is emitted as
+past the chunk; for an `item` the task asked about; for a `schedule_list`
+`schedules`, and for the other three of schedules the `schedule` asked about,
+with its `text` and `runs` for a `schedule_get` alone and a `rev` past the one
+a `schedule_put` or a `schedule_act` was sent with), and is emitted as
 `Event::Family` (family `session`). A session `error` with `re` ends the
 exchange. The Swift, Kotlin and WASM bindings use the existing Family JSON
 event.

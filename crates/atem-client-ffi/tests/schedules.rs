@@ -168,7 +168,7 @@ fn every_request_reads_as_the_vectors_say() {
             case["name"]
         );
     }
-    for case in cases(&file, "requests_refused", 57) {
+    for case in cases(&file, "requests_refused", 58) {
         let message = case["message"].to_string();
         assert_eq!(
             refusal(item_request_check(message.clone())),

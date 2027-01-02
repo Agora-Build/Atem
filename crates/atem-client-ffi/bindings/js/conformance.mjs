@@ -3340,7 +3340,7 @@ check("schedules: the four requests (§16.5)", () => {
     m.itemRequestCheck(str(c.message));
     eq(m.itemRequestAvailable(str(c.message), [c.feature]), true, c.name);
   }
-  eq(schedules.requests_refused.length, 57);
+  eq(schedules.requests_refused.length, 58);
   for (const c of schedules.requests_refused) {
     refusedFor(() => m.itemRequestCheck(str(c.message)), c.why, c.name);
     eq(m.itemRequestAvailable(str(c.message), ["host.schedules"]), false, c.name);

@@ -41,6 +41,7 @@ use crate::identity::{
 use crate::keys::{Alg, PublicKey, normalize_signature};
 use crate::membership::entry::id_ok;
 use crate::membership::{MemberStatus, Membership, Role};
+use crate::session::framing::has_control;
 use crate::session::r9::{SessionError, code};
 use crate::session::wire::{is_session_id, is_uuid_v4};
 
@@ -258,12 +259,6 @@ fn has_blank_after_backslash(text: &str) -> bool {
         let backslashes = end.len() - end.trim_end_matches('\\').len();
         end.len() < line.len() && backslashes % 2 == 1
     })
-}
-
-/// A control character other than line feed and tab.
-pub(crate) fn has_control(text: &str) -> bool {
-    text.chars()
-        .any(|c| c.is_control() && !matches!(c, '\n' | '\t'))
 }
 
 // ------------------------------------------------------ `!` in the chat

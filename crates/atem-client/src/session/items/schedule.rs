@@ -41,7 +41,7 @@ pub const MAX_SCHEDULES: usize = 20;
 pub const MAX_SCHEDULE_RUNS: usize = 50;
 /// What a schedule shows of its text, and a run of its answer.
 pub const MAX_EXCERPT_BYTES: usize = 256;
-/// A folder's label: a host cuts a longer one.
+/// A folder's label: a host cuts a longer one at a character ([`cut`]).
 pub const MAX_CWD_LABEL_BYTES: usize = 1024;
 
 /// The first `most` bytes of `text`, cut at a character.
@@ -58,20 +58,12 @@ pub fn excerpt(text: &str) -> &str {
     cut(text, MAX_EXCERPT_BYTES)
 }
 
-/// No control character but a line feed or a tab: a task's text and its
-/// answer hold no other.
-fn clean(text: &str) -> bool {
-    !text
-        .chars()
-        .any(|c| c.is_control() && c != '\n' && c != '\t')
-}
-
 /// Whether a schedule may have `text`: what a task without context or
 /// screenshot may ([`crate::session::host_work::WorkTask::valid`]).
 pub fn schedule_text_ok(text: &str) -> bool {
     !text.trim().is_empty()
         && text.len() <= MAX_TASK_TEXT_BYTES
-        && clean(text)
+        && !framing::has_control(text)
         && framing::checked_len(text, None, &[]) <= MAX_PROMPT_BYTES
 }
 
@@ -148,16 +140,22 @@ impl LiveSession {
     }
 }
 
-/// What a `schedule_act` does (§16.1, §16.4).
+/// What a `schedule_act` does (§16.1, §16.4), each to a schedule in one
+/// state: a host refuses it to any other (`invalid_request`, §16.5).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ScheduleAct {
+    /// An active one.
     Pause,
+    /// A paused one.
     Resume,
-    /// Moves the end by the schedule's length ([`Schedule::may_renew`]).
+    /// Moves the end by the schedule's length, with
+    /// [`ScheduleFields::may_renew`].
     Renew,
-    /// Stops the question whether to renew it, and only that.
+    /// Stops the question whether to renew it, and only that, while
+    /// [`ScheduleFields::asks_renewal`].
     LetEnd,
+    /// One that hasn't ended.
     End,
 }
 
@@ -381,7 +379,7 @@ impl Run {
                 if self.status != Status::Completed
                     || answer.is_empty()
                     || answer.len() > MAX_EXCERPT_BYTES
-                    || !clean(answer) =>
+                    || framing::has_control(answer) =>
             {
                 Err("answer")
             }
@@ -405,7 +403,8 @@ impl Run {
     pub fn at(&self) -> u64 {
         self.at
     }
-    /// The first 256 bytes of its answer; the whole one is `reply_query`'s.
+    /// The first 256 bytes of its answer, none of an empty one; the whole
+    /// one is `reply_query`'s.
     pub fn answer(&self) -> Option<&str> {
         self.answer.as_deref()
     }
@@ -469,8 +468,10 @@ pub struct ScheduleAgent {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ScheduleFields {
     pub schedule_id: String,
-    /// 1 at first, one more with each accepted change, and when the host
-    /// itself pauses or ends it.
+    /// 1 at first; one more with each accepted `schedule_put` or
+    /// `schedule_act`, also a put that changes nothing, and when the host
+    /// itself pauses or ends it. Nothing else raises it: any other field can
+    /// change under the same `rev`.
     pub rev: u64,
     /// The member device the runs are sent by: its `device_id`.
     pub sender: String,
@@ -536,7 +537,9 @@ impl Schedule {
             ),
             (
                 "text",
-                !self.text.is_empty() && self.text.len() <= MAX_EXCERPT_BYTES && clean(&self.text),
+                !self.text.is_empty()
+                    && self.text.len() <= MAX_EXCERPT_BYTES
+                    && !framing::has_control(&self.text),
             ),
             ("every_ms", EVERY_MS.contains(&self.every_ms)),
             (
@@ -838,8 +841,9 @@ pub fn list_ok(list: &[Schedule]) -> bool {
 
 /// The unsolicited `schedule_changed {schedule}` (§16.5): after a
 /// `schedule_list`, the host sends that channel one for every later change
-/// of a schedule. A `session` message of exactly `v` 1, `op`, a fresh UUID
-/// v4 `id` and the schedule.
+/// of a schedule: its new state, whatever its `rev` ([`ScheduleFields::rev`]).
+/// None says that one is gone. A `session` message of exactly `v` 1, `op`, a
+/// fresh UUID v4 `id` and the schedule.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ScheduleChanged {
     pub id: String,

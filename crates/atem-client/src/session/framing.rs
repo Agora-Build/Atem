@@ -251,6 +251,13 @@ pub fn is_format(c: char) -> bool {
     c.general_category() == GeneralCategory::Format
 }
 
+/// Whether `text` has a control character other than a line feed and a tab,
+/// which a task's, a message's, an answer's and a command's may not.
+pub(crate) fn has_control(text: &str) -> bool {
+    text.chars()
+        .any(|c| c.is_control() && !matches!(c, '\n' | '\t'))
+}
+
 /// Folds one line (see the module's notes).
 pub fn fold(line: &str) -> Folded {
     let nfkc: String = line.chars().filter(|c| !is_format(*c)).nfkc().collect();

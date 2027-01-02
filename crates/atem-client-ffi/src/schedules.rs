@@ -67,17 +67,20 @@ impl From<ScheduleSession> for core::LiveSession {
 }
 
 io_unit_enum! {
-    /// What a `send_schedule_act` does (§16.1, §16.4).
+    /// What a `send_schedule_act` does (§16.1, §16.4), each to a schedule in
+    /// one state: a host refuses it to any other, `invalid_request`.
     pub enum ScheduleAct {
+        /// An active one.
         Pause,
+        /// A paused one.
         Resume,
         /// Moves the end by the schedule's length, while
         /// `ScheduleInfo.may_renew`.
         Renew,
         /// Stops the question whether to renew it, and only that: it runs
-        /// until its end.
+        /// until its end. While `ScheduleInfo.asks_renewal`.
         LetEnd,
-        /// Ends it now, for good.
+        /// Ends it now, for good: one that hasn't ended.
         End,
     }
 }
@@ -150,7 +153,8 @@ record! {
         /// The host's clock at its latest change, ms.
         pub at: u64,
         /// The first 256 bytes of a Completed run's answer, cut at a
-        /// character; the whole one is a `reply_query`'s, by `task_id`.
+        /// character, none of an empty one; the whole one is a
+        /// `reply_query`'s, by `task_id`.
         pub answer: Option<String>,
     }
 }
@@ -159,7 +163,7 @@ record! {
     /// The agent a schedule is for (§16.1).
     pub struct ScheduleAgent {
         pub provider: String,
-        /// The label of its folder.
+        /// The label of its folder, its first 1,024 bytes cut at a character.
         pub cwd_label: String,
         /// The live session a run would go to now; none when no agent runs.
         pub session: Option<ScheduleSession>,
@@ -170,8 +174,11 @@ record! {
     /// One schedule of a host (§16.6).
     pub struct ScheduleInfo {
         pub schedule_id: String,
-        /// Rises with every change of the schedule itself, not with its
-        /// runs: a put or an act names the `rev` it was made on.
+        /// What a put or an act names. It rises with each one the host
+        /// accepts, and when the host itself pauses or ends the schedule.
+        /// Nothing else raises it: any other field can change under the same
+        /// `rev`, so it doesn't say whether a schedule is newer than the one
+        /// an app has ([`schedule_changed_read`]).
         pub rev: u64,
         /// The member device the runs are sent by, as a principal:
         /// `member:<device_id>`.
@@ -356,7 +363,10 @@ pub fn schedule_read(schedule_json: String) -> Result<ScheduleInfo> {
 /// Reads a `schedule_changed` from the message a `ClientEvent::Family`
 /// carries: one schedule as it is now. A host sends them, with no request, to
 /// a channel it answered a `schedule_list` on, for every later change of a
-/// schedule, its runs' included; the connection reads none before that.
+/// schedule, its runs' included; the connection reads none before that. Take
+/// each as the schedule's new state, whatever its `rev`: most changes leave
+/// that as it was. None says that a schedule is gone: drop one that a request
+/// is answered `forbidden` for.
 #[cfg_attr(feature = "uniffi", uniffi::export)]
 pub fn schedule_changed_read(message_json: String) -> Result<ScheduleChangedMessage> {
     let data = session_data(&message_json)?;

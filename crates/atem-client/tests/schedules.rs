@@ -3,13 +3,13 @@
 //! read back by the core's readers.
 mod support;
 
-use atem_client::session::host_work::{self, HostTarget};
+use atem_client::session::host_work::{self, HostTarget, WorkTask};
 use atem_client::session::items::{
-    EVERY_MS, LENGTH_MS, LiveSession, MAX_CWD_LABEL_BYTES, MAX_EXCERPT_BYTES, MAX_SCHEDULE_RUNS,
-    MAX_SCHEDULES, MAX_START_AHEAD_MS, PauseReason, RUN_MS, Reason, Request, Response, ResultBody,
-    Run, RunReason, SCHEDULES_FEATURE, START_LATE_MS, Schedule, ScheduleAct, ScheduleAgent,
-    ScheduleAnswer, ScheduleChanged, ScheduleFields, ScheduleState, Status, Timing, Unmade, cut,
-    excerpt, list_ok, schedule_text_ok,
+    Aim, EVERY_MS, LENGTH_MS, LiveSession, MAX_CWD_LABEL_BYTES, MAX_EXCERPT_BYTES,
+    MAX_SCHEDULE_RUNS, MAX_SCHEDULES, MAX_START_AHEAD_MS, PauseReason, RUN_MS, Reason, Request,
+    Response, ResultBody, Run, RunReason, SCHEDULES_FEATURE, START_LATE_MS, Schedule, ScheduleAct,
+    ScheduleAgent, ScheduleAnswer, ScheduleChanged, ScheduleFields, ScheduleState, Status, Target,
+    Timing, Unmade, cut, excerpt, list_ok, schedule_text_ok,
 };
 use serde_json::{Map, Value, json};
 use support::*;
@@ -39,6 +39,8 @@ const V5: &str = "7d1c2b3a-4f5e-5d6c-8b7a-9f8e7d6c5b4a";
 /// The start of the examples' schedules.
 const START: u64 = 1_793_264_400_000;
 const TEXT: &str = "Run the tests and say what failed.";
+/// What its runs answer.
+const PASSED: &str = "All 412 tests pass.";
 
 fn s(text: &str) -> String {
     text.to_owned()
@@ -94,6 +96,29 @@ fn an_excerpt_is_cut_at_a_character() {
     assert_eq!(cut("é", 9), "é");
 }
 
+/// Whether a task without context or screenshot may ask for `text`.
+fn task_takes(text: &str) -> bool {
+    let LiveSession {
+        session_id,
+        process_gen,
+    } = session();
+    let aim = Aim::Session {
+        session_id,
+        process_gen,
+    };
+    let task = WorkTask {
+        task_id: s(TASK),
+        workflow_id: s(EARLIER),
+        target: Target::new(host_triple(), aim).unwrap(),
+        expires_at: START,
+        prompt: s(text),
+        context: Vec::new(),
+        attachments: Vec::new(),
+        mark: None,
+    };
+    task.valid(&host_triple())
+}
+
 #[test]
 fn a_schedules_text_is_a_tasks() {
     for text in [
@@ -104,6 +129,7 @@ fn a_schedules_text_is_a_tasks() {
         "[atem\n".repeat(17 * 1024 / 6),
     ] {
         assert!(schedule_text_ok(&text), "{} bytes", text.len());
+        assert!(task_takes(&text), "{} bytes", text.len());
     }
     for text in [
         s(""),
@@ -116,6 +142,7 @@ fn a_schedules_text_is_a_tasks() {
         s("a\u{85}b"),
     ] {
         assert!(!schedule_text_ok(&text), "{text:.16?}");
+        assert!(!task_takes(&text), "{text:.16?}");
     }
 }
 
@@ -182,13 +209,21 @@ fn run(task_id: &str, due_at: u64, status: Status, reason: Option<Reason>) -> Ru
     Run::new(task_id, due_at, status, reason, due_at + 7 * MINUTE, None).unwrap()
 }
 
-fn answered(task_id: &str, due_at: u64, answer: &str) -> Run {
-    let at = due_at + 7 * MINUTE;
+fn completed(task_id: &str, due_at: u64, at: u64, answer: &str) -> Run {
     Run::new(task_id, due_at, Status::Completed, None, at, Some(answer)).unwrap()
+}
+
+fn answered(task_id: &str, due_at: u64, answer: &str) -> Run {
+    completed(task_id, due_at, due_at + 7 * MINUTE, answer)
 }
 
 fn unmade(due_at: u64, reason: RunReason) -> Unmade {
     Unmade { due_at, reason }
+}
+
+/// The run due `days` after the start, done with its answer.
+fn passed(days: u64) -> Option<Run> {
+    Some(answered(TASK, START + days * DAY, PASSED))
 }
 
 /// A daily schedule of two weeks, two runs done.
@@ -217,23 +252,28 @@ fn daily() -> ScheduleFields {
         failed: 0,
         missed: 0,
         failures: 0,
-        last: Some(answered(TASK, START + DAY, "All 412 tests pass.")),
+        last: passed(1),
         last_missed: None,
     }
 }
 
+/// It as it was made: its first run isn't due yet.
+fn just_made() -> ScheduleFields {
+    ScheduleFields {
+        done: 0,
+        next_at: Some(START),
+        last: None,
+        ..daily()
+    }
+}
+
+/// The examples are states a host can send: the runs due until a moment are
+/// the ones done, failed and missed and the one that isn't finished or
+/// waits; `rev` counts the changes the name speaks of.
 fn schedules() -> Vec<(&'static str, Schedule)> {
     let rows = vec![
         ("a daily one, two runs done", daily()),
-        (
-            "one just made, its first run not due yet",
-            ScheduleFields {
-                done: 0,
-                next_at: Some(START),
-                last: None,
-                ..daily()
-            },
-        ),
+        ("one just made, its first run not due yet", just_made()),
         (
             "one whose run works",
             ScheduleFields {
@@ -258,6 +298,15 @@ fn schedules() -> Vec<(&'static str, Schedule)> {
         (
             "one whose due run waits for its agent, an earlier one missed",
             ScheduleFields {
+                // The run before the missed one was made hours late, and
+                // worked until after that one was due.
+                run_ms: DAY,
+                last: Some(completed(
+                    TASK,
+                    START + DAY,
+                    START + 2 * DAY + 3 * HOUR,
+                    PASSED,
+                )),
                 waits: Some(unmade(START + 3 * DAY, RunReason::AgentWorking)),
                 missed: 1,
                 last_missed: Some(unmade(START + 2 * DAY, RunReason::RunNotOver)),
@@ -312,9 +361,10 @@ fn schedules() -> Vec<(&'static str, Schedule)> {
         (
             "one that asks to be renewed",
             ScheduleFields {
-                rev: 4,
-                done: 11,
-                next_at: Some(START + 11 * DAY),
+                // From 3 days before its end, when this run was due.
+                done: 12,
+                last: passed(11),
+                next_at: Some(START + 12 * DAY),
                 asks_renewal: true,
                 may_renew: true,
                 ..daily()
@@ -323,9 +373,10 @@ fn schedules() -> Vec<(&'static str, Schedule)> {
         (
             "one let end, which may still be renewed",
             ScheduleFields {
-                rev: 5,
-                done: 11,
-                next_at: Some(START + 11 * DAY),
+                rev: 2,
+                done: 12,
+                last: passed(11),
+                next_at: Some(START + 12 * DAY),
                 may_renew: true,
                 ..daily()
             },
@@ -339,7 +390,7 @@ fn schedules() -> Vec<(&'static str, Schedule)> {
                 next_at: None,
                 asks_renewal: true,
                 may_renew: true,
-                last: Some(answered(TASK, START + 27 * DAY, TEXT)),
+                last: passed(27),
                 ..daily()
             },
         ),
@@ -366,9 +417,9 @@ fn schedules() -> Vec<(&'static str, Schedule)> {
             },
         ),
         (
-            "one that ended, its last answer's start cut at a character",
+            "one a person ended, its last answer's start cut at a character",
             ScheduleFields {
-                rev: 3,
+                rev: 2,
                 text: s(excerpt(&long_text())),
                 state: ScheduleState::Ended,
                 next_at: None,
@@ -384,7 +435,7 @@ fn schedules() -> Vec<(&'static str, Schedule)> {
                 run_ms: MINUTE,
                 ends_at: START + DAY,
                 next_at: Some(START + 2 * HOUR),
-                last: Some(answered(TASK, START + HOUR, TEXT)),
+                last: Some(completed(TASK, START + HOUR, START + HOUR + 40_000, PASSED)),
                 ..daily()
             },
         ),
@@ -396,7 +447,7 @@ fn schedules() -> Vec<(&'static str, Schedule)> {
                 run_ms: DAY,
                 ends_at: START + 90 * DAY,
                 next_at: Some(START + 60 * DAY),
-                last: Some(answered(TASK, START + 30 * DAY, TEXT)),
+                last: passed(30),
                 ..daily()
             },
         ),
@@ -885,7 +936,7 @@ fn runs() -> Vec<(&'static str, Run, bool)> {
         ),
         (
             "completed with its answer",
-            answered(TASK, START, TEXT),
+            answered(TASK, START, PASSED),
             true,
         ),
         (
@@ -908,7 +959,7 @@ fn runs() -> Vec<(&'static str, Run, bool)> {
 
 /// Runs no reader takes, each with why.
 fn runs_refused() -> Vec<(&'static str, Value, &'static str)> {
-    let completed = || answered(TASK, START, TEXT).to_json();
+    let completed = || answered(TASK, START, PASSED).to_json();
     let working = || run(TASK, START, Status::Working, None).to_json();
     let paused = || run(TASK, START, Status::Paused, Some(Reason::Failed)).to_json();
     vec![
@@ -1061,9 +1112,11 @@ fn make() -> Request {
     put(0, TEXT, 2 * HOUR, Some(times), Some(session()))
 }
 
-/// Changes what it asks for; its times stay.
+const CHANGED_TEXT: &str = "Run the tests and say which are slow.";
+
+/// Changes its text and how long a run may take; its times stay.
 fn change() -> Request {
-    put(3, TEXT, HOUR, None, None)
+    put(3, CHANGED_TEXT, HOUR, None, None)
 }
 
 fn act(act: ScheduleAct) -> Request {
@@ -1159,6 +1212,11 @@ fn requests_refused() -> Vec<(&'static str, Value, &'static str)> {
         (
             "an op there isn't",
             set(list(), "op", json!("schedule_delete")),
+            "op",
+        ),
+        (
+            "an op that is a list",
+            set(list(), "op", json!(["schedule_list"])),
             "op",
         ),
         (
@@ -1507,19 +1565,19 @@ fn result_data(response: &Response) -> Value {
     response.to_json()["data"].clone()
 }
 
-/// The daily schedule as the schedule `id` at `rev`.
-fn at_rev(id: &str, rev: u64) -> Schedule {
+/// `fields` as the schedule `id` at `rev`.
+fn at_rev(fields: ScheduleFields, id: &str, rev: u64) -> Schedule {
     Schedule::new(ScheduleFields {
         schedule_id: s(id),
         rev,
-        ..daily()
+        ..fields
     })
     .unwrap()
 }
 
 /// The answer to a `schedule_put` or a `schedule_act`.
-fn one(id: &str, rev: u64) -> ResultBody {
-    ResultBody::Schedule(Box::new(ScheduleAnswer::new(at_rev(id, rev))))
+fn one(schedule: Schedule) -> ResultBody {
+    ResultBody::Schedule(Box::new(ScheduleAnswer::new(schedule)))
 }
 
 /// The answer to a `schedule_get`.
@@ -1529,25 +1587,72 @@ fn whole(schedule: Schedule, text: &str, runs: Vec<Run>) -> ResultBody {
     ))
 }
 
+/// The daily schedule whose first run failed: it was Cancelled when the
+/// second one was made ([`two_runs`]).
+fn first_run_failed() -> ScheduleFields {
+    ScheduleFields {
+        done: 1,
+        failed: 1,
+        ..daily()
+    }
+}
+
+/// It after [`change`], [`ScheduleAct::Pause`] and [`ScheduleAct::End`].
+fn changed() -> ScheduleFields {
+    ScheduleFields {
+        text: s(CHANGED_TEXT),
+        run_ms: HOUR,
+        ..first_run_failed()
+    }
+}
+
+fn paused() -> ScheduleFields {
+    ScheduleFields {
+        state: ScheduleState::Paused(PauseReason::ByOwner),
+        next_at: None,
+        ..first_run_failed()
+    }
+}
+
+fn ended() -> ScheduleFields {
+    ScheduleFields {
+        state: ScheduleState::Ended,
+        next_at: None,
+        ..first_run_failed()
+    }
+}
+
+/// The runs of [`first_run_failed`].
 fn two_runs() -> Vec<Run> {
+    let reason = Some(Reason::NoDecision);
+    let (due, next) = (START, START + DAY);
     vec![
-        answered(TASK, START + DAY, "All 412 tests pass."),
-        run(EARLIER, START, Status::Cancelled, Some(Reason::NoDecision)),
+        answered(TASK, next, PASSED),
+        Run::new(EARLIER, due, Status::Cancelled, reason, next, None).unwrap(),
     ]
 }
 
 /// `host_work_result`s that read, each the answer to its request.
 fn results() -> Vec<(&'static str, Request, Response)> {
-    let renumbered = |i: usize, id: &str| {
-        let value = set(schedules()[i].1.to_json(), "schedule_id", json!(id));
-        Schedule::read(&value).unwrap()
+    // Another schedule of the host, its last run a task of its own.
+    let another = |i: usize, id: &str| {
+        let schedule = set(schedules()[i].1.to_json(), "schedule_id", json!(id));
+        let task = json!(numbered(i));
+        Schedule::read(&set_in(schedule, "last", "task_id", task)).unwrap()
     };
-    let several = vec![first(), renumbered(4, OTHER), renumbered(13, THIRD)];
+    let several = vec![first(), another(4, OTHER), another(13, THIRD)];
     let long = Schedule::new(ScheduleFields {
         text: s(excerpt(&long_text())),
-        ..daily()
+        ..just_made()
     })
     .unwrap();
+    let at_its_end = ScheduleFields {
+        state: ScheduleState::Ended,
+        next_at: None,
+        done: 14,
+        last: passed(13),
+        ..daily()
+    };
     vec![
         ("no schedule", list(), ResultBody::Schedules(Vec::new())),
         (
@@ -1558,24 +1663,32 @@ fn results() -> Vec<(&'static str, Request, Response)> {
         (
             "one schedule with its text and two runs, newest first",
             get(),
-            whole(first(), TEXT, two_runs()),
+            whole(at_rev(first_run_failed(), SCHEDULE, 1), TEXT, two_runs()),
         ),
         (
             "one with a text longer than it shows, no run yet",
             get(),
             whole(long, &long_text(), Vec::new()),
         ),
-        ("a schedule made", make(), one(SCHEDULE, 1)),
-        ("a schedule changed", change(), one(SCHEDULE, 4)),
+        (
+            "a schedule made",
+            make(),
+            one(at_rev(just_made(), SCHEDULE, 1)),
+        ),
+        (
+            "a schedule changed",
+            change(),
+            one(at_rev(changed(), SCHEDULE, 4)),
+        ),
         (
             "a schedule paused",
             act(ScheduleAct::Pause),
-            one(SCHEDULE, 4),
+            one(at_rev(paused(), SCHEDULE, 4)),
         ),
         (
-            "an act sent again, later changes since",
-            act(ScheduleAct::Renew),
-            one(SCHEDULE, 9),
+            "an act sent again: since it was accepted, only the host itself changed the schedule, at its end",
+            act(ScheduleAct::LetEnd),
+            one(at_rev(at_its_end, SCHEDULE, 5)),
         ),
     ]
     .into_iter()
@@ -1725,9 +1838,9 @@ fn answers() -> Vec<(&'static str, Request, Response, bool)> {
         host_trust_gen: 2,
         ..host_triple()
     };
-    let mut another_re = response(&act(ScheduleAct::End), one(SCHEDULE, 4));
+    let mut another_re = response(&act(ScheduleAct::End), one(at_rev(ended(), SCHEDULE, 4)));
     another_re.re = s(DECISION);
-    let detail = |id: &str| whole(at_rev(id, 7), TEXT, two_runs());
+    let detail = |id: &str| whole(at_rev(first_run_failed(), id, 4), TEXT, two_runs());
     let mut cases: Vec<(&'static str, Request, Response, bool)> = results()
         .into_iter()
         .map(|(name, request, response)| (name, request, response, true))
@@ -1755,7 +1868,7 @@ fn answers() -> Vec<(&'static str, Request, Response, bool)> {
             (
                 "a schedule without its text for a get",
                 get(),
-                one(SCHEDULE, 7),
+                one(first()),
                 false,
             ),
             (
@@ -1765,17 +1878,22 @@ fn answers() -> Vec<(&'static str, Request, Response, bool)> {
                 false,
             ),
             ("one schedule for the list", list(), detail(SCHEDULE), false),
-            ("another schedule for a put", make(), one(OTHER, 1), false),
+            (
+                "another schedule for a put",
+                make(),
+                one(at_rev(just_made(), OTHER, 1)),
+                false,
+            ),
             (
                 "a put answered with the whole text",
                 change(),
-                detail(SCHEDULE),
+                whole(at_rev(changed(), SCHEDULE, 4), CHANGED_TEXT, two_runs()),
                 false,
             ),
             (
                 "a change that left the schedule's rev as it was",
                 change(),
-                one(SCHEDULE, 3),
+                one(at_rev(daily(), SCHEDULE, 3)),
                 false,
             ),
             (
@@ -1787,25 +1905,25 @@ fn answers() -> Vec<(&'static str, Request, Response, bool)> {
             (
                 "another schedule for an act",
                 act(ScheduleAct::Pause),
-                one(OTHER, 4),
+                one(at_rev(paused(), OTHER, 4)),
                 false,
             ),
             (
                 "an act that left the schedule's rev as it was",
                 act(ScheduleAct::Pause),
-                one(SCHEDULE, 3),
+                one(at_rev(daily(), SCHEDULE, 3)),
                 false,
             ),
             (
                 "a schedule older than the one an act asked about",
                 act(ScheduleAct::Pause),
-                one(SCHEDULE, 2),
+                one(at_rev(daily(), SCHEDULE, 2)),
                 false,
             ),
             (
                 "an act answered with the whole text",
                 act(ScheduleAct::Pause),
-                detail(SCHEDULE),
+                whole(at_rev(paused(), SCHEDULE, 4), TEXT, two_runs()),
                 false,
             ),
         ]
@@ -1846,7 +1964,7 @@ fn a_result_answers_its_request() {
     // An item's status answers none of the four, and a schedule no item's
     // request.
     let query = Request::work_query(MSG, &host_triple(), TASK);
-    assert!(!response(&query, one(SCHEDULE, 1)).answers(&query));
+    assert!(!response(&query, one(first())).answers(&query));
     assert!(!response(&query, ResultBody::Schedules(Vec::new())).answers(&query));
     let item = atem_client::session::items::Item::new(
         SCHEDULE,
@@ -1872,7 +1990,7 @@ fn numbered(i: usize) -> String {
 #[test]
 fn a_host_lists_at_most_20_schedules_and_50_runs() {
     assert_eq!((MAX_SCHEDULES, MAX_SCHEDULE_RUNS), (20, 50));
-    let all: Vec<Schedule> = (0..21).map(|i| at_rev(&numbered(i), 1)).collect();
+    let all: Vec<Schedule> = (0..21).map(|i| at_rev(daily(), &numbered(i), 1)).collect();
     assert!(list_ok(&all[..20]));
     assert!(!list_ok(&all));
     assert!(!list_ok(&[all[0].clone(), all[0].clone()]));

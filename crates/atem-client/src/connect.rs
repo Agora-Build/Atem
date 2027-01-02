@@ -2088,7 +2088,8 @@ impl Attached {
     /// arrives as a `session` [`Event::Family`] message (read it with
     /// [`crate::session::items::Response::from_data`]); after it the host's
     /// `schedule_changed` messages arrive the same way (read each with
-    /// [`crate::session::items::ScheduleChanged::from_data`]).
+    /// [`crate::session::items::ScheduleChanged::from_data`]), each the
+    /// schedule's new state, whatever its `rev`.
     pub fn send_schedule_list(&mut self, now_ms: u64) -> Result<(String, Vec<u8>), ConnectError> {
         use crate::session::items::Request;
         let id = new_id();
@@ -2098,7 +2099,9 @@ impl Attached {
 
     /// `schedule_get`: one schedule with its whole text and its last runs
     /// ([`crate::session::items::Request::ScheduleGet`]). As
-    /// [`Attached::send_schedule_list`], with no changes after it.
+    /// [`Attached::send_schedule_list`], with no changes after it. Refused
+    /// `forbidden` for a schedule the host doesn't have any more: no message
+    /// says that one is gone.
     pub fn send_schedule_get(
         &mut self,
         schedule_id: &str,
@@ -2145,7 +2148,8 @@ impl Attached {
     }
 
     /// `schedule_act`: pauses, resumes, renews or ends a schedule, or lets
-    /// it end ([`crate::session::items::Request::ScheduleAct`]).
+    /// it end ([`crate::session::items::Request::ScheduleAct`]), each in its
+    /// state alone ([`crate::session::items::ScheduleAct`]).
     /// `request_id` and the answer as [`Attached::send_schedule_put`]'s.
     pub fn send_schedule_act(
         &mut self,

@@ -4611,7 +4611,7 @@ final class ConformanceTests: XCTestCase {
                 try eq(itemRequestAvailable(messageJson: message, features: [s(c["feature"])]), true, s(c["name"]))
             }
             let askedRefused = a(schedules["requests_refused"]).map(o)
-            try eq(askedRefused.count, 57)
+            try eq(askedRefused.count, 58)
             for c in askedRefused {
                 let message = js(c["message"]!)
                 try refusedFor(s(c["why"]), s(c["name"])) { try itemRequestCheck(messageJson: message) }

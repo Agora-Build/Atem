@@ -612,31 +612,34 @@ like any other (sections 1 to 13), but for what this section says. Agreed on
   starts anew at the new start, and a waiting run is missed.
 - **`timing`** is `{every_ms, length_ms, first_at?}`. The start is `first_at`,
   or the host's now without it. A change leaves a paused schedule paused.
-- **`act`** is `pause`, `resume`, `renew`, `let_end` or `end`.
+- **`act`** is `pause` of an active schedule, `resume` of a paused one,
+  `renew` with `may_renew`, `let_end` while it asks, or `end` of one that
+  hasn't ended.
 - **`rev`** is the one the device last read. Another one is `stale_target`:
   the device reads the schedule again. So of two devices that answer one
   question, the first counts.
 - **`request_id`** is a UUID v4. The one a schedule accepted last, sent again,
   answers the schedule as it is and changes nothing.
-- Refusals: an unknown `schedule_id` is `forbidden`; a field outside 16.7, an
-  `act` its state doesn't allow (`renew` without `may_renew`, anything once
-  it ended) and a `session` that isn't live are `invalid_request`; no room is
-  `busy`.
+- Refusals: an unknown `schedule_id` is `forbidden`; a field outside 16.7, a
+  change the schedule's state doesn't allow and a `session` that isn't live
+  are `invalid_request`; no room is `busy`.
 - **While attached:** after a `schedule_list`, the host sends that channel
   `schedule_changed` for every later change of a schedule, as
   `{"v":1,"op":"schedule_changed","id":<UUID v4>,"schedule":{…}}`. Any field
   of 16.6 counts, the status, reason and answer of its `last` run included.
   One that changed several times in one pass of the host comes once, as it
   is. Nothing follows once the device no longer holds `control`.
+- No message says that a schedule is gone (16.7: its 30 days passed, or a new
+  one took its place). A device that is answered `forbidden` for one drops it.
 
 ### 16.6 The schedule
 
 | Field | Rule |
 |---|---|
 | `schedule_id` | Its id |
-| `rev` | 1 at first; one more with each accepted change, and when the host itself pauses or ends it |
+| `rev` | 1 at first; one more with each accepted `schedule_put` or `schedule_act`, also a put that changes nothing, and when the host itself pauses or ends it. Nothing else raises it: a field can change under the same `rev`, `asks_renewal` and the runs among them |
 | `sender` | `member:<device_id>` (16.1) |
-| `agent` | `{provider, cwd_label, session?}`: the first two as the session it was made for had them (session-v1 §4), and `{session_id, process_gen}` of the session a run would go to now; no `session` when none matches |
+| `agent` | `{provider, cwd_label, session?}`: the first two as the session it was made for had them (session-v1 §4), `cwd_label` at most 1,024 bytes, a longer one cut at a character; and `{session_id, process_gen}` of the session a run would go to now; no `session` when none matches |
 | `text` | The first 256 bytes of its text, cut at a character |
 | `every_ms`, `length_ms`, `run_ms` | As set |
 | `starts_at`, `ends_at` | 16.2; `ends_at` moves with `renew` |
@@ -651,8 +654,9 @@ like any other (sections 1 to 13), but for what this section says. Agreed on
 
 **A run** in `last` and `runs` is `{task_id, due_at, status, reason?, at,
 answer?}`: the status, reason and time of its receipt (section 7), and the
-first 256 bytes of its answer's text. The whole answer is `reply_query`'s, by
-its `task_id`, for any member device holding `control`.
+first 256 bytes of its answer's text, cut at a character: no `answer` when
+the text is empty. The whole answer is `reply_query`'s, by its `task_id`, for
+any member device holding `control`.
 
 | Reason a run waits or was missed | When |
 |---|---|

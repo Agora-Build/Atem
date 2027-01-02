@@ -3974,7 +3974,7 @@ fun main(args: Array<String>) {
             eq(itemRequestAvailable(message, listOf(c["feature"].s())), true, c["name"].s())
         }
         val askedRefused = schedules["requests_refused"].arr()
-        eq(askedRefused.size, 57)
+        eq(askedRefused.size, 58)
         for (c in askedRefused) {
             val message = Json.write(c["message"])
             refusedFor(c["why"].s(), c["name"].s()) { itemRequestCheck(message) }

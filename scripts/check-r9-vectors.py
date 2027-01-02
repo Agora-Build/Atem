@@ -11960,7 +11960,7 @@ def schedule_request_why(message):
         "schedule_act": (named + ["act"], []),
     }
     op = d.get("op") if isinstance(d, dict) else None
-    if op not in shapes:
+    if not isinstance(op, str) or op not in shapes:
         return "op" if isinstance(d, dict) else "not an object"
     why = _item_members(d, *shapes[op])
     if why:

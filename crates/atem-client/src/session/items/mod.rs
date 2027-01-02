@@ -276,16 +276,14 @@ impl Content {
     /// within 32,768 bytes, as a task's is checked (§13,
     /// [`framing::checked_len`]).
     pub fn valid(&self) -> bool {
-        let clean = |text: &str| {
-            !text
-                .chars()
-                .any(|c| c.is_control() && c != '\n' && c != '\t')
-        };
         self.text.len() <= MAX_MESSAGE_TEXT_BYTES
             && (!self.text.trim().is_empty() || !self.context.is_empty())
-            && clean(&self.text)
+            && !framing::has_control(&self.text)
             && self.context.len() <= 8
-            && self.context.iter().all(|c| c.valid() && clean(&c.text))
+            && self
+                .context
+                .iter()
+                .all(|c| c.valid() && !framing::has_control(&c.text))
             && self.from_session.as_deref().is_none_or(is_session_id)
             && framing::checked_len(&self.text, None, &self.context) <= MAX_PROMPT_BYTES
     }

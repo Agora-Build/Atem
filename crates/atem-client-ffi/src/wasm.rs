@@ -2357,7 +2357,8 @@ pub fn schedule_read(schedule_json: String) -> JsResult<JsValue> {
     ok(crate::schedules::schedule_read(schedule_json))
 }
 
-/// A `schedule_changed` from a `Family` event's message: `{id, schedule}`.
+/// A `schedule_changed` from a `Family` event's message: `{id, schedule}`,
+/// the schedule's new state, whatever its `rev`.
 #[wasm_bindgen(js_name = scheduleChangedRead)]
 pub fn schedule_changed_read(message_json: String) -> JsResult<JsValue> {
     ok(crate::schedules::schedule_changed_read(message_json))

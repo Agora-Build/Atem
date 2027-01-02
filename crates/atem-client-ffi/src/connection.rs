@@ -1365,7 +1365,9 @@ impl ClientConnection {
     /// `schedule_get` (§16.5): one schedule with its whole text and its last
     /// runs. Sent and answered as `send_schedule_list`
     /// (`ItemResult::Schedule` with its `detail`); an answer for another
-    /// schedule fails `on_frame` `malformed` and closes the channel.
+    /// schedule fails `on_frame` `malformed` and closes the channel. Refused
+    /// `forbidden` for a schedule the host doesn't have any more, as the two
+    /// below: drop it, no message says that one is gone.
     pub fn send_schedule_get(&self, schedule_id: String, now_ms: u64) -> Result<Outgoing> {
         self.request(|a| a.send_schedule_get(&schedule_id, now_ms))
     }
@@ -1408,7 +1410,8 @@ impl ClientConnection {
     }
 
     /// `schedule_act` (§16.5): pauses, resumes, renews or ends the schedule,
-    /// or lets it end. `request_id`, `rev` and the answer are as
+    /// or lets it end, each in its state alone (`ScheduleAct`; else
+    /// `invalid_request`). `request_id`, `rev` and the answer are as
     /// `send_schedule_put`'s.
     pub fn send_schedule_act(
         &self,
